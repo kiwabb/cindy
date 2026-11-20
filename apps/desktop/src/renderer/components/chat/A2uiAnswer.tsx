@@ -43,9 +43,14 @@ const audioComponent = createComponentImplementation(AudioPlayerApi, ({ props, c
   id: context.componentModel.id, kind: 'audio', props: { src: props.url, ...(props.description ? { alt: props.description } : {}) }, children: [],
 }));
 const fieldComponent = createComponentImplementation(TextFieldApi, ({ props }) => <FormField label={props.label}>
-  {({ error: _error, ...control }) => props.variant === 'longText'
-    ? <Textarea {...control} value={props.value ?? ''} placeholder={props.placeholder} onChange={value => props.setValue?.(value)} />
-    : <Input {...control} type={props.variant === 'number' ? 'number' : props.variant === 'obscured' ? 'password' : 'text'} value={props.value ?? ''} placeholder={props.placeholder} onChange={value => props.setValue?.(value)} />}
+  {(field) => {
+    // The controls render their own field state; only the accessibility wiring is passed on.
+    const { error, ...control } = field;
+    void error;
+    return props.variant === 'longText'
+      ? <Textarea {...control} value={props.value ?? ''} placeholder={props.placeholder} onChange={value => props.setValue?.(value)} />
+      : <Input {...control} type={props.variant === 'number' ? 'number' : props.variant === 'obscured' ? 'password' : 'text'} value={props.value ?? ''} placeholder={props.placeholder} onChange={value => props.setValue?.(value)} />;
+  }}
 </FormField>);
 const tabsComponent = createComponentImplementation(TabsApi, ({ props, context, buildChild }) => {
   const host = useHost();
