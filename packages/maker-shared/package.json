@@ -126,7 +126,8 @@
     "./teammate-todo": "./src/teammateTodo.ts",
     "./teammate-status": "./src/teammateStatus.ts",
     "./host-channel-contract": "./src/hostChannelContract.ts",
-    "./host-event-stream": "./src/hostEventStream.ts"
+    "./host-event-stream": "./src/hostEventStream.ts",
+    "./a2ui-message": "./src/a2uiMessage.ts"
   },
   "scripts": {
     "build": "tsc --noEmit",
@@ -139,7 +140,9 @@
   },
   "license": "Apache-2.0",
   "dependencies": {
-    "parse5": "8.0.1"
+    "parse5": "8.0.1",
+    "remark-parse": "11.0.0",
+    "unified": "11.0.5"
   },
   "devDependencies": {
     "@eslint/js": "^9.0.0",
