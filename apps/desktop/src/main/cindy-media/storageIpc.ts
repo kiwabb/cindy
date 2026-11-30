@@ -28,6 +28,7 @@ import * as legacyDeadDirs from './legacyDeadDirs';
 import type { FixedDirectoryStats } from './fixedDirectory';
 import type { LiveHashSources } from './recycler';
 import { getDbClient } from '../localDb/client/current';
+import { retainSharedMedia } from './sharedBlobLifecycle.desktop.js';
 import { beginRemoteMediaCacheCleanup, captureRemoteMediaOwner, REMOTE_MEDIA_INTEGRATION } from '../device-link/remoteMediaPersistentCache';
 
 const log = createLogger('cindy-media-storage-ipc');
@@ -44,6 +45,12 @@ export interface StorageIpcDeps {
   getRegisteredDraftUrls?: () => string[];
   /** 测试注入内存账本;生产缺省走 DbClient。 */
   db?: ledger.LedgerDb;
+  /** Explicit isolated recycler, or a future approved scoped production adapter. */
+  sharedCleanup?: {
+    removeZeroRefs: typeof recycler.deleteZeroRefBlobs;
+    evictCache: typeof recycler.evictCacheBlobs;
+    cleanTmp: (ageMs: number) => Promise<number>;
+  };
   /** 测试注入死目录根;生产缺省 userData/cc-agent。 */
   legacyRootDir?: string;
   /** Fixed-purpose directory opener. It returns false when the fixed path is not a directory. */
@@ -149,6 +156,11 @@ async function collectLive(deps: StorageIpcDeps, draftUrls: string[]): Promise<S
 }
 
 export function createStorageIpcHandlers(deps: StorageIpcDeps) {
+  const sharedCleanup: NonNullable<StorageIpcDeps['sharedCleanup']> = deps.sharedCleanup ?? {
+    removeZeroRefs: retainSharedMedia,
+    evictCache: retainSharedMedia,
+    cleanTmp: async () => 0,
+  };
   return {
     async openLegacyImagesDir(): Promise<{ opened: boolean }> {
       if (!deps.openLegacyImagesDir) {
@@ -301,7 +313,7 @@ export function createStorageIpcHandlers(deps: StorageIpcDeps) {
             deps.clearRemoteMediaMemory?.();
             const live = await collectLive(deps, params.draftUrls ?? []);
             assertCurrent();
-            const cacheEvicted = await recycler.evictCacheBlobs({
+            const cacheEvicted = await sharedCleanup.evictCache({
               hashes: params.evictCacheHashes ?? [], live,
               integration: REMOTE_MEDIA_INTEGRATION, assertStillValid: assertCurrent,
             }, db);
@@ -317,11 +329,11 @@ export function createStorageIpcHandlers(deps: StorageIpcDeps) {
         }
         // 执行时重新取证:扫描→确认之间用户可能又粘了图/发了排队消息。
         const live = await collectLive(deps, params.draftUrls ?? []);
-        const zeroRef = await recycler.deleteZeroRefBlobs(
+        const zeroRef = await sharedCleanup.removeZeroRefs(
           { hashes: params.zeroRefHashes ?? [], live },
           deps.db,
         );
-        const cacheEvicted = await recycler.evictCacheBlobs(
+        const cacheEvicted = await sharedCleanup.evictCache(
           { hashes: params.evictCacheHashes ?? [], live },
           deps.db,
         );
@@ -330,7 +342,7 @@ export function createStorageIpcHandlers(deps: StorageIpcDeps) {
           deps.legacyRootDir,
         );
         const tmpFilesRemoved = params.cleanTmpFiles
-          ? await blobStore.cleanupTmpFiles(recycler.TMP_FILE_MAX_AGE_MS)
+          ? await sharedCleanup.cleanTmp(recycler.TMP_FILE_MAX_AGE_MS)
           : 0;
         const result: StorageCleanupResult = {
           zeroRef,

@@ -172,7 +172,14 @@ try {
   assert.equal(await exists(), true);
   console.log('GUARDED account switch: revoked in-flight collection left unreferenced bytes intact');
 
+  assert.deepEqual(await issue(a, 'disabled-budget').result, {
+    result: { status: 'skipped', reason: 'disabled' },
+    state: { capacity: 'at-limit', retained: { disabled: 1 } },
+  });
   assert.equal(await issue(a, 'collect', { incomplete: true }).result, 'inventory-unknown');
+  assert.equal(await issue(a, 'collect', { incompatible: true }).result, 'protocol-unknown');
+  assert.equal(count('a', 'media_blobs'), 1);
+  assert.equal(await exists(), true);
   const offlineDb = path.join(root, 'b.offline');
   await fs.rename(dbPath('b'), offlineDb);
   try {
@@ -183,7 +190,7 @@ try {
     await fs.rename(offlineDb, dbPath('b'));
   }
   assert.equal(await issue(a, 'collect', { aborted: true }).result, 'cancelled');
-  console.log('GUARDED incomplete inventory, unreadable peer SQLite and cancellation: kept bytes and ledger');
+  console.log('GUARDED incomplete inventory, unknown protocol, unreadable peer SQLite and cancellation: kept bytes and ledger');
 
   const writer = issue(b, 'add', { owner: 1, pause: true, retain: true });
   assert.equal(await writer.result, 'inside-lock');

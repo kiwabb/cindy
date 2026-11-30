@@ -9,14 +9,14 @@ import {
   supportedMime,
 } from '../cindy-media/integrationCache';
 import { sniffMediaMime } from '../cindy-media/sniffMediaMime';
-import { scanCache, evictCacheBlobs, CACHE_LIMIT_BYTES } from '../cindy-media/recycler';
+import { CACHE_LIMIT_BYTES } from '../cindy-media/recycler';
 import {
   readVersionedRemoteFile,
   removeVersionedRemoteFile,
   writeVersionedRemoteFile,
 } from '../file-browser/remote-file-cache';
 import { captureDataOwnerBroadcastScope, isDataOwnerBroadcastScopeCurrent } from './broadcast-tap';
-import { getIntegrationCacheBytes, removeRefs } from '../cindy-media/ledger';
+import { getIntegrationCacheBytes, getStorageStats, removeRefs } from '../cindy-media/ledger';
 import { captureRemoteMediaCacheValidity, isImmutableRemoteMedia, REMOTE_MEDIA_INTEGRATION } from './remoteMediaPersistentCache';
 
 const INTEGRATION = 'remote-file';
@@ -59,19 +59,7 @@ export function remoteFileVersionCache(
     async invalidate(): Promise<void> {
       assertCurrent();
       if (!media) return removeVersionedRemoteFile(source, version);
-      const hit = await integrationCacheGet(key, db);
-      assertCurrent();
-      if (hit)
-        await evictCacheBlobs(
-          {
-            hashes: [hit.hash],
-            live: new Set(),
-            integration,
-            assertStillValid: assertCurrent,
-          },
-          db,
-        );
-      // Shared/pinned bytes survive the conditional eviction; remove only our index.
+      // Expire this key only. The shared warehouse cannot prove global deletion safety.
       assertCurrent();
       await removeRefs({ refKind: 'integration-cache', refId: key }, db);
     },
@@ -113,7 +101,12 @@ export function remoteFileVersionCache(
       if (!media) return writeVersionedRemoteFile(source, version, file, size, assertCurrent);
       // A copy that cannot fit the existing cache budget would evict everything
       // else and immediately be evicted itself. It remains available to its consumer.
-      if (!retained && size > CACHE_LIMIT_BYTES) return;
+      if (!retained) {
+        const total = await getStorageStats(db);
+        const retainedBytes = await getIntegrationCacheBytes(REMOTE_MEDIA_INTEGRATION, db);
+        assertCurrent();
+        if (size > CACHE_LIMIT_BYTES - Math.max(0, total.cacheBytes - retainedBytes)) return;
+      }
       // Bounded sniff; never load a large media file into main-process memory.
       let verified: string | null;
       if (Buffer.isBuffer(file)) {
@@ -146,25 +139,6 @@ export function remoteFileVersionCache(
           await written.rollbackRef();
         return;
       }
-      // Use the warehouse's existing byte budget. Only this integration's cache
-      // is eligible: attachments, pinned media and other integrations stay protected.
-      // The consumer owns the input file, not this warehouse copy. Even the
-      // newest copy must be evictable when other integrations fill the budget.
-      const live = new Set<string>();
-      // Long-lived copies are manually managed and must not consume the automatic budget.
-      const retainedBytes = await getIntegrationCacheBytes(REMOTE_MEDIA_INTEGRATION, db);
-      assertCurrent();
-      const scan = await scanCache({ live, integration: INTEGRATION, limitBytes: CACHE_LIMIT_BYTES + retainedBytes }, db);
-      assertCurrent();
-      await evictCacheBlobs(
-        {
-          hashes: scan.evictable.map((entry) => entry.hash),
-          live,
-          integration: INTEGRATION,
-          assertStillValid: assertCurrent,
-        },
-        db,
-      );
     },
   };
 }

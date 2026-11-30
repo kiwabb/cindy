@@ -6,7 +6,8 @@ import { drizzle } from 'drizzle-orm/better-sqlite3';
 import * as media from '../../blobStore.desktop';
 import * as ledger from '../../ledger';
 import { deleteZeroRefBlobs, ZERO_REF_BUFFER_MS } from '../../recycler';
-import { createSharedBlobFence } from '../../sharedBlobFence';
+import { SHARED_BLOB_PROTOCOL, type SharedBlobPorts } from '../../sharedBlobFence';
+import { createSharedBlobLifecycle } from '../../sharedBlobLifecycle';
 import * as schema from '../../../localDb/schema';
 
 const [, , root, hash] = process.argv;
@@ -17,7 +18,7 @@ const release = new Map<number, () => void>();
 let active = true;
 let epoch = 0;
 let retainedWriter: Database.Database | undefined;
-type Command = { id: number; action: string; owner?: number; pause?: boolean; incomplete?: boolean; aborted?: boolean; retain?: boolean };
+type Command = { id: number; action: string; owner?: number; pause?: boolean; incomplete?: boolean; aborted?: boolean; retain?: boolean; incompatible?: boolean };
 function pauseAt(id: number, point: string): Promise<void> {
   const gate = new Promise<void>(resolve => release.set(id, resolve));
   send(id, point);
@@ -45,10 +46,11 @@ async function handle(input: Command) {
   const generation = epoch;
   const operation = { isCurrent: () => active && epoch === generation,
     signal: input.aborted ? AbortSignal.abort() : undefined };
-  const fence = createSharedBlobFence({
+  const ports: SharedBlobPorts = {
     warehouseRoot: media.getBlobsRoot(),
     waitMs: 0,
     withInventoryLease: run => run(input.incomplete ? undefined : {
+      protocolVersion: input.incompatible ? undefined : SHARED_BLOB_PROTOCOL,
       owners: files.map((_, index) => async candidate => {
         if (index === 1 && input.pause) await pauseAt(id, 'reading-offline-owner');
         const db = connect(index, true);
@@ -62,28 +64,42 @@ async function handle(input: Command) {
         }
       }),
     }),
-  });
-  if (action === 'legacy' || action === 'collect') {
-    const collect = async () => {
-      const db = connect(owner);
-      try {
-        return await deleteZeroRefBlobs({ hashes: [hash], live: new Set() }, drizzle(db, { schema }));
-      } finally {
-        db.close();
+  };
+  if (action === 'legacy' || action === 'collect' || action === 'disabled-budget') {
+    const raw = connect(owner);
+    const db = drizzle(raw, { schema });
+    try {
+      const collect = () => deleteZeroRefBlobs({ hashes: [hash], live: new Set() }, db);
+      if (action === 'legacy') send(id, await collect());
+      else {
+        const lifecycle = createSharedBlobLifecycle({
+          ...ports, captureOwner: () => ({ db, isCurrent: operation.isCurrent }),
+          deletionEnabled: action === 'collect',
+        });
+        const batch = lifecycle.begin({ signal: operation.signal, maxCandidates: 1, capacity: { used: 1, limit: 1 } });
+        const result = await batch.collect(hash, async (captured, stillCurrent) => {
+          assert.equal(captured, db);
+          stillCurrent();
+          return collect();
+        });
+        send(id, action === 'disabled-budget' ? { result, state: batch.state() }
+          : result.status === 'completed' ? result.value : result.reason);
       }
-    };
-    if (action === 'legacy') send(id, await collect());
-    else {
-      const result = await fence.collect(hash, operation, collect);
-      send(id, result.status === 'completed' ? result.value : result.reason);
+    } finally {
+      raw.close();
     }
     return;
   }
   if (action === 'add' || action === 'remove') {
-    const result = await fence.mutate(hash, operation, async () => {
-      const db = connect(owner);
+    const lifecycle = createSharedBlobLifecycle({
+      ...ports, captureOwner: () => ({ db: owner, isCurrent: operation.isCurrent }),
+    });
+    const batch = lifecycle.begin({ signal: operation.signal, maxCandidates: 0 });
+    const result = await batch.mutate(hash, async fixedOwner => {
+      const db = connect(fixedOwner);
       try {
         if (input.pause) await pauseAt(id, 'inside-lock');
+        if (!operation.isCurrent()) return 'stale';
         if (action === 'add') {
           if (!visible()) return 'missing-bytes';
           await ledger.addRef({ hash, refKind: 'message', refId: 'fixture-message', originSessionId: 'fixture-session',

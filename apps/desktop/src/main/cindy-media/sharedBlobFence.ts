@@ -3,12 +3,15 @@ import { realpath } from 'node:fs/promises';
 import path from 'node:path';
 import { withCrossProcessLock } from '../device-link/crossProcessLock.js';
 
-type SkipReason = 'busy' | 'unavailable' | 'cancelled' | 'stale' | 'protected' | 'inventory-unknown';
-type Result<T> = { status: 'completed'; value: T } | { status: 'skipped'; reason: SkipReason };
-type ProtectionProbe = (hash: string) => Promise<boolean | undefined>;
+export const SHARED_BLOB_PROTOCOL = 1;
 
-interface InventoryLease {
-  readonly owners: readonly ProtectionProbe[];
+export type SharedBlobSkipReason = 'busy' | 'unavailable' | 'cancelled' | 'stale' | 'protected' | 'inventory-unknown' | 'protocol-unknown' | 'disabled' | 'budget';
+export type SharedBlobResult<T> = { status: 'completed'; value: T } | { status: 'skipped'; reason: SharedBlobSkipReason };
+export type SharedBlobProtectionProbe = (hash: string) => Promise<boolean | undefined>;
+
+export interface SharedBlobInventoryLease {
+  readonly protocolVersion: number | undefined;
+  readonly owners: readonly SharedBlobProtectionProbe[];
 }
 
 /**
@@ -18,24 +21,24 @@ interface InventoryLease {
  * A missing inventory, unrecognized writer version or unreadable owner cannot authorize deletion.
  * No production inventory/registration is supplied here.
  */
-interface SharedBlobPorts {
+export interface SharedBlobPorts {
   warehouseRoot: string;
   waitMs?: number;
-  withInventoryLease<T>(run: (lease: InventoryLease | undefined) => Promise<T>): Promise<T>;
+  withInventoryLease<T>(run: (lease: SharedBlobInventoryLease | undefined) => Promise<T>): Promise<T>;
 }
 
-interface Operation {
+export interface SharedBlobOperation {
   isCurrent(): boolean;
   signal?: AbortSignal;
 }
 
 /** Every writer and collector touching shared bytes must use the same canonical warehouse and hash. */
 export function createSharedBlobFence(ports: SharedBlobPorts) {
-  const skipped = (reason: SkipReason): Result<never> => ({ status: 'skipped', reason });
-  const invalid = ({ isCurrent, signal }: Operation): SkipReason | undefined =>
+  const skipped = (reason: SharedBlobSkipReason): SharedBlobResult<never> => ({ status: 'skipped', reason });
+  const invalid = ({ isCurrent, signal }: SharedBlobOperation): SharedBlobSkipReason | undefined =>
     signal?.aborted ? 'cancelled' : isCurrent() ? undefined : 'stale';
 
-  async function underLock<T>(hash: string, operation: Operation, run: () => Promise<Result<T>>): Promise<Result<T>> {
+  async function underLock<T>(hash: string, operation: SharedBlobOperation, run: () => Promise<SharedBlobResult<T>>): Promise<SharedBlobResult<T>> {
     if (!/^[0-9a-f]{64}$/.test(hash)) return skipped('unavailable');
     const before = invalid(operation);
     if (before) return skipped(before);
@@ -61,7 +64,7 @@ export function createSharedBlobFence(ports: SharedBlobPorts) {
 
   return {
     /** Include byte arrival/verification and first reference in this callback, or remove refs here. */
-    mutate<T>(hash: string, operation: Operation, write: () => Promise<T>): Promise<Result<T>> {
+    mutate<T>(hash: string, operation: SharedBlobOperation, write: () => Promise<T>): Promise<SharedBlobResult<T>> {
       return underLock(hash, operation, async () => ({ status: 'completed', value: await write() }));
     },
     /**
@@ -69,9 +72,10 @@ export function createSharedBlobFence(ports: SharedBlobPorts) {
      * Acquire any inventory locks after the fingerprint lock. The final callback is the commit
      * boundary. It still enforces the native age, active pins and ledger conditions.
      */
-    collect<T>(hash: string, operation: Operation, remove: () => Promise<T>): Promise<Result<T>> {
+    collect<T>(hash: string, operation: SharedBlobOperation, remove: () => Promise<T>): Promise<SharedBlobResult<T>> {
       return underLock(hash, operation, () => ports.withInventoryLease(async lease => {
         if (!lease?.owners.length) return skipped('inventory-unknown');
+        if (lease.protocolVersion !== SHARED_BLOB_PROTOCOL) return skipped('protocol-unknown');
         for (const probe of lease.owners) {
           const reason = invalid(operation);
           if (reason) return skipped(reason);
