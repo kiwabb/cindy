@@ -734,6 +734,26 @@ describe('Scheduler', () => {
     expect(repaired.codexToolPolicy).toBeUndefined();
   });
 
+  it('dispatches a valid schedule in the same tick as an invalid tool policy', async () => {
+    const input = { ...baseInput, agentKind: 'codex' } as const;
+    const invalid = await h.scheduler.create({ ...input, name: 'invalid policy' });
+    const healthy = await h.scheduler.create({ ...input, name: 'healthy policy', codexToolPolicy: 'shell-only' });
+    await h.storage.update(invalid.id, { codexToolPolicy: 'invalid' });
+    expect(invalid.nextFireAt).toBeDefined();
+    expect(healthy.nextFireAt).toBe(invalid.nextFireAt);
+
+    h.clock.setTo(invalid.nextFireAt!);
+    await h.scheduler.tick();
+
+    expect(h.fireCalls.map(({ schedule }) => schedule.id)).toEqual([healthy.id]);
+    expect(await h.storage.listRuns(invalid.id)).toMatchObject([{
+      status: 'failed', errorMsg: expect.stringContaining('SCHEDULED_CODEX_TOOL_POLICY_INVALID'),
+    }]);
+    expect(await h.storage.listRuns(healthy.id)).toMatchObject([{
+      status: 'success', sessionId: `sess-${healthy.id}`,
+    }]);
+  });
+
   // Plugin engines (docs/plans/acp-plugin-bridge.md, 2026-11-19): unit through Scheduler.create /
   // update. A plugin engine only runs as a new task each run on the automation host; the minimal
   // failing inputs are a bound/persistent/worktree/remote/script plugin schedule being saved, or an
