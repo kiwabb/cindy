@@ -111,7 +111,16 @@ async function recoverReceiptRows(owner: ReceiptOwner, sessionId: string,
   return matches;
 }
 
-export async function projectPlanningReceipts(sessionId: string, rows: Message[], owner?: ReceiptOwner): Promise<Message[]> {
+export async function projectPlanningReceipts(sessionId: string, input: Message[], owner?: ReceiptOwner): Promise<Message[]> {
+  // History and live rows can both reach this boundary. Only the sidecar may
+  // supply a status, including when lookup fails or the row is not eligible.
+  const rows = input.some(row => row.agentMeta && Object.hasOwn(row.agentMeta, 'companionPlanningReceipt'))
+    ? input.map(row => {
+      if (!row.agentMeta || !Object.hasOwn(row.agentMeta, 'companionPlanningReceipt')) return row;
+      const { companionPlanningReceipt: _claim, ...agentMeta } = row.agentMeta;
+      return { ...row, agentMeta };
+    })
+    : input;
   if (!rows.some(isPlanningUse)) return rows;
   try {
     const scope = owner ?? capturePlanningReceiptOwner();
