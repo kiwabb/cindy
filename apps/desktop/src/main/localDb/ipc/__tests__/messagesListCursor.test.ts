@@ -348,8 +348,8 @@ describe('local-db:messages:list cursor', () => {
       const create = h.handlers.get('local-db:messages:create')!;
       const updateMeta = h.handlers.get('local-db:messages:updateAgentMeta')!;
       const updateContent = h.handlers.get('local-db:messages:updateContent')!;
-      const rows = await list({}, 's1', {});
-      expect(rows.find((row: { clientId: string }) => row.clientId === 'legacy-untrusted').agentMeta)
+      const rows = await list({}, 's1', {}) as Array<{ clientId: string; agentMeta: unknown }>;
+      expect(rows.find(row => row.clientId === 'legacy-untrusted')?.agentMeta)
         .toEqual({ delivery: 'turn' });
       await updateMeta({}, 's1', 'legacy-untrusted', { companionPlanningReceipt: 'saved', delivery: 'turn' });
       const state = (clientId: string) => sqlite.prepare('SELECT agent_meta, content FROM messages WHERE client_id = ?')
