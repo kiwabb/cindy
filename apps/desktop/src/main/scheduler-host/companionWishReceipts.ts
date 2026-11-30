@@ -1,6 +1,7 @@
 import { createHash } from 'node:crypto';
 import { z } from 'zod';
 import type { Message } from '../../renderer/lib/ccAgent.types.js';
+import { WISH_OUTREACH_COOLDOWN_MS } from '../companion-state/originalOutreach.js';
 import { createPrivatePlanning, readPrivatePlanningSnapshot } from '../companion-state/privatePlanning.js';
 import { createScopedStateFile } from '../companion-state/store.js';
 import { assertId, assertTime, type Binding } from '../companion-state/types.js';
@@ -116,15 +117,25 @@ export function createCompanionWishReceipts(host: PublicationHost) {
       const attempt = Object.freeze(identity.parse({
         slotId, wishId, attemptId, sessionId: binding.sessionId, clientId: ledger.clientId(slotId),
       }));
+      const blocked = (state: z.infer<typeof file>) => {
+        const now = (host.now ?? Date.now)();
+        assertTime(now);
+        return !!state.slots[key] || Object.values(state.slots).some(previous =>
+          previous.wishId === wishId && (previous.status === 'unknown'
+            || previous.status === 'delivered' && now - previous.deliveredAt < WISH_OUTREACH_COOLDOWN_MS));
+      };
       return host.withPublicationLock(async () => {
         current();
-        if ((await disk.read()).slots[key] || !await ledger.claim(slotId)) return null;
+        if (blocked(await disk.read()) || !await ledger.claim(slotId)) return null;
         const unknown = { ...attempt, status: 'unknown' } as const;
-        await disk.transact(current, state => {
-          if (state.slots[key]) throw Error('COMPANION_WISH_SLOT_OCCUPIED');
+        // Different slots can race across hosts. Recheck under the journal's
+        // lock before creating an unknown attempt and invoking the publisher.
+        const reserved = await disk.transact(current, state => {
+          if (blocked(state)) return { value: false, changed: false };
           state.slots[key] = unknown;
-          return { value: undefined, changed: true };
+          return { value: true, changed: true };
         });
+        if (!reserved) return null;
         let receipt: Entry;
         try {
           const decision = await host.beforeDispatch(attempt);

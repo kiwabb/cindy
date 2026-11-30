@@ -3,6 +3,7 @@ import type { PrivatePlanningItem } from './privatePlanning.js';
 
 const HOUR = 3600_000;
 const DAY = 24 * HOUR;
+export const WISH_OUTREACH_COOLDOWN_MS = 12 * HOUR;
 const urgency = { low: .3, medium: .6, high: 1 } as const;
 type Wish = Extract<PrivatePlanningItem, { kind: 'wish' }>;
 type PersonalDate = Extract<PrivatePlanningItem, { kind: 'date' }>;
@@ -42,7 +43,7 @@ function inYear(item: PersonalDate, year: number): string {
 }
 
 function wishScore(wish: Wish, now: number, minute: number) {
-  if (wish.status !== 'pending' || (wish.lastSurfacedAt !== undefined && now - wish.lastSurfacedAt < 12 * HOUR)) return 0;
+  if (wish.status !== 'pending' || (wish.lastSurfacedAt !== undefined && now - wish.lastSurfacedAt < WISH_OUTREACH_COOLDOWN_MS)) return 0;
   const hour = Math.floor(minute / 60);
   const time = hour < 8 || hour >= 23 ? 0 : hour < 12 ? .5 : hour < 18 ? .7 : 1;
   return urgency[wish.urgency] * time * Math.max(.3, .5 ** (Math.max(0, now - wish.createdAt) / (30 * DAY)));
