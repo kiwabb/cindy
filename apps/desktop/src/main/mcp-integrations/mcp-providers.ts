@@ -1,3 +1,4 @@
+import { createDesktopPlanningTool, isDesktopPlanningToolAvailable } from '../companion-state/planningTool.desktop.js';
 import { normalizeAutoTitle } from '@cindy/maker-shared/session-title';
 import { createProjectToolCallbacks } from './projectToolCallbacks.js';
 import { resolveAutomaticProjectIcon } from '../projectAutomaticIcon.desktop.js';
@@ -122,6 +123,7 @@ import {
   isSessionInTurn,
   getTaskActionInputState,
   isActiveInputAccountScoped,
+  isActiveInputOwnerAuthored,
   getTaskActionSession,
   resolveSessionRuntimeRoute,
   confirmTaskAction,
@@ -1567,6 +1569,10 @@ export function createDesktopMcpProviders(deps: DesktopMcpProvidersDeps): LiziMc
         },
         list: (params) => listBotSkillsForSession(params),
       },
+      isCompanionPlanningAvailable: isDesktopPlanningToolAvailable,
+      companionPlanning: createDesktopPlanningTool({
+        getSession: getTaskActionSession, isOwnerInput: isActiveInputOwnerAuthored, confirm: confirmTaskAction,
+      }),
       // 用户本人的个人待办:账号级存储;写后通知界面与远程资源刷新。
       personalTodos: async (operation, input) => {
         try {

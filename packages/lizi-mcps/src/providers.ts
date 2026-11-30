@@ -374,6 +374,9 @@ export function createLiziMcpProviders(
       workingDir: ctx.workingDir,
       ...(ctx.getSessionContext ? { getSessionContext: ctx.getSessionContext } : {}),
       sessionId: ctx.sessionId,
+      sessionInstanceId: ctx.sessionInstanceId,
+      mcpCallerKind: ctx.mcpCallerKind,
+      mcpCallerAttested: ctx.mcpCallerAttested,
       vendorOptions: ctx.vendorOptions,
       hostCaller: ctx.hostCaller,
     });
