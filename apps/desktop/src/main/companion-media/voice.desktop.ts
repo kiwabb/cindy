@@ -71,16 +71,18 @@ export async function bindCompletedCompanionVoice(
           if (!current(signal) || !hasAssetGrant(assetId, jobId)) return 'stale';
         }
         let result: CompanionVoiceResult;
+        let recoveredWrite = false;
         try {
           result = await client.tx('companionVoice.attach', { ...args, readOnly });
         } catch (error) {
           if (!isDbTransportOutcomeUnknown(error)) throw error;
           if (!current(signal)) return 'unknown';
           try {
-            return await client.tx('companionVoice.attach', { ...args, readOnly: true });
+            result = await client.tx('companionVoice.attach', { ...args, readOnly: true });
+            recoveredWrite = !readOnly && result === 'existing';
           } catch { return 'unknown'; }
         }
-        if (result === 'committed' && current(signal)) {
+        if ((result === 'committed' || recoveredWrite) && current(signal)) {
           await broadcastMessageAgentMetaUpdate(proof.sessionId, proof.assistantMessageId, broadcastScope).catch(() => undefined);
         }
         return result;

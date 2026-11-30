@@ -66,9 +66,10 @@ export interface IntegrationCacheWrite extends IntegrationCacheHit {
 export async function integrationCacheGet(
   cacheKey: string,
   db?: LedgerDb,
-): Promise<IntegrationCacheHit | null> {
-  const hash = await ledger.getIntegrationCacheHash(cacheKey, db);
-  if (!hash) return null;
+): Promise<(IntegrationCacheHit & { refRowId: string; bytes: number }) | null> {
+  const entry = await ledger.getIntegrationCacheEntry(cacheKey, db);
+  if (!entry) return null;
+  const { hash } = entry;
   const info = await ledger.getBlobInfo(hash, db);
   if (!info) return null;
   const resolved = blobStore.resolveHashRef(hash, info.ext);
@@ -86,6 +87,8 @@ export async function integrationCacheGet(
     absPath: resolved.absPath,
     mimeType: resolved.mimeType,
     hash,
+    refRowId: entry.id,
+    bytes: info.bytes,
   };
 }
 

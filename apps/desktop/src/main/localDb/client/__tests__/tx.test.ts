@@ -3547,6 +3547,9 @@ describe('db worker tx handlers', () => {
       expect(await client.tx('companionVoice.attach', args)).toBe('committed');
       const restarted = await reopen();
       expect(await restarted.tx('companionVoice.attach', { ...args, readOnly: true })).toBe('existing');
+      expect(await restarted.tx('companionVoice.attach', { ...args, jobId: 'different-job', readOnly: true })).toBe('stale');
+      expect(await restarted.tx('companionVoice.attach', { ...args, readOnly: true })).toBe('existing');
+      expect(await restarted.query('SELECT ref_id, origin_id FROM media_refs')).toEqual([{ ref_id: 'row', origin_id: 'job' }]);
       await restarted.tx('sessionImport.execute', {
         action: 'messages', sessionId: 'voice-chat', clientIdPrefix: 'import:', idPrefix: 'import:',
         rows: [{ key: 'forged', role: 'assistant', content: 'fixture', agentMeta: '{"companionVoice":{}}', createdAt: 3 }],
@@ -3558,6 +3561,7 @@ describe('db worker tx handlers', () => {
       ]);
       await restarted.tx('message.updateContent', { sessionId: 'voice-chat', clientId: 'reply', content: 'edited' });
       expect(await restarted.query('SELECT id FROM media_refs')).toEqual([]);
+      expect(await restarted.tx('companionVoice.attach', { ...args, readOnly: true })).toBe('stale');
     }, { useInlineWorker });
   });
 

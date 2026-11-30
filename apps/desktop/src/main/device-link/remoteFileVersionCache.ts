@@ -17,7 +17,7 @@ import {
   writeVersionedRemoteFile,
 } from '../file-browser/remote-file-cache';
 import { captureDataOwnerBroadcastScope, isDataOwnerBroadcastScopeCurrent } from './broadcast-tap';
-import { getIntegrationCacheBytes, getStorageStats, removeRefs } from '../cindy-media/ledger';
+import { getIntegrationCacheBytes, getStorageStats, removeRefById, removeRefs } from '../cindy-media/ledger';
 import { captureRemoteMediaCacheValidity, isImmutableRemoteMedia, REMOTE_MEDIA_INTEGRATION } from './remoteMediaPersistentCache';
 
 const INTEGRATION = 'remote-file';
@@ -75,25 +75,41 @@ export function remoteFileVersionCache(
       assertCurrent();
       if (!hit || (retained && url.startsWith('cindy-media://')
         && hit.hash !== url.split('/').pop()!.split('.')[0])) return null;
+      const expireHit = async (): Promise<null> => {
+        assertCurrent();
+        // Drop only the observed index row. Other keys and the shared bytes remain.
+        await removeRefById(hit.refRowId, db);
+        assertCurrent();
+        return null;
+      };
       const stat = await fs.lstat(hit.absPath).catch(() => null);
       assertCurrent();
-      if (!stat?.isFile() || stat.size !== size) return null;
-      if (retained) {
-        // A preview miss must not hit the same corrupt bytes through filePeer.
-        const file = await fs.open(hit.absPath, constants.O_RDONLY | constants.O_NOFOLLOW).catch(() => null);
-        if (!file) return null;
-        try {
-          const hash = createHash('sha256');
-          for await (const chunk of file.createReadStream({ autoClose: false })) {
-            assertCurrent();
-            hash.update(chunk);
-          }
-          if (hash.digest('hex') !== hit.hash) return null;
-        } finally {
-          await file.close();
-        }
+      if (!stat?.isFile()) return null;
+      if (stat.size !== hit.bytes) return expireHit();
+      if (stat.size !== size) return null;
+      // Both versioned and retained indexes point to content-addressed blobs.
+      const file = await fs.open(hit.absPath, constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0)).catch(() => null);
+      if (!file) {
         assertCurrent();
+        return null;
       }
+      const hash = createHash('sha256');
+      const probe = Buffer.alloc(Math.min(size, 4096));
+      let bytesRead = 0;
+      try {
+        for await (const chunk of file.createReadStream({ autoClose: false })) {
+          assertCurrent();
+          if (bytesRead < probe.length) chunk.copy(probe, bytesRead, 0, probe.length - bytesRead);
+          bytesRead += chunk.length;
+          if (bytesRead > size) break;
+          hash.update(chunk);
+        }
+      } finally {
+        await file.close();
+      }
+      assertCurrent();
+      if (bytesRead !== size || hash.digest('hex') !== hit.hash ||
+          sniffMediaMime(probe, hit.mimeType) !== hit.mimeType) return expireHit();
       return hit.absPath;
     },
     async put(file: string | Buffer): Promise<void> {
