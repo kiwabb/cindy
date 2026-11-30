@@ -1,0 +1,159 @@
+import { mkdtemp, readdir, readFile, realpath, rm } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import path from 'node:path';
+import { describe, expect, it } from 'vitest';
+import { createPrivatePlanning } from '../privatePlanning.js';
+import { selectOriginalOutreach } from '../originalOutreach.js';
+import { companionAffectEventId, projectCompanionAffect, type CompanionAffectEvent } from '../affectTimeline.js';
+import { bindCompanionStateTurns, finishCompanionStateTurn, withCompanionStateTurn } from '../nativeTurns.js';
+import type { Binding, CompletedTurn } from '../types.js';
+
+const binding: Binding = { ownerId: 'owner', ownerEpoch: 'epoch', botId: 'bot', sessionId: 'session', instanceId: 'instance', deviceId: 'local' };
+const at = Date.UTC(2026, 11, 1, 10);
+const add = { action: 'put', item: { kind: 'wish', text: 'Fixture wish', urgency: 'high' } } as const;
+
+async function fixture(run: (root: string) => Promise<void>) {
+  const root = await realpath(await mkdtemp(path.join(tmpdir(), 'cindy-planning-unit-')));
+  try { await run(root); } finally { await rm(root, { recursive: true, force: true }); }
+}
+function host(root: string, scope = binding) {
+  let revoked = false;
+  let verify = async (_turn: CompletedTurn) => true;
+  const assertCurrent = () => { if (revoked) throw Error('revoked'); };
+  const api = createPrivatePlanning({
+    ownerRoot: root, binding: scope, assertCurrent,
+    assertOwnerCommand: id => { if (!id.startsWith('approved:')) throw Error('not approved'); },
+    assertStagedCommand: (_proof, ordinal) => { if (ordinal !== 0) throw Error('not staged'); },
+    assertWishPublication: receipt => { if (receipt !== 'delivered') throw Error('no receipt'); },
+    verifyCompletedTurn: proof => verify(proof), now: () => at,
+  });
+  return { api, assertCurrent, revoke: () => { revoked = true; }, verifyWith: (fn: typeof verify) => { verify = fn; } };
+}
+
+/** Unit: public companion planning port with temporary private file. Scope, receipt
+ * idempotency and deletion must survive reopening; old plan tests have no object ledger. */
+describe('private companion objects', () => {
+  it('persists idempotent writes and forgets payload without reviving it on replay', () => fixture(async root => {
+    const { api } = host(root);
+    expect(await api.read()).toEqual({ revision: 0, items: [] });
+    expect(await readdir(root)).toEqual([]);
+    await expect(api.commitOwner('untrusted', 0, add)).rejects.toThrow('not approved');
+    const saved = await api.commitOwner('approved:create', 0, add);
+    expect(saved.changed).toBe(true);
+    const second = host(root).api;
+    expect(await second.commitOwner('approved:create', 0, add)).toMatchObject({ id: saved.id, changed: false, revision: 1 });
+    await expect(second.commitOwner('approved:stale', 0, { action: 'delete', id: saved.id })).rejects.toThrow('COMPANION_CAS_CONFLICT');
+    await second.commitOwner('approved:delete', 1, { action: 'delete', id: saved.id });
+    expect(await api.read()).toEqual({ revision: 2, items: [] });
+    expect((await api.commitOwner('approved:create', 0, add)).changed).toBe(false);
+    await expect(api.commitOwner('approved:recreate', 2, { ...add, id: saved.id })).rejects.toThrow('COMPANION_PLANNING_ITEM_MISSING');
+    const [file] = await readdir(path.join(root, 'companion-state'));
+    expect(await readFile(path.join(root, 'companion-state', file), 'utf8')).not.toContain('Fixture wish');
+    for (const other of [{ ...binding, botId: 'other' }, { ...binding, ownerId: 'other' }]) {
+      expect(await host(root, other).api.read()).toEqual({ revision: 0, items: [] });
+    }
+  }));
+
+  it('allows just one concurrent mutation with the same base revision', () => fixture(async root => {
+    const a = host(root).api;
+    const b = host(root).api;
+    const results = await Promise.allSettled([
+      a.commitOwner('approved:a', 0, add),
+      b.commitOwner('approved:b', 0, { ...add, item: { ...add.item, text: 'Fixture other wish' } }),
+    ]);
+    expect(results.filter(result => result.status === 'fulfilled')).toHaveLength(1);
+    expect(results.find(result => result.status === 'rejected')).toMatchObject({
+      reason: expect.objectContaining({ message: 'COMPANION_CAS_CONFLICT' }),
+    });
+    expect((await a.read()).items).toHaveLength(1);
+  }));
+
+  it('corrects dates in place and accepts cooldown only through a verified publication receipt', () => fixture(async root => {
+    const { api } = host(root);
+    const first = await api.commitOwner('approved:date', 0, {
+      action: 'put', item: { kind: 'date', label: 'Fixture date', date: '2024-02-29', yearly: false },
+    });
+    const corrected = await api.commitOwner('approved:correction', 1, {
+      action: 'put', item: { kind: 'date', label: 'Fixture date', date: '2024-02-29', yearly: true },
+    });
+    expect(corrected.id).toBe(first.id);
+    const wish = await api.commitOwner('approved:wish', 2, add);
+    await expect(api.recordWishDelivery('unknown', wish.id, at, 3)).rejects.toThrow('no receipt');
+    expect(await api.recordWishDelivery('delivered', wish.id, at, 3)).toMatchObject({ revision: 4 });
+    expect(await api.recordWishDelivery('delivered', wish.id, at, 3)).toMatchObject({ revision: 4, changed: false });
+    const bucket = await api.commitOwner('approved:bucket', 4, {
+      action: 'put', item: { kind: 'bucket', text: 'Fixture list', category: 'travel', note: '', tags: [] },
+    });
+    await api.commitOwner('approved:complete', 5, { action: 'status', id: bucket.id, status: 'done' });
+    await api.commitOwner('approved:undo', 6, { action: 'status', id: bucket.id, status: 'pending' });
+    expect((await api.read()).items).toEqual(expect.arrayContaining([
+      expect.objectContaining({ id: first.id, yearly: true }),
+      expect.objectContaining({ id: wish.id, lastSurfacedAt: at, surfaceCount: 1, status: 'pending' }),
+      expect.objectContaining({ id: bucket.id, status: 'pending' }),
+    ]));
+  }));
+
+  it('requires a live native completion proof and rejects a late durable check after revocation', () => fixture(async root => {
+    const h = host(root);
+    const session = { id: binding.sessionId, instanceId: binding.instanceId, remoteHostId: null };
+    const forged: CompletedTurn = { ...binding, logicalTurnId: 'root', userMessageId: 'user', assistantMessageId: 'reply',
+      completedAt: at, generation: 1, source: 'owner-private', status: 'completed' };
+    await expect(h.api.commitCompleted(forged, 0, 0, add)).rejects.toThrow('COMPANION_TERMINAL_PROOF_REQUIRED');
+    let entered!: () => void;
+    let finish!: (durable: boolean) => void;
+    const verifying = new Promise<void>(resolve => { entered = resolve; });
+    h.verifyWith(() => new Promise(resolve => { finish = resolve; entered(); }));
+    let writing!: ReturnType<typeof h.api.commitCompleted>;
+    const off = bindCompanionStateTurns(session, {
+      binding, assertCurrent: h.assertCurrent, reportFailure: () => {},
+      completed(proof) { writing = h.api.commitCompleted(proof, 0, 0, add); return writing.then(() => {}); },
+    });
+    try {
+      await withCompanionStateTurn(session, { logicalTurnId: 'root', userMessageId: 'user', userText: 'fixture', origin: 'user' },
+        async reserve => { reserve?.(1); return { accepted: true }; });
+      finishCompanionStateTurn(session, 1, 'completed', 'reply');
+      await verifying;
+      h.revoke();
+      const rejected = expect(writing).rejects.toThrow('revoked');
+      finish(true);
+      await rejected;
+      expect(await host(root).api.read()).toEqual({ revision: 0, items: [] });
+    } finally { off(); }
+  }));
+});
+
+it('selects original Wish, dates and draw in order, preserving both time multipliers', () => {
+  const items = [
+    { id: 'w', kind: 'wish', text: 'Fixture', urgency: 'high', status: 'pending', createdAt: at, updatedAt: at, sourceId: 'fixture-source' },
+    { id: 'd', kind: 'date', label: 'Fixture', date: '2024-02-29', yearly: true, status: 'pending', createdAt: at, updatedAt: at, sourceId: 'fixture-source' },
+  ] as const;
+  const input = { items, timezone: 'Asia/Shanghai', now: Date.UTC(2027, 1, 28, 10), deliveredToday: 0,
+    draw: 0, roll: .026, recentSentiment: 'negative' as const };
+  const due = { ...items[0], createdAt: input.now };
+  expect(selectOriginalOutreach({ ...input, items: [due, items[1]] })).toMatchObject({ kind: 'wish', id: 'w' });
+  expect(selectOriginalOutreach({ ...input, items: [due, items[1]], afterUnsentWish: true, roll: 1 }))
+    .toMatchObject({ kind: 'date', occurrences: [{ id: 'd', day: '2027-02-28' }] });
+  expect(selectOriginalOutreach({ ...input, items: [{ ...due, lastSurfacedAt: input.now - 12 * 3600_000 + 1 }, items[1]] }))
+    .toMatchObject({ kind: 'date', occurrences: [{ id: 'd', day: '2027-02-28' }] });
+  expect(selectOriginalOutreach({ ...input, items: [{ ...due, lastSurfacedAt: input.now - 12 * 3600_000 }] })).toMatchObject({ kind: 'wish' });
+  expect(selectOriginalOutreach({ ...input, items: [] })).toMatchObject({ kind: 'random' });
+  expect(selectOriginalOutreach({ ...input, items: [], lastActivityAt: input.now - 12 * 3600_000 })).toBeNull();
+  expect(selectOriginalOutreach({ ...input, deliveredToday: 6 })).toBeNull();
+  expect(selectOriginalOutreach({ ...input, now: Date.UTC(2027, 1, 28, 23) })).toBeNull();
+});
+
+it('uses an explicit relationship baseline and excludes removed or cross-scope affect events', () => {
+  const source = { sessionId: 'session', logicalTurnId: 'root', userMessageId: 'user', assistantMessageId: 'reply' };
+  const event: CompanionAffectEvent = {
+    ownerId: binding.ownerId, botId: binding.botId, id: companionAffectEventId(binding, source), completedAt: at, version: 1,
+    source,
+    sentiment: 'positive', intensity: 1, topic: 'Fixture', summary: 'Fixture summary', followUp: false,
+  };
+  const baseline = { temperature: 50, trust: 50, intimacy: 50, understanding: 50 };
+  expect(projectCompanionAffect(binding, [event], at).relationship).toBeUndefined();
+  const projected = projectCompanionAffect(binding, [event, event], at, baseline);
+  expect(projected.relationship).toEqual({ temperature: 53, trust: 52.1, intimacy: 52.4, understanding: 51.8 });
+  expect(projected.timeline).toHaveLength(1);
+  expect(projectCompanionAffect(binding, [{ ...event, version: 2, deleted: true }, event], at, baseline).timeline).toEqual([]);
+  expect(() => projectCompanionAffect(binding, [{ ...event, botId: 'other' }], at)).toThrow('COMPANION_AFFECT_SCOPE_MISMATCH');
+});

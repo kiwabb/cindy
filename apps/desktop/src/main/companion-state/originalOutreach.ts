@@ -1,0 +1,99 @@
+import { localClock } from './planning.js';
+import type { PrivatePlanningItem } from './privatePlanning.js';
+
+const HOUR = 3600_000;
+const DAY = 24 * HOUR;
+const urgency = { low: .3, medium: .6, high: 1 } as const;
+type Wish = Extract<PrivatePlanningItem, { kind: 'wish' }>;
+type PersonalDate = Extract<PrivatePlanningItem, { kind: 'date' }>;
+
+export interface DateOccurrence {
+  id: string;
+  label: string;
+  day: string;
+  daysUntil: number;
+}
+
+export function upcomingPersonalDates(items: readonly PrivatePlanningItem[], today: string, days = 7): DateOccurrence[] {
+  const base = Date.parse(today + 'T00:00:00Z');
+  if (!Number.isFinite(base) || new Date(base).toISOString().slice(0, 10) !== today
+    || !Number.isSafeInteger(days) || days < 0 || days > 366) throw Error('COMPANION_DATE_WINDOW_INVALID');
+  const year = Number(today.slice(0, 4));
+  const matches: DateOccurrence[] = [];
+  for (const item of items) {
+    if (item.kind !== 'date') continue;
+    const candidates = item.yearly ? [inYear(item, year), inYear(item, year + 1)] : [item.date];
+    for (const day of candidates) {
+      const daysUntil = (Date.parse(day + 'T00:00:00Z') - base) / DAY;
+      if (daysUntil >= 0 && daysUntil <= days) {
+        matches.push({ id: item.id, label: item.label, day, daysUntil });
+        break;
+      }
+    }
+  }
+  return matches.sort((a, b) => a.daysUntil - b.daysUntil);
+}
+
+function inYear(item: PersonalDate, year: number): string {
+  const prefix = String(year).padStart(4, '0');
+  const day = prefix + item.date.slice(4);
+  if (!day.endsWith('-02-29')) return day;
+  return new Date(Date.parse(day + 'T00:00:00Z')).getUTCMonth() === 1 ? day : prefix + '-02-28';
+}
+
+function wishScore(wish: Wish, now: number, minute: number) {
+  if (wish.status !== 'pending' || (wish.lastSurfacedAt !== undefined && now - wish.lastSurfacedAt < 12 * HOUR)) return 0;
+  const hour = Math.floor(minute / 60);
+  const time = hour < 8 || hour >= 23 ? 0 : hour < 12 ? .5 : hour < 18 ? .7 : 1;
+  return urgency[wish.urgency] * time * Math.max(.3, .5 ** (Math.max(0, now - wish.createdAt) / (30 * DAY)));
+}
+
+export type OriginalOutreach =
+  | { kind: 'wish'; id: string; text: string; score: number }
+  | { kind: 'date'; occurrences: DateOccurrence[] }
+  | { kind: 'random'; probability: number };
+
+/** Original decision order only. The host must separately authorize inputs,
+ * acquire a tick, confirm delivery and account for successful publications.
+ * Dates deliberately repeat across ticks, pending a product decision. */
+export function selectOriginalOutreach(input: {
+  items: readonly PrivatePlanningItem[];
+  timezone: string;
+  now: number;
+  deliveredToday: number;
+  maxDaily?: number;
+  quietStart?: number;
+  quietEnd?: number;
+  draw: number;
+  roll: number;
+  recentSentiment?: 'positive' | 'neutral' | 'negative';
+  lastActivityAt?: number;
+  /** After the original Wish branch returns a confirmed non-delivery. */
+  afterUnsentWish?: boolean;
+}): OriginalOutreach | null {
+  const { day, minute } = localClock(input.now, input.timezone);
+  const start = input.quietStart ?? 0;
+  const end = input.quietEnd ?? 8;
+  const limit = input.maxDaily ?? 6;
+  if (![start, end].every(v => Number.isSafeInteger(v) && v >= 0 && v <= 24)
+    || !Number.isSafeInteger(limit) || limit < 0 || !Number.isSafeInteger(input.deliveredToday) || input.deliveredToday < 0
+    || ![input.draw, input.roll].every(v => Number.isFinite(v) && v >= 0 && v <= 1)) throw Error('COMPANION_OUTREACH_INPUT_INVALID');
+  const hour = Math.floor(minute / 60);
+  const quiet = start <= end ? start <= hour && hour < end : hour >= start || hour < end;
+  if (quiet || input.deliveredToday >= limit) return null;
+  if (!input.afterUnsentWish) {
+    let due: Extract<OriginalOutreach, { kind: 'wish' }> | undefined;
+    for (const item of input.items) {
+      if (item.kind !== 'wish') continue;
+      const score = wishScore(item, input.now, minute);
+      if (score >= .55 && (!due || score > due.score)) due = { kind: 'wish', id: item.id, text: item.text, score };
+    }
+    if (due) return due;
+  }
+  const occurrences = upcomingPersonalDates(input.items, day, 0).slice(0, 2);
+  if (occurrences.length) return { kind: 'date', occurrences };
+  const probability = (2 + 3 * input.draw) / 288
+    * (input.recentSentiment === 'negative' ? 2.5 : 1)
+    * (input.lastActivityAt === undefined || input.now - input.lastActivityAt > 12 * HOUR ? 1.5 : 1);
+  return input.roll <= probability ? { kind: 'random', probability } : null;
+}

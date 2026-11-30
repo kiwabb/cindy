@@ -1,0 +1,97 @@
+import { createHash } from 'node:crypto';
+import { assertId, assertTime, type Scope } from './types.js';
+
+const DAY = 86_400_000;
+
+export interface AffectEventSource { sessionId: string; logicalTurnId: string; userMessageId: string; assistantMessageId: string }
+
+export function companionAffectEventId(scope: Scope, source: AffectEventSource): string {
+  const ids = [scope.ownerId, scope.botId, source.sessionId, source.logicalTurnId, source.userMessageId];
+  ids.forEach(assertId);
+  assertId(source.assistantMessageId);
+  return createHash('sha256').update(JSON.stringify(['companion-affect-v1', ...ids])).digest('hex');
+}
+
+interface EventIdentity extends Scope {
+  id: string;
+  version: number;
+  completedAt: number;
+  source: AffectEventSource;
+}
+export interface CompanionAffectEvent extends EventIdentity {
+  deleted?: false;
+  sentiment: 'positive' | 'neutral' | 'negative';
+  intensity: number;
+  topic: string;
+  summary: string;
+  followUp: boolean;
+}
+export type AffectRevision = CompanionAffectEvent | (EventIdentity & { deleted: true });
+export interface RelationshipDimensions {
+  temperature: number;
+  trust: number;
+  intimacy: number;
+  understanding: number;
+}
+
+const dimensions = { temperature: 1, trust: .7, intimacy: .8, understanding: .6 } as const;
+const keys = Object.keys(dimensions) as Array<keyof RelationshipDimensions>;
+function updateRelationship(values: RelationshipDimensions, event: CompanionAffectEvent) {
+  for (const key of keys) {
+    const value = values[key];
+    const delta = event.sentiment === 'neutral' ? event.intensity * .5 * Math.sign(50 - value)
+      : event.intensity * (event.sentiment === 'positive' ? 3 : -2) * dimensions[key];
+    values[key] = Math.min(100, Math.max(0, value + delta));
+  }
+}
+
+function sameSource(left: AffectRevision, right: AffectRevision) {
+  const a = left.source, b = right.source;
+  return left.completedAt === right.completedAt && a.sessionId === b.sessionId && a.logicalTurnId === b.logicalTurnId
+    && a.userMessageId === b.userMessageId && a.assistantMessageId === b.assistantMessageId;
+}
+function sameRevision(left: AffectRevision, right: AffectRevision) {
+  if (left.deleted || right.deleted) return left.deleted === right.deleted;
+  return left.sentiment === right.sentiment && left.intensity === right.intensity && left.topic === right.topic
+    && left.summary === right.summary && left.followUp === right.followUp;
+}
+
+/** Pure projection over trusted owner-private event revisions.
+ * Baseline is explicit and represents history predating the supplied events. */
+export function projectCompanionAffect(scope: Scope, input: readonly AffectRevision[], now: number,
+  baseline?: Readonly<RelationshipDimensions>) {
+  assertTime(now);
+  const indexed = new Map<string, AffectRevision>();
+  for (const event of input) {
+    if (event.ownerId !== scope.ownerId || event.botId !== scope.botId) throw Error('COMPANION_AFFECT_SCOPE_MISMATCH');
+    assertTime(event.completedAt);
+    if (event.id !== companionAffectEventId(scope, event.source) || !Number.isSafeInteger(event.version) || event.version < 1 || (!event.deleted &&
+      (!['positive', 'neutral', 'negative'].includes(event.sentiment) || !Number.isFinite(event.intensity)
+        || event.intensity < 0 || event.intensity > 1 || event.topic.length > 50 || event.summary.length > 120)))
+      throw Error('COMPANION_AFFECT_EVENT_INVALID');
+    const prior = indexed.get(event.id);
+    if (prior && (!sameSource(prior, event) || (prior.version === event.version && !sameRevision(prior, event))))
+      throw Error('COMPANION_AFFECT_EVENT_CONFLICT');
+    if (!prior || prior.version < event.version) indexed.set(event.id, event);
+  }
+  const events = [...indexed.values()].filter((event): event is CompanionAffectEvent => !event.deleted && event.completedAt <= now)
+    .sort((a, b) => a.completedAt - b.completedAt || (a.id < b.id ? -1 : a.id === b.id ? 0 : 1));
+  const relationship = baseline && { ...baseline };
+  if (relationship) {
+    if (keys.some(key => !Number.isFinite(relationship[key]) || relationship[key] < 0 || relationship[key] > 100))
+      throw Error('COMPANION_RELATIONSHIP_BASELINE_INVALID');
+    for (const event of events) updateRelationship(relationship, event);
+  }
+  const recent = events.filter(event => event.completedAt >= now - DAY);
+  const last = events.at(-1);
+  const closeness = relationship && (relationship.trust + relationship.intimacy) / 2;
+  return {
+    relationship,
+    stage: closeness === undefined ? undefined : closeness < 45 ? 'getting-close' : closeness < 70 ? 'warm' : 'bonded',
+    affect: events.filter(event => event.completedAt >= now - 90 * DAY).slice(-10_000),
+    timeline: events.slice(-20_000),
+    recentSentiment: recent.at(-1)?.sentiment ?? 'neutral',
+    hasUnfinished: recent.some(event => event.sentiment === 'negative' && event.intensity > .6),
+    lastActivityAt: last && last.completedAt >= now - 7 * DAY ? last.completedAt : undefined,
+  };
+}
