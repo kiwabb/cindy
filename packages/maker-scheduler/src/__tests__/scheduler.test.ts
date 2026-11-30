@@ -718,6 +718,22 @@ describe('Scheduler', () => {
     expect(restricted.codexToolPolicy).toBe('shell-only');
   });
 
+  it.each(['automatic', 'manual'])('records an invalid stored policy before %s dispatch', async (trigger) => {
+    const saved = await h.scheduler.create({ ...baseInput, agentKind: 'codex' });
+    await h.storage.update(saved.id, { codexToolPolicy: 'invalid' });
+    if (trigger === 'manual') await h.scheduler.runNow(saved.id);
+    else {
+      h.clock.setTo(saved.nextFireAt!);
+      await h.scheduler.tick();
+    }
+    expect(h.fireCalls).toHaveLength(0);
+    expect((await h.storage.listRuns(saved.id))[0]).toMatchObject({
+      status: 'failed', errorMsg: expect.stringContaining('SCHEDULED_CODEX_TOOL_POLICY_INVALID'),
+    });
+    const repaired = await h.scheduler.update(saved.id, { codexToolPolicy: null });
+    expect(repaired.codexToolPolicy).toBeUndefined();
+  });
+
   // Plugin engines (docs/plans/acp-plugin-bridge.md, 2026-11-19): unit through Scheduler.create /
   // update. A plugin engine only runs as a new task each run on the automation host; the minimal
   // failing inputs are a bound/persistent/worktree/remote/script plugin schedule being saved, or an

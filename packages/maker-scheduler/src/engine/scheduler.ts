@@ -127,10 +127,17 @@ function normalizeScriptConfig(
 /** Plugin-engine route id prefix; same value as maker-core ACP_PLUGIN_PROVIDER_PREFIX. */
 const PLUGIN_ENGINE_PROVIDER_PREFIX = 'acp-plugin:';
 
+function assertReadableToolPolicy(schedule: Pick<Schedule, 'codexToolPolicy'>): void {
+  if (schedule.codexToolPolicy === 'invalid') {
+    throw new Error('SCHEDULED_CODEX_TOOL_POLICY_INVALID: change or clear the stored tool policy before running');
+  }
+}
+
 function validateScheduleExecutionShape(
   schedule: Pick<Schedule, 'agentKind' | 'executionMode' | 'scriptConfig' | 'codexToolPolicy' | 'workspaceKind' | 'workingDir' | 'useWorktree' | 'targetSessionId' | 'persistentSession' | 'prompt' | 'silentWhenIdle' | 'modelAgentKind' | 'modelAgentDeviceId' | 'agentDeviceId' | 'model' | 'providerId' | 'webhookTrigger' | 'prTrigger' | 'recurring' | 'manual'>,
   opts: { checkAgentPrompt: boolean } = { checkAgentPrompt: true },
 ): void {
+  assertReadableToolPolicy(schedule);
   if (schedule.codexToolPolicy !== undefined &&
     (schedule.codexToolPolicy !== 'shell-only' || schedule.agentKind !== 'codex' ||
       (schedule.modelAgentKind && schedule.modelAgentKind !== 'codex') ||
@@ -1038,6 +1045,7 @@ export class Scheduler extends EventEmitter {
     this.updateInflightAttempt(runId, 'running');
     const assertAgentContext = schedule.executionMode === 'script' ? undefined : assertFireContext;
     try {
+      assertReadableToolPolicy(schedule);
       assertAgentContext?.();
       if (schedule.targetSessionId) {
         await this.validateTargetSession?.(schedule.targetSessionId, 'fire', schedule);
@@ -1435,6 +1443,7 @@ export class Scheduler extends EventEmitter {
     let knownSessionId: string | undefined;
     this.updateInflightAttempt(runId, 'running');
     try {
+      assertReadableToolPolicy(schedule);
       assertAgentContext?.();
       const targetSessionId = recovery?.sessionId ?? schedule.targetSessionId;
       if (targetSessionId) {

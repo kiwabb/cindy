@@ -358,8 +358,8 @@ export interface Schedule {
   executionMode?: ScheduleExecutionMode;
   /** Required when executionMode is 'script'. */
   scriptConfig?: ScriptExecutionConfig;
-  /** Opt-in, local independent Codex jobs only. Never changes shell permissions. */
-  codexToolPolicy?: 'shell-only';
+  /** Opt-in local Codex policy. Invalid is read-only and blocks dispatch. */
+  codexToolPolicy?: 'shell-only' | 'invalid';
   /**
    * 前置检查脚本。undefined = 未配置，完全走原有流程（零行为变化）。
    * 详见 PreRunHookConfig。

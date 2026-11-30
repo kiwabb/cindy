@@ -805,10 +805,18 @@ const SHELL_ONLY_EXECUTION_CONFIG = '{"agentToolPolicy":"shell-only"}';
 function readCodexToolPolicy(raw: string | null): Schedule['codexToolPolicy'] {
   if (!raw) return undefined;
   try {
-    return JSON.parse(raw)?.agentToolPolicy === 'shell-only' ? 'shell-only' : undefined;
+    const value: unknown = JSON.parse(raw);
+    if (!value || typeof value !== 'object' || !Object.prototype.hasOwnProperty.call(value, 'agentToolPolicy')) return undefined;
+    return (value as { agentToolPolicy: unknown }).agentToolPolicy === 'shell-only' ? 'shell-only' : 'invalid';
   } catch {
     return undefined;
   }
+}
+
+function serializeScheduleExecutionConfig(schedule: Pick<Schedule, 'codexToolPolicy' | 'scriptConfig'>): string | null {
+  if (schedule.codexToolPolicy === 'invalid') throw new Error('SCHEDULED_CODEX_TOOL_POLICY_INVALID');
+  return schedule.codexToolPolicy === 'shell-only'
+    ? SHELL_ONLY_EXECUTION_CONFIG : serializeScriptConfig(schedule.scriptConfig);
 }
 
 /** Schedule 行 → 内存对象。`notify` 由两列合成。 */
@@ -885,7 +893,7 @@ export function scheduleCreateToRow(s: Schedule): ScheduleInsert {
     jobType: s.jobType ?? 'prompt',
     jobConfig: s.jobConfig ?? null,
     executionMode: s.executionMode ?? 'agent',
-    scriptConfig: s.codexToolPolicy ? SHELL_ONLY_EXECUTION_CONFIG : serializeScriptConfig(s.scriptConfig),
+    scriptConfig: serializeScheduleExecutionConfig(s),
     prTrigger: s.prTrigger === undefined ? null : JSON.stringify(s.prTrigger),
     webhookTrigger: s.webhookTrigger ? JSON.stringify(s.webhookTrigger) : null,
     source: s.source ?? 'user',
@@ -947,7 +955,7 @@ export function schedulePatchToRow(patch: Partial<Schedule>): Partial<ScheduleIn
   if (hasKey(patch, 'jobConfig')) out.jobConfig = patch.jobConfig ?? null;
   if (hasKey(patch, 'executionMode')) out.executionMode = patch.executionMode ?? 'agent';
   if (hasKey(patch, 'codexToolPolicy') || hasKey(patch, 'scriptConfig')) {
-    out.scriptConfig = patch.codexToolPolicy ? SHELL_ONLY_EXECUTION_CONFIG : serializeScriptConfig(patch.scriptConfig);
+    out.scriptConfig = serializeScheduleExecutionConfig(patch);
   }
   if (hasKey(patch, 'prTrigger')) out.prTrigger = patch.prTrigger === undefined ? null : JSON.stringify(patch.prTrigger);
   if (hasKey(patch, 'webhookTrigger')) out.webhookTrigger = patch.webhookTrigger ? JSON.stringify(patch.webhookTrigger) : null;

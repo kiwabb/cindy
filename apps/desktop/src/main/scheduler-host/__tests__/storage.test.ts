@@ -445,3 +445,16 @@ it('round trips the scheduled Codex tool policy and preserves legacy defaults', 
   expect(schedulePatchToRow({ name: 'new name' })).not.toHaveProperty('scriptConfig');
   expect(schedulePatchToRow({ codexToolPolicy: undefined })).toEqual({ scriptConfig: null });
 });
+
+
+it('preserves the restriction across non-canonical JSON and marks unknown tags invalid', () => {
+  const read = (scriptConfig: string | null) => scheduleToCamel(baseRow({ scriptConfig }));
+  expect(read(' { "agentToolPolicy" : "shell-only" } ').codexToolPolicy).toBe('shell-only');
+  for (const value of ['future-policy', null, false, {}, []]) {
+    const decoded = read(JSON.stringify({ agentToolPolicy: value, command: 'node legacy.mjs' }));
+    expect(decoded.codexToolPolicy).toBe('invalid');
+    expect(decoded.scriptConfig).toBeUndefined();
+  }
+  expect(read(null).codexToolPolicy).toBeUndefined();
+  expect(read('{"command":"node legacy.mjs","capabilities":[]}').scriptConfig?.command).toBe('node legacy.mjs');
+});
