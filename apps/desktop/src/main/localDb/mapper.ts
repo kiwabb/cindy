@@ -703,7 +703,7 @@ function parseScriptConfig(raw: string | null): ScriptExecutionConfig | undefine
   if (!raw) return undefined;
   try {
     const value = JSON.parse(raw) as Record<string, unknown>;
-    if (typeof value.command !== 'string' || !value.command.trim()) return undefined;
+    if (hasKey(value, 'agentToolPolicy') || typeof value.command !== 'string' || !value.command.trim()) return undefined;
     // 只做结构校验(string 数组),不做能力白名单过滤:白名单是引擎写入侧
     // (normalizeScriptConfig)的业务职责,mapper 复制一份必然漂移——review
     // 实锤过这里漏登记 feishu.read,导致该能力落库后每次回读被静默丢弃。
@@ -803,8 +803,12 @@ function serializeScriptConfig(config: ScriptExecutionConfig | undefined): strin
 const SHELL_ONLY_EXECUTION_CONFIG = '{"agentToolPolicy":"shell-only"}';
 
 function readCodexToolPolicy(raw: string | null): Schedule['codexToolPolicy'] {
-  if (raw === SHELL_ONLY_EXECUTION_CONFIG) return 'shell-only';
-  return undefined;
+  if (!raw) return undefined;
+  try {
+    return JSON.parse(raw)?.agentToolPolicy === 'shell-only' ? 'shell-only' : undefined;
+  } catch {
+    return undefined;
+  }
 }
 
 /** Schedule 行 → 内存对象。`notify` 由两列合成。 */

@@ -1357,6 +1357,36 @@ describe('DrizzleScheduleStorage (in-memory)', () => {
     }
   });
 
+  it('reopens a tagged agent schedule without exposing it as a script', async () => {
+    const h = createStorageHarness();
+    try {
+      const job = baseSchedule({ agentKind: 'codex', codexToolPolicy: 'shell-only' });
+      await h.storage.insert(job);
+      await h.storage.update(job.id, { name: 'edited', status: 'paused' });
+      const reopened = new DrizzleScheduleStorage(() => h.db);
+      expect(await reopened.get(job.id)).toMatchObject({ name: 'edited', status: 'paused', codexToolPolicy: 'shell-only' });
+      expect((await reopened.get(job.id))?.scriptConfig).toBeUndefined();
+      const slot = () => h.sqlite.prepare('SELECT script_config FROM schedules WHERE id = ?')
+        .pluck().get(job.id);
+      const raw = JSON.parse(String(slot()));
+      expect(raw).toEqual({ agentToolPolicy: 'shell-only' });
+      // The previous mapper requires a nonblank command. It cannot execute this JSON.
+      expect(raw.command).toBeUndefined();
+      await reopened.update(job.id, { codexToolPolicy: undefined });
+      expect(slot()).toBeNull();
+      expect((await reopened.get(job.id))?.codexToolPolicy).toBeUndefined();
+      const scriptConfig = { command: 'node job.mjs', capabilities: [] };
+      await reopened.update(job.id, { executionMode: 'script', scriptConfig });
+      expect(JSON.parse(String(slot()))).toEqual(scriptConfig);
+      expect(await reopened.get(job.id)).toMatchObject({ executionMode: 'script', scriptConfig });
+      await reopened.update(job.id, { executionMode: 'agent', scriptConfig: undefined, codexToolPolicy: 'shell-only' });
+      expect((await reopened.get(job.id))?.scriptConfig).toBeUndefined();
+      expect((await reopened.get(job.id))?.codexToolPolicy).toBe('shell-only');
+    } finally {
+      h.close();
+    }
+  });
+
   it('no-break: 不设 providerId 的 schedule 往返为 undefined(= 原生默认来源)', async () => {
     const harness = createStorageHarness();
     const schedule = baseSchedule({ id: 'sch-no-provider' });

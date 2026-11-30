@@ -96,7 +96,10 @@ describe.skipIf(!binaryPath)('Codex device-hosted guest with a real app-server',
         bodies.push(body);
         const item = localHostOnly && bodies.length === 1
           ? { type: 'function_call', id: 'fc-1', call_id: 'call-1', namespace: 'mcp__hhh', name: 'echo', arguments: '{}', status: 'completed' }
-          : { type: 'message', id: 'msg-1', role: 'assistant', status: 'completed', content: [{ type: 'output_text', text: 'DONE', annotations: [] }] };
+          : shellOnly && bodies.length === 1
+            ? { type: 'custom_tool_call', id: 'scheduled-shell-call', call_id: 'scheduled-shell-1', name: 'exec',
+                input: 'text(await tools.exec_command({cmd:"printf %s%s CINDY_SCHEDULED_ SHELL_CANARY"}));' }
+            : { type: 'message', id: 'msg-1', role: 'assistant', status: 'completed', content: [{ type: 'output_text', text: 'DONE', annotations: [] }] };
         const events = [
           { type: 'response.created', response: { id: 'r1', status: 'in_progress', output: [] } },
           { type: 'response.output_item.done', output_index: 0, item },
@@ -230,6 +233,13 @@ describe.skipIf(!binaryPath)('Codex device-hosted guest with a real app-server',
         expect(exposesWeb).toBe(!shellOnly);
         expect(JSON.stringify(request.tools)).toMatch(/exec_command|shell_command/);
         expect(hostToolCalls).toBe(0);
+        if (shellOnly) {
+          const shellOutput = bodies.slice(1).flatMap(body => JSON.parse(body).input ?? []).some(
+            item => item.type === 'custom_tool_call_output' && item.call_id === 'scheduled-shell-1' &&
+              JSON.stringify(item.output).includes('CINDY_SCHEDULED_SHELL_CANARY'),
+          );
+          expect(shellOutput).toBe(true);
+        }
         const threadId = handle.id;
         await handle.close();
         if (shellOnly) {

@@ -700,6 +700,24 @@ describe('Scheduler', () => {
     expect(cleared.codexToolPolicy).toBeUndefined();
   });
 
+  it('replaces execution settings on mode changes and does not clear a script when clearing an absent Codex policy', async () => {
+    const job = await h.scheduler.create({ ...baseInput, agentKind: 'codex', codexToolPolicy: 'shell-only' });
+    const scriptConfig = { command: 'node job.mjs', capabilities: [] };
+    await expect(h.scheduler.update(job.id, { executionMode: 'script' })).rejects.toThrow('non-empty command');
+    const script = await h.scheduler.update(job.id, {
+      executionMode: 'script', workspaceKind: 'project', workingDir: '/repo', scriptConfig,
+    });
+    expect(script.codexToolPolicy).toBeUndefined();
+    expect((await h.scheduler.update(job.id, { codexToolPolicy: null })).scriptConfig).toEqual(scriptConfig);
+    const defaultAgent = await h.scheduler.update(job.id, { executionMode: 'agent' });
+    expect(defaultAgent.scriptConfig).toBeUndefined();
+    expect(defaultAgent.codexToolPolicy).toBeUndefined();
+    await h.scheduler.update(job.id, { executionMode: 'script', scriptConfig });
+    const restricted = await h.scheduler.update(job.id, { executionMode: 'agent', codexToolPolicy: 'shell-only' });
+    expect(restricted.scriptConfig).toBeUndefined();
+    expect(restricted.codexToolPolicy).toBe('shell-only');
+  });
+
   // Plugin engines (docs/plans/acp-plugin-bridge.md, 2026-11-19): unit through Scheduler.create /
   // update. A plugin engine only runs as a new task each run on the automation host; the minimal
   // failing inputs are a bound/persistent/worktree/remote/script plugin schedule being saved, or an

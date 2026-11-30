@@ -1780,11 +1780,22 @@ export class Scheduler extends EventEmitter {
     }
     const existing = await this.get(id);
     if (!existing) throw new Error(`Schedule not found: ${id}`);
-    // script_config also stores the independent agent's tool policy. Clearing
-    // an already absent script payload must not erase a saved policy.
-    if (existing.codexToolPolicy && !Object.prototype.hasOwnProperty.call(patch, 'codexToolPolicy') &&
-        Object.prototype.hasOwnProperty.call(patch, 'scriptConfig')) {
+    // Both execution types share one storage slot. Only switch its arm after
+    // validating the resulting mode; an unrelated edit leaves the slot alone.
+    const previousExecutionMode = existing.executionMode ?? 'agent';
+    if (patch.executionMode && patch.executionMode !== previousExecutionMode) {
+      if (patch.executionMode === 'script' && !Object.prototype.hasOwnProperty.call(patch, 'codexToolPolicy')) {
+        updates.codexToolPolicy = undefined;
+      }
+      if (patch.executionMode === 'agent') {
+        if (updates.scriptConfig) throw new Error('Agent execution does not accept script configuration');
+        updates.scriptConfig = undefined;
+      }
+    } else if (existing.codexToolPolicy && !Object.prototype.hasOwnProperty.call(patch, 'codexToolPolicy') && Object.prototype.hasOwnProperty.call(patch, 'scriptConfig')) {
       updates.codexToolPolicy = existing.codexToolPolicy;
+    } else if (!existing.codexToolPolicy && Object.prototype.hasOwnProperty.call(patch, 'codexToolPolicy') && !updates.codexToolPolicy) {
+      // A clear on a schedule without a policy must not overwrite its script.
+      delete updates.codexToolPolicy;
     }
     if (Object.prototype.hasOwnProperty.call(patch, 'webhookTrigger')) {
       updates.webhookTrigger = normalizeWebhookTrigger(patch.webhookTrigger, existing.webhookTrigger, this.generateId);

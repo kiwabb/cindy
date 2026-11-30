@@ -441,6 +441,7 @@ it('round trips the scheduled Codex tool policy and preserves legacy defaults', 
   const input = baseSchedule({ codexToolPolicy: 'shell-only' });
   const stored = scheduleCreateToRow(input).scriptConfig!;
   expect(scheduleToCamel(baseRow({ scriptConfig: stored })).codexToolPolicy).toBe('shell-only');
+  expect(scheduleToCamel(baseRow({ scriptConfig: '{"agentToolPolicy":"shell-only","command":"node old.mjs"}' })).scriptConfig).toBeUndefined();
   expect(schedulePatchToRow({ name: 'new name' })).not.toHaveProperty('scriptConfig');
   expect(schedulePatchToRow({ codexToolPolicy: undefined })).toEqual({ scriptConfig: null });
 });
