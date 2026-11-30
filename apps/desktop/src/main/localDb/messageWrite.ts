@@ -1,5 +1,7 @@
 import { createId } from '@paralleldrive/cuid2';
 import { and, eq } from 'drizzle-orm';
+import type { CompanionPhotoPublication } from './client/tx/types.js';
+import { isDbTransportOutcomeUnknown } from './client/DbTransport.js';
 import type { DbClient } from './client/DbClient.js';
 import { messages, sessions } from './schema.js';
 import { messageCreateToRow } from './mapper.js';
@@ -18,6 +20,7 @@ export interface MessageWriteBody {
 export interface MessageWriteOptions {
   expectedClearBoundaryMs?: number | null;
   beforePublish?: () => Promise<void>;
+  companionMedia?: CompanionPhotoPublication;
   requireNoUserMessage?: boolean;
 }
 
@@ -31,6 +34,7 @@ export async function writeMessageRow(
   opts?: MessageWriteOptions,
 ): Promise<{ row: MessageRow; created: boolean }> {
   const db = dbClient.drizzle;
+  if (opts?.companionMedia && !opts.beforePublish) throw new Error('Companion media requires guarded publication');
   const guarded =
     opts !== undefined && Object.prototype.hasOwnProperty.call(opts, 'expectedClearBoundaryMs');
   const expected = guarded ? opts?.expectedClearBoundaryMs : undefined;
@@ -75,6 +79,7 @@ export async function writeMessageRow(
     createdAt: insertRow.createdAt,
     guarded,
     expectedClearBoundaryMs: guarded ? (expected ?? null) : undefined,
+    ...(opts?.companionMedia ? { companionMedia: opts.companionMedia } : {}),
     ...(opts?.requireNoUserMessage ? { requireNoUserMessage: true } : {}),
   };
   try {
@@ -103,7 +108,11 @@ export async function writeMessageRow(
               eq(messages.clientId, body.clientId),
             ),
           )
-          .limit(1);
+          .limit(1)
+          .catch(readError => {
+            if (opts.companionMedia && isDbTransportOutcomeUnknown(error)) throw error;
+            throw readError;
+          });
         if (
           !committed ||
           committed.role !== insertArgs.role ||
@@ -157,6 +166,7 @@ export async function writeMessageRow(
     }
   } catch (err) {
     if (opts?.beforePublish) {
+      if (opts.companionMedia && isDbTransportOutcomeUnknown(err)) throw err;
       await dbClient.tx('message.insert', { ...insertArgs, publication: 'discard' });
       throw err;
     }

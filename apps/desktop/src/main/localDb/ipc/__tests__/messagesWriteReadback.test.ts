@@ -227,6 +227,77 @@ describe('message write paths avoid large-content readback', () => {
     expect(h.mediaRefCalls).toEqual([]);
   });
 
+  it('publishes a companion photo and its exact message reference atomically', async () => {
+    const hash = 'a'.repeat(64);
+    const sqlite = h.sqlite!;
+    sqlite.exec(`
+      ALTER TABLE sessions ADD COLUMN source TEXT;
+      UPDATE sessions SET source = 'bot';
+      CREATE TABLE bot_profiles(id TEXT, canonical_session_id TEXT, status TEXT);
+      CREATE TABLE bot_session_links(bot_id TEXT, session_id TEXT, role TEXT, archived_at INTEGER, profile_version INTEGER);
+      INSERT INTO bot_profiles VALUES ('bot', 's1', 'active');
+      INSERT INTO bot_session_links VALUES ('bot', 's1', 'canonical', NULL, 1);
+      CREATE TABLE media_blobs(hash TEXT PRIMARY KEY, is_cache INTEGER);
+      CREATE TABLE media_refs(id TEXT PRIMARY KEY, hash TEXT, ref_kind TEXT, ref_id TEXT, origin_session_id TEXT,
+        origin_kind TEXT, origin_id TEXT, created_at INTEGER);
+      INSERT INTO media_refs VALUES ('other-ref', '${hash}', 'message', 'other-row', 's1', 'tool', NULL, 1);
+    `);
+    const asset = { hash, botId: 'bot', profileVersion: 1, clearBoundary: null };
+    const { tapWindowBroadcast } = await import('../../../device-link/broadcast-tap');
+    vi.mocked(tapWindowBroadcast).mockClear();
+    const write = (job: string, guard = async () => {}, shouldBroadcast?: () => boolean, linkedHash = hash) =>
+      createMessage('s1', {
+        clientId: `host-companion-media-${job}`, role: 'assistant',
+        content: `![照片](cindy-media://blobs/${linkedHash}.png)`,
+        agentMeta: { companionMedia: { version: 1, kind: 'candid', assetId: hash, storage: 'message' } },
+      }, { beforePublish: guard, deferMediaRefs: true, companionMedia: asset, shouldBroadcast });
+    const refs = () => sqlite.prepare('SELECT ref_id FROM media_refs ORDER BY ref_id').pluck().all();
+    const messageCount = () => sqlite.prepare('SELECT count(*) FROM messages').pluck().get();
+
+    // The recycler won before the transaction. Never publish without a blob ledger row.
+    await expect(write('missing')).rejects.toThrow('COMPANION_MEDIA_BLOB_UNAVAILABLE');
+    expect(messageCount()).toBe(0);
+
+    sqlite.prepare('INSERT INTO media_blobs VALUES (?, 0)').run(hash);
+    await expect(write('wrong-link', undefined, undefined, 'c'.repeat(64)))
+      .rejects.toThrow('COMPANION_MEDIA_INVALID_RECEIPT');
+    await expect(write('cancel-before', async () => { throw new Error('cancelled before publish'); }))
+      .rejects.toThrow('cancelled before publish');
+    await expect(write('moved', async () => {
+      sqlite.prepare('UPDATE bot_session_links SET profile_version = 2').run();
+    })).rejects.toThrow('COMPANION_MEDIA_STALE');
+    sqlite.prepare('UPDATE bot_session_links SET profile_version = 1').run();
+    expect(messageCount()).toBe(0);
+
+    // Simulate a durable commit whose broadcast never occurred. Retry reads its receipt,
+    // with no additional message transaction or broadcast.
+    const saved = await write('committed', undefined, () => false);
+    expect(await write('committed')).toEqual(saved);
+    expect(tapWindowBroadcast).not.toHaveBeenCalled();
+    expect(messageCount()).toBe(1);
+    expect(refs()).toEqual([saved.id, 'other-row'].sort());
+
+    let calls = 0;
+    await expect(write('cancelled', async () => {
+      if (++calls === 2) throw new Error('cancelled at publish receipt');
+    })).rejects.toThrow('cancelled at publish receipt');
+    expect(messageCount()).toBe(1);
+    expect(refs()).toEqual([saved.id, 'other-row'].sort());
+
+    const phases: Array<string | undefined> = [];
+    h.client.tx.mockImplementation(async (name: string, args: { publication?: string }) => {
+      phases.push(args.publication);
+      if (args.publication === 'publish') {
+        throw Object.assign(new Error('lost reply'), { code: 'DB_TRANSPORT_OUTCOME_UNKNOWN' });
+      }
+      return runInprocTx(sqlite, { name, args });
+    });
+    await expect(write('unknown')).rejects.toMatchObject({ code: 'DB_TRANSPORT_OUTCOME_UNKNOWN' });
+    expect(phases).toEqual(['stage', 'publish']);
+    expect(messageCount()).toBe(1);
+    expect(refs()).toEqual([saved.id, 'other-row'].sort());
+  });
+
   // Unit, #9801 performance contract: the existing tests only checked the index,
   // after the producer had already resolved an extra owner stamp for no listener.
   it('does no extra owner lookup or DB work for an unsubscribed message broadcast', () => {

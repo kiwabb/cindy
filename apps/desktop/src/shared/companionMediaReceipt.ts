@@ -5,4 +5,5 @@ export interface CompanionMediaReceipt {
   version: 1;
   kind: 'selfie' | 'candid' | 'voice';
   assetId: string;
+  storage?: 'message';
 }

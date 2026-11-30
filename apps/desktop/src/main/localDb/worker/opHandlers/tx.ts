@@ -1,3 +1,5 @@
+import { applyCompanionPhotoRef } from './companionMediaRef.js';
+import type { CompanionPhotoPublication } from '../../client/tx/types.js';
 import { PROJECT_ARCHIVE_GUARD_SQL, type ProjectArchiveGuard } from '../../projectArchiveGuard.js';
 import { deleteDeletedSessionViewStates, saveMcpAppViewState } from './mcpAppViewState.js';
 import { fastModeFromStorage, fastModeToStorage } from '@cindy/maker-shared';
@@ -1697,6 +1699,11 @@ function messageInsert(db: Database.Database, args: unknown): { changes: number 
         )
         .run(id, clientId, sessionId, role, content, toolUseId, agentMeta, agentKind, createdAt)
         .changes;
+    }
+    if (changes > 0 && payload.companionMedia &&
+        (payload.publication === 'publish' || payload.publication === 'rollback')) {
+      applyCompanionPhotoRef(db, payload.publication,
+        { id, sessionId, clientId, role, content, agentMeta, createdAt }, payload.companionMedia as CompanionPhotoPublication);
     }
     if (changes > 0 && (!payload.publication || payload.publication === 'publish' || payload.publication === 'rollback')) {
       if (role === 'user' || role === 'assistant') {

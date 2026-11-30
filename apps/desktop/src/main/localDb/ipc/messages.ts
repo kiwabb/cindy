@@ -6,6 +6,7 @@ import { parseAgentMetaRecord, patchMessageAgentMetaWithResultRow, findVisibleTo
   writeMessageContentRow, rollbackAssistantMessageRow, readVisiblePiUserEntry } from '../messageMutations.js';
 import type { MessageAgentMetaPatchResult, VisibleToolUseMessageLink } from '../messageMutations.js';
 export type { MessageAgentMetaPatchResult, VisibleToolUseMessageLink } from '../messageMutations.js';
+import type { CompanionPhotoPublication } from '../client/tx/types.js';
 import { writeMessageRow } from '../messageWrite.js';
 import { scheduleNativeHistoryBackupCleanup } from '../../remote-agent/controller/nativeHistoryBackup.js';
 /**
@@ -1359,6 +1360,8 @@ export async function createMessage(
     beforePublish?: () => Promise<void>;
     /** Host delivery owns its guarded attachment commit and compensation. */
     deferMediaRefs?: boolean;
+    /** Host-only: publish a generated photo with its native message reference in one transaction. */
+    companionMedia?: CompanionPhotoPublication;
     /**
      * Optional clear-boundary compare-and-set for optimistic user sends.  The
      * insert is accepted only while the session still has this exact
@@ -1409,7 +1412,7 @@ export async function createMessage(
     body.role === 'user' &&
     opts !== undefined &&
     Object.prototype.hasOwnProperty.call(opts, 'expectedClearBoundaryMs');
-  if (!opts?.deferMediaRefs) {
+  if (!opts?.deferMediaRefs && !opts?.companionMedia) {
     const mediaWrite = trackMessageMediaWrite(dbClient, row.id, commitMediaRefs());
     if (shouldAwaitMediaRefs) await mediaWrite;
   }

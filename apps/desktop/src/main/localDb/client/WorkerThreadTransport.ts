@@ -1,3 +1,4 @@
+import { applyCompanionPhotoRef } from '../worker/opHandlers/companionMediaRef.js';
 import { PROJECT_ARCHIVE_GUARD_SQL } from '../projectArchiveGuard.js';
 import { deleteDeletedSessionViewStates, saveMcpAppViewState, viewStateCardSql, assertViewStateCard } from '../worker/opHandlers/mcpAppViewState.js';
 import { fastModeToStorage } from '@cindy/maker-shared';
@@ -32,6 +33,7 @@ import { isSqliteCorruption, createCorruptDbUnavailableError } from './sqliteCor
 import { isBackgroundDbRpc } from './rpcAdmission.js';
 
 const WORKER_CODE = `
+const applyCompanionPhotoRef = ${applyCompanionPhotoRef.toString()};
 const isSqliteCorruption = ${isSqliteCorruption.toString()};
 const createCorruptDbUnavailableError = ${createCorruptDbUnavailableError.toString()};
 let corruptionError = null;
@@ -854,6 +856,11 @@ function messageInsert(readyDb, args) {
       changes = readyDb.prepare(
         'INSERT INTO messages (id, client_id, session_id, role, content, tool_use_id, agent_meta, agent_kind, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)',
       ).run(id, clientId, sessionId, role, content, toolUseId, agentMeta, agentKind, createdAt).changes;
+    }
+    if (changes > 0 && payload.companionMedia &&
+        (payload.publication === 'publish' || payload.publication === 'rollback')) {
+      applyCompanionPhotoRef(readyDb, payload.publication,
+        { id, sessionId, clientId, role, content, agentMeta, createdAt }, payload.companionMedia);
     }
     if (changes > 0 && (!payload.publication || payload.publication === 'publish' || payload.publication === 'rollback')) {
       if (role === 'user' || role === 'assistant') {

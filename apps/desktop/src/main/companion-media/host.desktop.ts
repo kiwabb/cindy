@@ -1,6 +1,7 @@
-import { and, desc, eq, gte, gt, isNull, like, lt, or, sql } from 'drizzle-orm';
+import { and, desc, eq, exists, gte, gt, isNull, like, lt, or, sql } from 'drizzle-orm';
 import { COMPANION_MEDIA_CLIENT_PREFIX } from '../../shared/companionMediaReceipt.js';
 import { getActiveAppSession, isAppSessionBoundaryPending, ownerScopedUserDataPath } from '../appSessionState.js';
+import { withBlobLifecycleLock } from '../cindy-media/blobLifecycleLock.js';
 import { blobUrl, openBlobFile } from '../cindy-media/blobStore.desktop.js';
 import {
   captureDataOwnerBroadcastScope,
@@ -24,7 +25,7 @@ interface DesktopMediaBinding {
   /** Host-owned selection/operation fence. Must invalidate on partner switches. */
   isCurrent(): boolean;
   /** Grant from a trusted selected asset or producer receipt. Never from model/renderer input. */
-  hasAssetGrant(input: { assetId: string; jobId: string; purpose: 'reference' | 'reply' }): boolean;
+  hasAssetGrant(input: { assetId: string; jobId: string; purpose: 'reference' | 'reply' | 'generated' }): boolean;
   /** The verified schedule reader on the integration branch. Omit to disable life-plan input. */
   createLifeScheduleReader?(input: {
     ownerRoot: string; botHome: string; isCurrent(): boolean; now(): Date;
@@ -65,7 +66,7 @@ export function bindDesktopCompanionMedia(binding: DesktopMediaBinding) {
     gt(messages.createdAt, sql<number>`coalesce((select cleared_at from sessions where id = ${sessionId}), -1)`),
   );
 
-  return createNativeCompanionMedia({
+  const host = createNativeCompanionMedia({
     isCurrent,
     now: () => new Date(),
     async readTarget() {
@@ -94,17 +95,23 @@ export function bindDesktopCompanionMedia(binding: DesktopMediaBinding) {
         ownerRoot, botHome: botProfileDir(ownerRoot, botId), isCurrent, now: () => at,
       })(soul);
     },
-    async readAsset(_target, assetId, purpose, jobId) {
-      const granted = () => purpose === 'album' ||
+    async readAsset(_target, assetId, purpose, jobId, messageId) {
+      const granted = () => purpose === 'album' || purpose === 'committed' ||
         (!!jobId && binding.hasAssetGrant({ assetId, jobId, purpose }));
       if (!HASH.test(assetId) || !isCurrent() || !granted()) return;
+      const sessionRef = and(eq(mediaRefs.refKind, 'session-attachment'), eq(mediaRefs.refId, sessionId),
+        eq(mediaRefs.originKind, purpose === 'reference' ? 'user' : 'tool'));
+      const messageRef = jobId && messageId ? and(eq(mediaRefs.refKind, 'message'),
+        eq(mediaRefs.refId, messageId), eq(mediaRefs.originId, COMPANION_MEDIA_CLIENT_PREFIX + jobId),
+        eq(mediaRefs.originKind, 'tool')) : sql`0`;
+      const ownership = purpose === 'committed' ? messageRef
+        : sessionRef;
       const [asset] = await db.select({
         mime: mediaBlobs.mimeType, ext: mediaBlobs.ext, bytes: mediaBlobs.bytes,
-      }).from(mediaBlobs).innerJoin(mediaRefs, eq(mediaRefs.hash, mediaBlobs.hash))
+      }).from(mediaBlobs)
         .where(and(eq(mediaBlobs.hash, assetId), eq(mediaBlobs.isCache, false),
-          eq(mediaRefs.refKind, 'session-attachment'), eq(mediaRefs.refId, sessionId),
-          eq(mediaRefs.originSessionId, sessionId),
-          eq(mediaRefs.originKind, purpose === 'reference' ? 'user' : 'tool')))
+          purpose === 'generated' ? undefined : exists(db.select({ one: sql`1` }).from(mediaRefs)
+            .where(and(eq(mediaRefs.hash, assetId), eq(mediaRefs.originSessionId, sessionId), ownership)))))
         .limit(1);
       if (!asset || !isCurrent() || !granted()) return;
       try {
@@ -118,7 +125,8 @@ export function bindDesktopCompanionMedia(binding: DesktopMediaBinding) {
         // Deleted, unreadable or replaced storage is not a usable attachment.
       }
     },
-    lock: (action) => withBotProfileLocks([botId], () => withSendToSessionLock(sessionId, action)),
+    lock: (action, hash) => withBotProfileLocks([botId], () => withSendToSessionLock(sessionId,
+      () => hash ? withBlobLifecycleLock(hash, action) : action())),
     async readRow(clientId) {
       const [row] = await db.select().from(messages)
         .where(and(visible, eq(messages.clientId, clientId))).limit(1);
@@ -140,13 +148,13 @@ export function bindDesktopCompanionMedia(binding: DesktopMediaBinding) {
         return media ? [media] : [];
       });
     },
-    async write(body, check, target, signal) {
+    async write(body, check, target, signal, newAssetId) {
       if (signal?.aborted || !isCurrent() || getDbClient() !== client) throw new Error('COMPANION_MEDIA_STALE');
       const saved = await createMessage(sessionId, { ...body, agentKind: target.agentKind }, {
         beforePublish: check,
-        // Admission already checks the canonical chat's native reference. Never create or remove
-        // a reference here, even if the message write fails or is cancelled.
         deferMediaRefs: true,
+        ...(newAssetId ? { companionMedia: { hash: newAssetId, botId, profileVersion: target.generation,
+          clearBoundary: target.clearBoundary } } : {}),
         broadcastOwnerScope: broadcastScope,
         shouldBroadcast: () => !signal?.aborted && isCurrent(),
       });
@@ -156,4 +164,20 @@ export function bindDesktopCompanionMedia(binding: DesktopMediaBinding) {
       return committed;
     },
   });
+
+  return {
+    prepare: host.prepare,
+    readLifeState: host.readLifeState,
+    readAlbum: host.readAlbum,
+    findPublishedPhoto: host.findPublishedPhoto,
+    publish: (job: Parameters<typeof host.publish>[0], id: string, caption: string, signal?: AbortSignal) =>
+      host.publish(job, id, caption, signal),
+    /** Call after guarded ingestMedia(refs: [], isCache: false) and an exact job/asset grant.
+     * On an unknown write outcome only query findPublishedPhoto; absence does not authorize a retry.
+     */
+    async publishGeneratedPhoto(job: Parameters<typeof host.publish>[0], id: string, caption: string, signal?: AbortSignal) {
+      if (!HASH.test(id)) throw new Error('COMPANION_MEDIA_ASSET_UNAVAILABLE');
+      return host.publish(job, id, caption, signal, true);
+    },
+  };
 }

@@ -415,6 +415,13 @@ export interface ContextRebuildArgs {
   };
 }
 
+export interface CompanionPhotoPublication {
+  hash: string;
+  botId: string;
+  profileVersion: number;
+  clearBoundary: number | null;
+}
+
 export interface MessageInsertArgs {
   id: string;
   clientId: string;
@@ -431,6 +438,7 @@ export interface MessageInsertArgs {
   requireNoUserMessage?: boolean;
   /** Host-only publication; stages belong to a connection-local TEMP table. */
   publication?: 'stage' | 'publish' | 'discard' | 'rollback';
+  companionMedia?: CompanionPhotoPublication;
 }
 
 export interface MessageUpdateContentArgs {

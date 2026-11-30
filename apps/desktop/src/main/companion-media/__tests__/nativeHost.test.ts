@@ -14,6 +14,7 @@ function fixture() {
   let fail = false;
   let duringWrite: (() => void) | undefined;
   const rows = new Map<string, NativeMediaRow>();
+  const committed = new Set<string>();
   const assets = new Map([[photo.id, photo]]);
   const host = createNativeCompanionMedia({
     isCurrent: () => current,
@@ -22,22 +23,24 @@ function fixture() {
     readLifeSchedule: async (soul) => soul === target.soul ? {
       date: '2026-11-30', timezone: 'Asia/Shanghai', start: '15:00', end: '16:00', activity: '泡茶',
     } : undefined,
-    readAsset: async (_target, id) => assets.get(id),
+    readAsset: async (_target, id, purpose, _jobId, messageId) =>
+      purpose !== 'committed' || (messageId && committed.has(messageId)) ? assets.get(id) : undefined,
     lock: async action => action(),
     readRow: async (clientId) => rows.get(clientId),
     listRows: async () => [...rows.values()],
-    write: async (body, check) => {
+    write: async (body, check, _target, _signal, newAssetId) => {
       await check();
       duringWrite?.();
       await check();
       if (fail) throw new Error('write failed');
       const row = { ...body, id: 'persisted-row' };
       rows.set(row.clientId, row);
+      if (newAssetId) committed.add(row.id);
       return row;
     },
   });
   return {
-    host, rows, assets,
+    host, rows, assets, committed,
     switchAway: () => { current = false; },
     advanceSlot: () => { now = new Date('2026-11-30T08:00:00Z'); },
     clearChat: () => { session = { ...target, clearBoundary: 200 }; },
@@ -79,6 +82,18 @@ describe('native companion media publication', () => {
       expect(f.assets.has(photo.id)).toBe(true);
     },
   );
+
+  it('recovers generated jobs only through a matching message reference', async () => {
+    const { host, committed } = fixture();
+    const prepared = await host.prepare({ id: 'job-a', kind: 'candid', useLifeState: false });
+    if (!prepared) throw new Error('missing prepared job');
+    const row = await host.publish(prepared, photo.id, '', undefined, true);
+    expect(row.agentMeta.companionMedia.storage).toBe('message');
+    expect(await host.findPublishedPhoto('job-a')).toEqual(row);
+    committed.delete(row.id);
+    expect(await host.findPublishedPhoto('job-a')).toBeUndefined();
+    expect(await host.readAlbum({ limit: 10 })).toEqual([]);
+  });
 
   it('leaves voice unavailable until a final assistant row can own the audio attachment', async () => {
     const { host, rows } = fixture();

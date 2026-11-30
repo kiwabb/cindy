@@ -3479,6 +3479,44 @@ describe('db worker tx handlers', () => {
   });
 
 
+  it.each([false, true])('recovers photo message and reference together after DB worker reopen (inline=%s)', async useInlineWorker => {
+    await withClient(async (client, reopen) => {
+      await seedSession(client, 'photo-chat', { source: 'bot' });
+      for (const sql of [
+        'CREATE TABLE bot_profiles(id TEXT, canonical_session_id TEXT, status TEXT)',
+        'CREATE TABLE bot_session_links(bot_id TEXT, session_id TEXT, role TEXT, archived_at INTEGER, profile_version INTEGER)',
+        'CREATE TABLE media_blobs(hash TEXT PRIMARY KEY, is_cache INTEGER)',
+        'CREATE TABLE media_refs(id TEXT PRIMARY KEY, hash TEXT REFERENCES media_blobs(hash), ref_kind TEXT, ref_id TEXT, origin_session_id TEXT, origin_kind TEXT, origin_id TEXT, created_at INTEGER)',
+        "INSERT INTO bot_profiles VALUES ('photo-bot', 'photo-chat', 'active')",
+        "INSERT INTO bot_session_links VALUES ('photo-bot', 'photo-chat', 'canonical', NULL, 1)",
+      ]) await client.exec(sql);
+      const hash = 'b'.repeat(64);
+      const args = {
+        id: 'photo-row', clientId: 'host-companion-media-photo-job', sessionId: 'photo-chat',
+        role: 'assistant', content: `![照片](cindy-media://blobs/${hash}.png)`,
+        toolUseId: null, agentKind: 'pi', createdAt: 1, guarded: false,
+        agentMeta: JSON.stringify({ companionMedia: { version: 1, kind: 'candid', assetId: hash, storage: 'message' } }),
+        companionMedia: { hash, botId: 'photo-bot', profileVersion: 1, clearBoundary: null },
+      };
+      await client.tx('message.insert', { ...args, publication: 'stage' });
+      await expect(client.tx('message.insert', { ...args, publication: 'publish' }))
+        .rejects.toThrow('COMPANION_MEDIA_BLOB_UNAVAILABLE');
+      await expect(client.query('SELECT id FROM messages')).resolves.toEqual([]);
+
+      await client.exec('INSERT INTO media_blobs VALUES (?, 0)', [hash]);
+      await client.tx('message.insert', { ...args, publication: 'publish' });
+      // This uses the actual worker transaction with no Main-process notifications.
+      const restarted = await reopen();
+      await expect(restarted.query('SELECT id, client_id FROM messages')).resolves.toEqual([
+        { id: args.id, client_id: args.clientId },
+      ]);
+      await expect(restarted.query('SELECT hash, ref_id, origin_id FROM media_refs')).resolves.toEqual([
+        { hash, ref_id: args.id, origin_id: args.clientId },
+      ]);
+      await expect(restarted.tx('message.insert', { ...args, publication: 'publish' })).resolves.toEqual({ changes: 0 });
+    }, { useInlineWorker });
+  });
+
   it.each([false, true])('commits remote Worker routing and the open receipt atomically (inline=%s)', async useInlineWorker => {
     await withClient(async client => {
       await seedSession(client, 'lead');
