@@ -78,22 +78,23 @@ export function remoteFileVersionCache(
       const stat = await fs.lstat(hit.absPath).catch(() => null);
       assertCurrent();
       if (!stat?.isFile() || stat.size !== size) return null;
-      if (retained) {
-        // A preview miss must not hit the same corrupt bytes through filePeer.
-        const file = await fs.open(hit.absPath, constants.O_RDONLY | constants.O_NOFOLLOW).catch(() => null);
-        if (!file) return null;
-        try {
-          const hash = createHash('sha256');
-          for await (const chunk of file.createReadStream({ autoClose: false })) {
-            assertCurrent();
-            hash.update(chunk);
-          }
-          if (hash.digest('hex') !== hit.hash) return null;
-        } finally {
-          await file.close();
-        }
+      // Both versioned and retained indexes point to content-addressed blobs.
+      const file = await fs.open(hit.absPath, constants.O_RDONLY | constants.O_NOFOLLOW).catch(() => null);
+      if (!file) {
         assertCurrent();
+        return null;
       }
+      try {
+        const hash = createHash('sha256');
+        for await (const chunk of file.createReadStream({ autoClose: false })) {
+          assertCurrent();
+          hash.update(chunk);
+        }
+        if (hash.digest('hex') !== hit.hash) return null;
+      } finally {
+        await file.close();
+      }
+      assertCurrent();
       return hit.absPath;
     },
     async put(file: string | Buffer): Promise<void> {

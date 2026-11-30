@@ -152,3 +152,17 @@ it.each(['missing', 'corrupt'])('does not index or rewrite %s managed bytes at t
   if (damage === 'missing') await expect(fs.stat(existing.absPath)).rejects.toMatchObject({ code: 'ENOENT' });
   else expect(await fs.readFile(existing.absPath)).toEqual(corrupted);
 });
+
+it('misses an indexed ordinary media entry after same-length corruption', async () => {
+  const cache = remoteFileVersionCache('device', 'mutable-path', metadata)!;
+  await cache.put(png);
+  const cached = await cache.get();
+  expect(cached).not.toBeNull();
+
+  const damaged = Buffer.from(png);
+  damaged[damaged.length - 1] ^= 1;
+  await fs.writeFile(cached!, damaged);
+
+  expect(await cache.get()).toBeNull();
+  expect(await fs.readFile(cached!)).toEqual(damaged);
+});
