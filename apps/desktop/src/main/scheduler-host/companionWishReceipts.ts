@@ -24,6 +24,28 @@ type Entry = z.infer<typeof entry>;
 type Delivered = Extract<Entry, { status: 'delivered' }>;
 type NativeMessage = Pick<Message, 'id' | 'sessionId' | 'clientId' | 'createdAt' | 'role' | 'agentMeta'>;
 
+declare const fallbackBrand: unique symbol;
+export type WishFallbackCapability = { readonly [fallbackBrand]: true };
+
+type FallbackBinding = Pick<Binding, 'ownerId' | 'botId'> & {
+  ownerRoot: string;
+  slotId: string;
+  wishId: string;
+  attemptId: string;
+};
+const fallbackCapabilities = new WeakMap<WishFallbackCapability, FallbackBinding & { assertCurrent(): void }>();
+
+/** A persisted receipt is evidence, never a renewable fallback grant. */
+export function takeWishFallback(capability: WishFallbackCapability, binding: FallbackBinding) {
+  const grant = fallbackCapabilities.get(capability);
+  if (!grant || grant.ownerRoot !== binding.ownerRoot || grant.ownerId !== binding.ownerId
+    || grant.botId !== binding.botId || grant.slotId !== binding.slotId || grant.wishId !== binding.wishId
+    || grant.attemptId !== binding.attemptId) return null;
+  grant.assertCurrent();
+  fallbackCapabilities.delete(capability);
+  return grant.assertCurrent;
+}
+
 interface PublicationHost {
   ownerRoot: string;
   binding: Binding;
@@ -110,7 +132,7 @@ export function createCompanionWishReceipts(host: PublicationHost) {
       });
     },
     async attempt(slotId: string, wishId: string, attemptId: string): Promise<
-      { receipt: Entry; cooldown?: 'recorded' | 'pending' } | null
+      { receipt: Entry; cooldown?: 'recorded' | 'pending'; fallback?: WishFallbackCapability } | null
     > {
       const key = keyFor(slotId);
       assertId(attemptId);
@@ -164,7 +186,12 @@ export function createCompanionWishReceipts(host: PublicationHost) {
           state.slots[key] = receipt;
           return { value: undefined, changed: true };
         });
-        if (receipt.status !== 'delivered') return { receipt };
+        if (receipt.status === 'confirmed-unsent') {
+          current();
+          const fallback = Object.freeze({}) as WishFallbackCapability;
+          fallbackCapabilities.set(fallback, { ...scope, ownerRoot: host.ownerRoot, slotId, wishId, attemptId, assertCurrent: current });
+          return { receipt, fallback };
+        }
         try {
           await writeCooldown(receipt);
           return { receipt, cooldown: 'recorded' };

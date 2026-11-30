@@ -261,25 +261,41 @@ it('blocks a reopened slot and falls back only on its matching confirmed-unsent 
   const first = await prepareOriginalCompanionDraft(selection, authorization);
   expect(first?.candidate).toMatchObject({ kind: 'wish', id: wish.id });
   const attemptId = 'attempt';
+  const publish = vi.fn<Parameters<typeof createCompanionWishReceipts>[0]['publish']>();
+  const options = {
+    ownerRoot: root, binding, assertCurrent, publish,
+    beforeDispatch: async () => 'confirmed-unsent' as const,
+    withPublicationLock: <T,>(action: () => Promise<T>) => withBotProfileLocks([binding.botId], action),
+  };
+  const receipts = createCompanionWishReceipts(options);
+  const durableAuthorization = { ...authorization, readSlotReceipt: receipts.readSlotReceipt };
+  const matching = await prepareOriginalCompanionDraft(selection, durableAuthorization);
+  const secondHandle = await prepareOriginalCompanionDraft(selection, durableAuthorization);
+  const result = await receipts.attempt(selection.slotId, wish.id, attemptId);
+  expect(result?.receipt.status).toBe('confirmed-unsent');
+  const capability = result?.fallback;
+  expect(capability).toBeDefined();
+  if (!capability) throw Error('Missing confirmed non-delivery grant');
+
   receipt = { ...slot, status: 'unknown', wishId: wish.id, attemptId };
-  expect(await first?.afterWish?.(attemptId)).toBeNull();
-  receipt = { ...slot, status: 'confirmed-unsent', wishId: wish.id, attemptId };
-  expect(await first?.afterWish?.(attemptId)).toBeNull();
-  expect(await prepareOriginalCompanionDraft(selection, authorization)).toBeNull();
+  expect(await first?.afterWish?.(capability)).toBeNull();
   receipt = { ...slot, status: 'claimed' };
   expect(await prepareOriginalCompanionDraft(selection, authorization)).toBeNull();
-
   for (const mismatch of [{ wishId: 'different' }, { slotId: 'other-slot' }, { ownerId: 'other-owner' }, { botId: 'other-bot' }, { attemptId: 'other-attempt' }]) {
     receipt = { ...slot, status: 'open' };
     const initial = await prepareOriginalCompanionDraft(selection, authorization);
     receipt = { ...slot, status: 'confirmed-unsent', wishId: wish.id, attemptId, ...mismatch };
-    expect(await initial?.afterWish?.(attemptId)).toBeNull();
+    expect(await initial?.afterWish?.(capability)).toBeNull();
   }
-  receipt = { ...slot, status: 'open' };
-  const matching = await prepareOriginalCompanionDraft(selection, authorization);
-  receipt = { ...slot, status: 'confirmed-unsent', wishId: wish.id, attemptId };
-  expect(await matching?.afterWish?.(attemptId)).toMatchObject({ kind: 'date', occurrences: [{ label: 'Fixture date' }] });
-  expect(await matching?.afterWish?.(attemptId)).toBeNull();
+  const reopened = createCompanionWishReceipts(options);
+  expect(await reopened.readSlotReceipt(selection.slotId)).toMatchObject({ status: 'confirmed-unsent', attemptId });
+  expect(await reopened.attempt(selection.slotId, wish.id, attemptId)).toBeNull();
+  expect(await prepareOriginalCompanionDraft(selection, { ...authorization, readSlotReceipt: reopened.readSlotReceipt })).toBeNull();
+  expect(await matching?.afterWish?.({ ...capability })).toBeNull();
+  const fallbacks = await Promise.all([matching?.afterWish?.(capability), secondHandle?.afterWish?.(capability)]);
+  expect(fallbacks.filter(Boolean)).toMatchObject([{ kind: 'date', occurrences: [{ label: 'Fixture date' }] }]);
+  expect(await matching?.afterWish?.(capability)).toBeNull();
+  expect(publish).not.toHaveBeenCalled();
   receipt = { ...slot, status: 'open' };
   await expect(prepareOriginalCompanionDraft(selection, {
     ...authorization, async readSlotReceipt() { revoke(); return receipt; },
@@ -341,6 +357,28 @@ it('persists unknown before native publication and never turns a thrown write in
   });
   // Even with the same fixture root, the other owner cannot read the Wish receipt.
   expect(await anotherOwner.readSlotReceipt('autonomous:revoked')).toMatchObject({ ownerId: 'other-owner', status: 'claimed' });
+}));
+
+// Unit through two independent receipt authorities and the real sidecar lock.
+it('lets only one concurrent slot reach the publisher for the same Wish', () => fixture(async root => {
+  const { api, assertCurrent } = host(root);
+  const wish = await api.commitOwner('approved:wish', 0, add);
+  const publish = vi.fn<Parameters<typeof createCompanionWishReceipts>[0]['publish']>()
+    .mockRejectedValue(Error('publisher lost its acknowledgement'));
+  const options = {
+    ownerRoot: root, binding, assertCurrent, publish,
+    beforeDispatch: async () => 'publish' as const,
+    withPublicationLock: <T,>(action: () => Promise<T>) => action(),
+  };
+  const first = createCompanionWishReceipts(options);
+  const second = createCompanionWishReceipts(options);
+  const results = await Promise.all([
+    first.attempt('autonomous:concurrent-1', wish.id, 'attempt-1'),
+    second.attempt('autonomous:concurrent-2', wish.id, 'attempt-2'),
+  ]);
+  expect(results.filter(Boolean)).toMatchObject([{ receipt: { status: 'unknown' } }]);
+  expect(publish).toHaveBeenCalledOnce();
+  expect(await second.attempt('autonomous:later', wish.id, 'attempt-3')).toBeNull();
 }));
 
 it('keeps confirmed delivery available for atomic, idempotent cooldown repair after reopening', () => fixture(async root => {

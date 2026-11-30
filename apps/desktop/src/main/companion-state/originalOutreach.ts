@@ -61,7 +61,7 @@ export type OriginalOutreach =
 
 /** Original decision order only. The host must separately authorize inputs,
  * acquire a tick, confirm delivery and account for successful publications.
- * Dates deliberately repeat across ticks, pending a product decision. */
+ * Dates deliberately repeat across eligible ticks, as in the original. */
 export function selectOriginalOutreach(input: {
   items: readonly PrivatePlanningItem[];
   timezone: string;
