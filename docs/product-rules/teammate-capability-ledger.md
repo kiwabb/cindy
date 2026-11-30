@@ -64,6 +64,7 @@
 | 后台任务 | `start_session_task`、`check_session_task`、`message_session_task`、`stop_session_task`、路线检查与推进；完成回执与唤醒 | `send_to_session`、`get_task_digest`、插话、停止、队列工具（伙伴主任务已有，[伙伴运行时](cindy-bots-runtime.md) §6.4） | **已并入**（2026-11-08）：伙伴用 `send_to_session` 开普通任务，需要结果时请对方做完用 `send_to_session` 发回；委派工具与服务已移除，旧任务卡、产出与「由谁开的」只读保留（[伙伴运行时](cindy-bots-runtime.md) §6.1） |
 | 工作台 | `get_workbench`、`read_workbench_task`、`continue_workbench_task`、`set_workbench_task_responsibility` | `list_sessions`、`get_chat_history`、`get_task_digest`、`send_to_session`（跨电脑发消息已支持） | 读和继续并入通用工具；「谁负责」保留为通用的任务关系（也是「按项目跟进」的基础）。**V2：已移除**四个工作台工具、`follow` Skill、跟进观察与「自动跟进所有任务」设置；只保留「由这位伙伴开的」记录（`botTaskCreation.ts`），供行头像、伙伴筛选和归属小标使用 |
 | 记忆 | 伙伴记忆独立服务（`botMemoryService.ts`） | Cindy 记忆（`cindy_memory`），按工作目录隔离 | 伙伴即项目后合成一套；保留「全局记忆开关不影响伙伴记忆」。**V2：已合并**为项目记忆，放在 `<workspace>/.cindy/memory/` 随 Git 记版本，仍按伙伴自己的记忆开关（[伙伴运行时](cindy-bots-runtime.md) §4）；夜间学习、每轮学习复盘与工作记忆已移除 |
+| 私有陪伴记录 | `companion_planning` 查看、写入心愿、个人日期和共同清单 | 个人待办与项目文件归属不同 | 只在目标伙伴的本机主人主对话使用。宿主从真实会话判断账号与伙伴；一次确认一项，成功终态且消息落盘才提交。不接自动发送。 |
 | 技能 | `save/list/read_teammate_skill`；核心 / 系统 / 用户三层 | 引擎原生项目技能、SkillHub | 用户技能并入项目技能；核心与系统技能由宿主提供。**V2：**技能就是项目的 `.agents/skills`（`save/list_teammate_skill` 写这里）；系统 Skill 机制已整体移除，伙伴不再挂核心指南 |
 | 关联项目 | `list_teammate_projects`、`set_teammate_project` | `list_projects` | 变成通用的「项目关联其他项目」 |
 | 待办 | `list/update_teammate_todo`、`preflight/record_teammate_todo_event` | 无 | 可升级为项目级待办（通用能力），优先级低。**V2：已移除**待办工具、每天查待办和近况里的待办；未完成项在升级时写进项目的 `CARRYOVER.md` |

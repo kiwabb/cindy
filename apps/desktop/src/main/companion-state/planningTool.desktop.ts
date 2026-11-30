@@ -1,0 +1,155 @@
+import { app } from 'electron';
+import { and, eq, isNull } from 'drizzle-orm';
+import type { LiziMcpSessionContext } from '@cindy/mcps';
+import type { Session } from '@cindy/maker-core';
+import { getDeviceId } from '../authManager.js';
+import { activeOwnerScopeKey, getActiveAppSession, isAppSessionBoundaryPending, ownerScopedUserDataPath } from '../appSessionState.js';
+import { companionHomes } from '../companion-cloud/homes.js';
+import { getSelfDeviceId } from '../device-link/index.js';
+import { getDbClient } from '../localDb/client/current.js';
+import { botProfiles, botSessionLinks, sessions } from '../localDb/schema.js';
+import { withBotProfileLocks } from '../maker-ipc/botProfileLock.js';
+import { localCompanionBindingId } from '../maker-ipc/companionStateAssembly.js';
+import { createLogger } from '../logger.js';
+import { createDesktopCompanionAdapters } from './desktop.js';
+import { captureCompanionOwnerTurn } from './nativeTurns.js';
+import { createPrivatePlanning, parsePrivatePlanningCommand } from './privatePlanning.js';
+
+const log = createLogger('companion-planning');
+
+async function readCanonicalPlanningBot(db: ReturnType<typeof getDbClient>, sessionId: string) {
+  const [row] = await db.drizzle.select({ botId: botProfiles.id }).from(botProfiles)
+    .innerJoin(botSessionLinks, eq(botSessionLinks.botId, botProfiles.id))
+    .innerJoin(sessions, eq(sessions.id, botSessionLinks.sessionId))
+    .where(and(eq(botProfiles.canonicalSessionId, sessionId), eq(botSessionLinks.sessionId, sessionId),
+      eq(botSessionLinks.role, 'canonical'), isNull(botSessionLinks.archivedAt), eq(botProfiles.status, 'active'),
+      isNull(botProfiles.hiddenAt), eq(sessions.source, 'bot'), eq(sessions.status, 'active'))).limit(1);
+  return row?.botId;
+}
+
+export async function isDesktopPlanningToolAvailable(context: LiziMcpSessionContext): Promise<boolean> {
+  if (!context.sessionId || isAppSessionBoundaryPending() || !getActiveAppSession().dataOwnerId) return false;
+  const epoch = activeOwnerScopeKey();
+  const db = getDbClient();
+  const bot = await readCanonicalPlanningBot(db, context.sessionId);
+  return !!bot && !isAppSessionBoundaryPending() && activeOwnerScopeKey() === epoch && db === getDbClient();
+}
+
+/** A private record tool uses the native confirmation card and the existing
+ * successful product-terminal proof. No model/tool input supplies caller scope. */
+export function createDesktopPlanningTool(deps: {
+  getSession(sessionId: string): Session | undefined;
+  isOwnerInput(sessionId: string): boolean;
+  confirm(sessionId: string, tool: string, input: unknown): Promise<boolean>;
+}) {
+  return async (context: LiziMcpSessionContext, input: {
+    action: 'list' | 'write'; kind?: 'wish' | 'date' | 'bucket'; offset?: number;
+    expected_revision?: number; command?: unknown;
+  }, signal?: AbortSignal) => {
+    signal?.throwIfAborted();
+    const { sessionId, sessionInstanceId } = context;
+    if (!sessionId || !sessionInstanceId || context.hostCaller || context.remoteHostId
+      || !context.mcpCallerAttested || context.mcpCallerKind !== 'root') throw Error('COMPANION_PLANNING_PRIVATE_TURN_REQUIRED');
+    const session = deps.getSession(sessionId);
+    if (!session || session.instanceId !== sessionInstanceId || session.remoteHostId || session.agentDeviceId
+      || !['codex', 'pi', 'claude-code'].includes(session.agentKind)) throw Error('COMPANION_PLANNING_PRIVATE_TURN_REQUIRED');
+    const generation = session.getTurnControlSnapshot().turnGeneration;
+    const ownerTurn = generation === null ? undefined : captureCompanionOwnerTurn(session, generation);
+    const ownerId = getActiveAppSession().dataOwnerId;
+    if (!ownerId || !ownerTurn || !deps.isOwnerInput(sessionId) || isAppSessionBoundaryPending())
+      throw Error('COMPANION_PLANNING_PRIVATE_TURN_REQUIRED');
+
+    const ownerEpoch = activeOwnerScopeKey();
+    const root = ownerScopedUserDataPath();
+    const profile = app.getPath('userData');
+    const db = getDbClient();
+    const assertSession = () => {
+      if (isAppSessionBoundaryPending() || getActiveAppSession().dataOwnerId !== ownerId
+        || activeOwnerScopeKey() !== ownerEpoch || root !== ownerScopedUserDataPath()
+        || profile !== app.getPath('userData') || db !== getDbClient()
+        || deps.getSession(sessionId) !== session || session.instanceId !== sessionInstanceId
+        || session.getStatus() !== 'active') throw Error('COMPANION_PLANNING_SCOPE_CHANGED');
+    };
+    const assertToolTurn = () => {
+      signal?.throwIfAborted();
+      assertSession(); ownerTurn.assertCurrent();
+      if (!deps.isOwnerInput(sessionId) || session.getTurnControlSnapshot().turnGeneration !== generation)
+        throw Error('COMPANION_PLANNING_PRIVATE_TURN_REQUIRED');
+    };
+    const readCanonical = async () => {
+      const botId = await readCanonicalPlanningBot(db, sessionId);
+      assertSession();
+      return botId;
+    };
+    const botId = await readCanonical();
+    assertToolTurn();
+    if (!botId) throw Error('COMPANION_PLANNING_PRIVATE_TURN_REQUIRED');
+    const binding = { ownerId, ownerEpoch, botId, sessionId, instanceId: sessionInstanceId,
+      deviceId: localCompanionBindingId(profile, getDeviceId()) };
+    const assertScope = () => {
+      assertSession();
+      const homes = companionHomes.snapshot();
+      const home = homes.actors.find(actor => actor.externalId === botId)?.homeDeviceId;
+      if (home && home !== getSelfDeviceId() || homes.demotedBotIds.includes(botId) || homes.enabled && !home)
+        throw Error('COMPANION_PLANNING_SCOPE_CHANGED');
+    };
+    assertScope();
+
+    const command = input.action === 'write' ? parsePrivatePlanningCommand(input.command) : undefined;
+    const expectedRevision = input.expected_revision;
+    const adapters = createDesktopCompanionAdapters(binding, { assertCurrent: assertScope });
+    let approved: string | undefined;
+    const store = createPrivatePlanning({
+      ownerRoot: root, binding, assertCurrent: assertScope,
+      assertOwnerCommand() { throw Error('COMPANION_PLANNING_PRIVATE_TURN_REQUIRED'); },
+      assertStagedCommand(_proof, ordinal, revision, operation) {
+        if (ordinal !== 0 || approved === undefined || approved !== JSON.stringify([revision, operation]))
+          throw Error('COMPANION_PLANNING_APPROVAL_REQUIRED');
+      },
+      verifyCompletedTurn: turn => adapters.verify(turn, turn),
+    });
+
+    // Recheck the lane under the existing bot lock. Holding this lock is
+    // synchronous wrt profile mutations but never spans a user interaction.
+    if (input.action === 'list') {
+      if (input.command !== undefined || input.expected_revision !== undefined) throw Error('COMPANION_PLANNING_INVALID_INPUT');
+      return withBotProfileLocks([botId], async () => {
+        if (await readCanonical() !== botId) throw Error('COMPANION_PLANNING_SCOPE_CHANGED');
+        const result = await store.read();
+        assertToolTurn(); assertScope();
+        const items = input.kind ? result.items.filter(item => item.kind === input.kind) : result.items;
+        const offset = input.offset ?? 0;
+        return { revision: result.revision, items: items.slice(offset, offset + 5).map(({ sourceId: _source, ...item }) => item),
+          next_offset: offset + 5 < items.length ? offset + 5 : null };
+      });
+    }
+
+    if (!command || expectedRevision === undefined || input.kind !== undefined || input.offset !== undefined)
+      throw Error('COMPANION_PLANNING_INVALID_INPUT');
+    ownerTurn.assertCanStage();
+    const preview = await store.read();
+    assertToolTurn(); assertScope();
+    if (preview.revision !== expectedRevision) throw Error('COMPANION_CAS_CONFLICT');
+    const existing = command.id ? preview.items.find(item => item.id === command.id) : undefined;
+    if (command.id && !existing) throw Error('COMPANION_PLANNING_ITEM_MISSING');
+    const target = existing && (existing.kind === 'date' ? existing.label : existing.text);
+    // Host supplied target label makes correction/deletion meaningful even when the
+    // model shows only an opaque item id. Do not approve or log provenance text.
+    ownerTurn.assertCanStage();
+    const allowed = await deps.confirm(sessionId, 'companion_planning', { command, target });
+    assertToolTurn(); assertScope();
+    if (!allowed) return { status: 'denied' };
+    if (await readCanonical() !== botId) throw Error('COMPANION_PLANNING_SCOPE_CHANGED');
+    assertToolTurn(); assertScope();
+    approved = JSON.stringify([expectedRevision, command]);
+    ownerTurn.stage({
+      binding, assertCurrent: assertScope,
+      completed: turn => withBotProfileLocks([botId], async () => {
+        if (await readCanonical() !== botId) throw Error('COMPANION_PLANNING_SCOPE_CHANGED');
+        await store.commitCompleted(turn, 0, expectedRevision, command);
+      }),
+      reportFailure: () => log.warn('An approved companion planning operation did not commit'),
+    });
+    return { status: 'staged', message: 'Confirmed by the owner. It is saved only after this turn finishes successfully. Do not report it as saved yet.' };
+  };
+}

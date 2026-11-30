@@ -12,11 +12,11 @@ const clock = z.number().int().min(0).max(8.64e15);
 const revision = z.number().int().nonnegative();
 const text = z.string().trim().min(1).max(1000);
 const date = z.iso.date();
-const wish = z.strictObject({ kind: z.literal('wish'), text, urgency: z.enum(['low', 'medium', 'high']) });
-const personalDate = z.strictObject({ kind: z.literal('date'), label: text, date, yearly: z.boolean() });
+const wish = z.strictObject({ kind: z.literal('wish'), text, urgency: z.enum(['low', 'medium', 'high']).default('medium') });
+const personalDate = z.strictObject({ kind: z.literal('date'), label: text, date, yearly: z.boolean().default(false) });
 const bucket = z.strictObject({
-  kind: z.literal('bucket'), text, category: z.enum(['general', 'travel', 'food', 'experience', 'milestone']),
-  note: z.string().max(1000), tags: z.array(z.string().trim().min(1).max(80)).max(16),
+  kind: z.literal('bucket'), text, category: z.enum(['general', 'travel', 'food', 'experience', 'milestone']).default('general'),
+  note: z.string().max(1000).default(''), tags: z.array(z.string().trim().min(1).max(80)).max(16).default([]),
 });
 const itemInput = z.discriminatedUnion('kind', [wish, personalDate, bucket]);
 const common = { id: digest, createdAt: clock, updatedAt: clock, closedAt: clock.optional(), sourceId: digest };
@@ -40,6 +40,11 @@ const command = z.discriminatedUnion('action', [
   z.strictObject({ action: z.literal('status'), id: digest, status: z.enum(['pending', 'fulfilled', 'dismissed', 'done', 'dropped']) }),
 ]);
 export type PrivatePlanningCommand = z.infer<typeof command>;
+export function parsePrivatePlanningCommand(input: unknown): PrivatePlanningCommand {
+  const result = command.safeParse(input);
+  if (!result.success) throw Error('COMPANION_PLANNING_INVALID_INPUT');
+  return result.data;
+}
 const file = z.strictObject({
   ownerId: id, botId: id, schema: z.literal(1), revision,
   items: z.record(digest, item),
