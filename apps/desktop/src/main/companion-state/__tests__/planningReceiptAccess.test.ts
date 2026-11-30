@@ -43,12 +43,21 @@ it('uses only an issued owner operation, recovers the original tool row and neve
   const payload = JSON.stringify({ ok: true, result: { status: 'staged', operationId: receipt, message: 'original tool output' } });
   const result = { ...baseline, id: 'result-row', clientId: 'result-client', role: 'tool_result', content: JSON.stringify(payload) };
   const display = () => projectPlanningReceipts(turn.sessionId, [messageToCamel(use as Parameters<typeof messageToCamel>[0])], owner);
+  const displayClaim = async () => {
+    const row = messageToCamel(use as Parameters<typeof messageToCamel>[0]);
+    row.agentMeta = { ...row.agentMeta, companionPlanningReceipt: 'saved' };
+    const [projected] = await projectPlanningReceipts(turn.sessionId, [row], owner);
+    return projected.agentMeta;
+  };
   const link = { ...turn, operationId: receipt, toolUseId: use.toolUseId, resultClientId: result.clientId };
   try {
     expect(readPlanningOperationId(payload)).toBe(receipt);
     expect(readPlanningOperationId(JSON.stringify({ operationId: receipt }))).toBeUndefined();
     expect(await bindPlanningResult(owner, link)).toBeUndefined();
     expect((await display())[0].agentMeta?.companionPlanningReceipt).toBeUndefined();
+
+    expect(await displayClaim()).not.toHaveProperty('companionPlanningReceipt');
+    expect(await displayClaim()).toMatchObject({ companionMedia });
 
     // Conflict settles before the result row is published.
     expect(await store.settle(receipt, 'conflict')).toBeUndefined();
@@ -71,7 +80,10 @@ it('uses only an issued owner operation, recovers the original tool row and neve
     const interruptedRows = [messageToCamel({ ...use, clientId: 'other-tool' } as Parameters<typeof messageToCamel>[0])];
     expect((await projectPlanningReceipts(turn.sessionId, interruptedRows, owner))[0].agentMeta?.companionPlanningReceipt).toBe('unknown');
     expect((await store.get(interrupted))?.status).toBe('pending');
+    expect(await displayClaim()).toMatchObject({ companionPlanningReceipt: 'conflict', companionMedia });
     fixture.owner = 'new-owner';
+    expect(await displayClaim()).not.toHaveProperty('companionPlanningReceipt');
+    expect(await displayClaim()).toMatchObject({ companionMedia });
     expect((await display())[0].agentMeta?.companionPlanningReceipt).toBeUndefined();
     await expect(store.settle(interrupted, 'not_saved')).rejects.toThrow('COMPANION_PLANNING_SCOPE_CHANGED');
     expect(result.content).toBe(JSON.stringify(payload));
