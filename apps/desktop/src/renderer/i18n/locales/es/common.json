@@ -4202,6 +4202,7 @@
         "paymentUnlock": "Pagar para desbloquear",
         "enableModel": "Habilitar este modelo",
         "capabilityGroupHint": "No se muestra en el selector de modelo de chat. El interruptor controla la visibilidad en la función relevante.",
+        "subscriptionImageHint": "El inicio de sesión con suscripción de ChatGPT ofrece una sola entrada de generación de imágenes y no permite elegir un modelo concreto. Para elegir modelos como GPT Image 2.5 o 2.6, añade una clave de API de imágenes a la conexión integrada de OpenAI (se factura por uso de la API).",
         "accessWriteFailed": "No se pudo guardar el cambio. Por favor inténtalo de nuevo.",
         "visibilityWriteFailed": "No se pudo guardar la configuración de visibilidad del modelo. Inténtelo de nuevo o reinicie Cindy si el problema continúa.",
         "disabledGroup": "Desactivado",
@@ -10802,6 +10803,10 @@
       "confirmTitle": "Hay una tarea en ejecución",
       "confirmBusyHint": "Reiniciar la interrumpirá",
       "confirmBusyActivities": "Reiniciar interrumpirá {{activities}}.",
+      "relaunchBlocked": "No se reinició: interrumpiría {{activities}}. Vuelve a elegir «Reiniciar» cuando termine.",
+      "relaunchWhenIdle": "Reiniciar cuando termine",
+      "relaunchWhenIdleWaiting": "Se reiniciará cuando termine el trabajo en curso",
+      "relaunchWhenIdleCancel": "No reiniciar automáticamente",
       "activityJoiner": ", ",
       "activityJoinerPair": " y ",
       "activityJoinerLast": ", y ",
@@ -10816,7 +10821,9 @@
         "backgroundCommand": "un comando en segundo plano",
         "scheduledTask": "una tarea programada",
         "generation": "una generación",
-        "subtask": "una subtarea"
+        "subtask": "una subtarea",
+        "remoteOperation": "una operación desde otro dispositivo",
+        "unknown": "una tarea cuyo estado no se pudo confirmar"
       },
       "confirmButton": "Reiniciar de todos modos",
       "cancel": "Cancelar",
@@ -10830,7 +10837,9 @@
       "manualButton": "Descargar instalador",
       "manualAria": "Descargar el instalador de {{version}}",
       "manualReasonSigning": "Esta instalación no está firmada por tu equipo de desarrollo, así que no puede actualizarse automáticamente. Puedes descargar el instalador e instalarlo manualmente.",
-      "manualReasonFailed": "No se pudo preparar la instalación automática, así que se omitió esta versión. Puedes descargar el instalador e instalarlo manualmente."
+      "manualReasonFailed": "No se pudo preparar la instalación automática, así que se omitió esta versión. Puedes descargar el instalador e instalarlo manualmente.",
+      "manualReasonExitTimeout": "La versión anterior no terminó de cerrarse a tiempo, ni siquiera tras un reintento, así que se omitió esta versión. Puedes descargar el instalador e instalarlo manualmente.",
+      "manualReasonInstallFailed": "La instalación automática no pudo completar el reemplazo, así que se conservó la versión actual y se omitió esta versión. Puedes descargar el instalador e instalarlo manualmente."
     },
     "notice": {
       "title": "¿Qué hay de nuevo?",

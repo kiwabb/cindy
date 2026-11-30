@@ -304,6 +304,7 @@ import {
   getUpdateLockPath,
   notifyUpdateAutoRelaunchBusyStateChanged,
   setUpdateAutoRelaunchBusyProbe,
+  setManualRelaunchGuard,
 } from './updateService';
 import {
   createUpdatePresentationRecoveryController,
@@ -343,6 +344,7 @@ import {
   evaluateRelaunchBusyActivity,
   type RelaunchBusyActivitySources,
 } from './relaunchBusyActivity';
+import { evaluateManualRelaunchGuard } from './manualRelaunchGuard.js';
 import { hasPersistedSessionHint } from './authSessionHint';
 import {
   hasExclusiveSharedLegacyUserDataAccess,
@@ -637,6 +639,7 @@ import {
 import { initNotificationService, showDeviceSessionDesktopEvent } from './notificationService';
 import { initWecomGroupNotificationIpc } from './wecomGroupNotification';
 import { getAgentIslandService, initAgentIslandService } from './agent-island/service.js';
+import { configureDispatcherNotice, dispatcherNoticeOnActivity, initDispatcherNotice } from './dispatcher-notice/desktop.js';
 import { startAgentIslandQuota } from './agent-island/quota.js';
 import { setCompanionAvatarResolver } from './agent-island/companionIdentity.js';
 import { companionAvatarCache } from './companion-cloud/avatarCacheHost.js';
@@ -740,6 +743,7 @@ import { providerGroupReshare, registerProviderGroupReshare } from './provider-g
 import {
   getUpdateRelaunchControllers,
   hasInFlightRemoteInvokes,
+  hasInFlightRemoteOperations,
   setHistoryToolNameReader,
   setUsageWidgetSnapshotReader,
   pushSessionActivityToController,
@@ -5326,6 +5330,12 @@ const registerIpcHandlers = () => {
       showDeviceSessionDesktopEvent(() => getWindow() ?? null, event);
     },
   })?.setAppFocused(hasFocusedAppWindow());
+  // 派发方通知：订阅同一份规范活动（灵动岛关闭时也照常产生），并在当前账号就绪后做启动扫描。
+  configureDispatcherNotice({ getMainWindow: () => getWindow() ?? null });
+  getAgentIslandService()?.subscribeSessionActivity(({ sessionId, previous, current }) => {
+    dispatcherNoticeOnActivity({ sessionId, previous, current });
+  });
+  initDispatcherNotice();
   // 定向 replay:快照只补发给刚完成 sessions 订阅的那一台控制端。若沿默认广播
   // 通道扇出,每次 subscribe 都会把 O(会话数) 的帧重复灌给其它所有控制端,
   // 多控制端重连风暴中会互相挤爆对方的可靠传输窗口。
@@ -7276,6 +7286,13 @@ const registerIpcHandlers = () => {
       registerRelaunchBusyActivityIpc(readRelaunchActivitySources, {
         describeTurns: () => describeRelaunchTurns(() => listInTurnSessionIds(getMakerIfReady())),
       });
+      // Personal builds: a clicked "restart to update" yields only to work the restart would cut off,
+      // not to another device passively viewing this one (manualRelaunchGuard.ts).
+      setManualRelaunchGuard(() => evaluateManualRelaunchGuard({
+        readLocalActivity: () => evaluateRelaunchBusyActivity(readRelaunchActivitySources()),
+        describeTurns: () => describeRelaunchTurns(() => listInTurnSessionIds(getMakerIfReady())),
+        hasInFlightRemoteOperations,
+      }));
       // Client mode returned above and never reaches the runtime assembly.
       // getMakerCore() 首次调用触发 Maker 构造，同时发起自定义 MCP 初始加载。
       // await 确保第一个会话的 mcpProviders 数组已填入已保存的自定义 MCP（P2 冷启动竞态修复）。

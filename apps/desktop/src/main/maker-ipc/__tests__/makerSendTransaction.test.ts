@@ -1,12 +1,15 @@
 import { createChannelTurnObserver, onChannelTurn } from '../channelTurnSignal';
 import { withSharedSessionResumeRecovery, type SharedSessionResumeRecoveryDeps } from '../sharedSessionResumeRecovery.js';
 import { createAgentHandoffPendingRegistry } from '../agentHandoff.js';
+import * as nativeMemoryTurn from '../nativeMemoryTurn.js';
+import { MEMORY_RECOVERY } from '../memoryRecovery.js';
 import { ROUTINE_TRIGGER_DATA_LEAD } from '../../../shared/botAutonomy.js';
 import {
   AgentStartupStoppedError,
   CodexResumePreparationBlockedError,
   PI_CACHE_RECOVERY_EXPECTATION,
   MODEL_REQUEST_CONTROL,
+  HOST_TURN_CONTEXT,
   AUTO_REVIEW_SOURCE_CONTENT,
   AUTO_REVIEW_USER_INTENT,
   INHERITED_CAPABILITY_SELECTION,
@@ -68,6 +71,41 @@ import {
 function ordinaryUserMessage(content: string): { type: 'user'; content: string } {
   return { type: 'user', content };
 }
+
+// Unit at the normal send boundary: optional preparation can skip recall, but
+// a stale scope or forged recovery cannot borrow the same degrade path.
+it('only sends an optional-memory fallback while its scope is still current', async () => {
+  const { deps, session } = createDeps();
+  const assertCurrent = vi.fn();
+  const prepare = vi.fn(async () => ({ kind: 'unavailable' as const, assertCurrent }));
+  const lookup = vi.spyOn(nativeMemoryTurn, 'getNativeMemoryTurnPreparation').mockReturnValue(prepare);
+  vi.mocked(session.send).mockImplementation(async (_message, options) => {
+    options?.onDispatching?.();
+    return { accepted: true };
+  });
+  const transaction = createMakerSendTransaction(deps);
+  const send = (clientId: string, recovery?: object) => transaction.sendToAgentAccepted(
+    'session-1', ordinaryUserMessage('Fixture ordinary input'), undefined, {
+      persistUserMessage: { clientId, content: 'Fixture ordinary input' },
+      [AUTO_REVIEW_SOURCE_CONTENT]: 'Fixture ordinary input',
+      ...(recovery ? { [MEMORY_RECOVERY]: recovery } : {}),
+    },
+  );
+  try {
+    await send('first');
+    expect(prepare).toHaveBeenCalledTimes(1);
+    expect(assertCurrent).toHaveBeenCalledOnce();
+    expect(vi.mocked(session.send).mock.calls[0][1]?.[HOST_TURN_CONTEXT]).toBeUndefined();
+    assertCurrent.mockImplementationOnce(() => { throw Error('fixture owner changed'); });
+    await expect(send('stale')).rejects.toThrow('fixture owner changed');
+    vi.mocked(session.send).mockClear();
+    lookup.mockReturnValue(undefined);
+    await expect(send('forged', {})).rejects.toThrow('MEMORY_RECOVERY_UNTRUSTED');
+    expect(session.send).not.toHaveBeenCalled();
+  } finally {
+    lookup.mockRestore();
+  }
+});
 
 describe('local application task takeover', () => {
   // Performance contract, unit: an unselected Desktop send must neither await

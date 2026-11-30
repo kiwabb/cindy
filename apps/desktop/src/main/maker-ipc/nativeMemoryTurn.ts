@@ -1,6 +1,6 @@
 import path from 'node:path';
 import {
-  MemoryTurnContext, FileMemoryTurnReceipts, FileMemoryTurnSnapshots,
+  MemoryTurnContext, MemoryTurnOptionalUnavailableError, FileMemoryTurnReceipts, FileMemoryTurnSnapshots,
   type MakerMemoryStore, type PreparedMemoryTurn, type Session, type AgentEvent,
 } from '@cindy/maker-core';
 import { extractPlainText } from './agentHandoff.js';
@@ -13,7 +13,7 @@ export interface NativeMemoryTurnInput {
   recovery?: { sourceRequestId: string; sourceIsContinuation?: boolean; assertCurrent(): void };
 }
 export type NativeMemoryTurnPreparation = (input: NativeMemoryTurnInput) =>
-  Promise<PreparedMemoryTurn | { kind: 'already-completed' }>;
+  Promise<PreparedMemoryTurn | { kind: 'already-completed' } | { kind: 'unavailable'; assertCurrent(): void }>;
 const bindings = new Map<string, { sessionId: string; prepare: NativeMemoryTurnPreparation; terminal(event: AgentEvent): void }>();
 
 /** Synchronous opt-in lookup. No binding means no IO, subscriptions, or prompt changes. */
@@ -38,7 +38,7 @@ export function bindNativeMemoryTurn(params: {
   ownerId: string;
   botId: string;
   directory: string;
-  memory: Pick<MakerMemoryStore, 'search'> & { read(filename: string): Promise<{ body: string }> };
+  memory: Pick<MakerMemoryStore, 'search' | 'read'>;
   contribute?: ConstructorParameters<typeof MemoryTurnContext>[0]['contribute'];
   assertCurrent(): void;
 }): () => void {
@@ -62,14 +62,21 @@ export function bindNativeMemoryTurn(params: {
   let active: PreparedMemoryTurn | undefined;
   const prepare: NativeMemoryTurnPreparation = async input => {
     assertCurrent();
-    const prepared = await controller.prepare(params.session, input.requestId, {
-      userSource: input.userSource,
-      ...(input.recovery ? { inheritFrom: input.recovery.sourceRequestId, requireInheritedSource: input.recovery.sourceIsContinuation } : {}),
-      identity: JSON.stringify(input.message), query: extractPlainText(typeof input.message === 'string' ? input.message : input.message.content),
-    }, { signal: input.signal ? AbortSignal.any([lifetime.signal, input.signal]) : lifetime.signal,
-      assertRecoveryCurrent: input.recovery?.assertCurrent });
-    if (!('kind' in prepared)) active = prepared;
-    return prepared;
+    try {
+      const prepared = await controller.prepare(params.session, input.requestId, {
+        userSource: input.userSource,
+        ...(input.recovery ? { inheritFrom: input.recovery.sourceRequestId, requireInheritedSource: input.recovery.sourceIsContinuation } : {}),
+        identity: JSON.stringify(input.message), query: extractPlainText(typeof input.message === 'string' ? input.message : input.message.content),
+      }, { signal: input.signal ? AbortSignal.any([lifetime.signal, input.signal]) : lifetime.signal,
+        assertRecoveryCurrent: input.recovery?.assertCurrent, allowOptionalFailure: !input.recovery });
+      if (!('kind' in prepared)) active = prepared;
+      return prepared;
+    } catch (error) {
+      if (!(error instanceof MemoryTurnOptionalUnavailableError) || input.recovery) throw error;
+      assertCurrent();
+      active = undefined;
+      return { kind: 'unavailable', assertCurrent };
+    }
   };
   bindings.set(params.session.instanceId, { sessionId: params.session.id, prepare, terminal: event => active?.terminal(event) });
   const dispose = () => { disposed = true; lifetime.abort(new Error('MEMORY_TURN_BINDING_STALE')); bindings.delete(params.session.instanceId); unsubscribe(); };
