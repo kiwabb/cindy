@@ -803,13 +803,14 @@ function serializeScriptConfig(config: ScriptExecutionConfig | undefined): strin
 const SHELL_ONLY_EXECUTION_CONFIG = '{"agentToolPolicy":"shell-only"}';
 
 function readCodexToolPolicy(raw: string | null): Schedule['codexToolPolicy'] {
-  if (!raw) return undefined;
+  if (raw == null) return undefined;
   try {
     const value: unknown = JSON.parse(raw);
-    if (!value || typeof value !== 'object' || !Object.prototype.hasOwnProperty.call(value, 'agentToolPolicy')) return undefined;
+    if (!value || typeof value !== 'object' || Array.isArray(value)) return 'invalid';
+    if (!Object.prototype.hasOwnProperty.call(value, 'agentToolPolicy')) return undefined;
     return (value as { agentToolPolicy: unknown }).agentToolPolicy === 'shell-only' ? 'shell-only' : 'invalid';
   } catch {
-    return undefined;
+    return 'invalid';
   }
 }
 

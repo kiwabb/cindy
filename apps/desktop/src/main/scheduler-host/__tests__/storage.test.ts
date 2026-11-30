@@ -450,11 +450,20 @@ it('round trips the scheduled Codex tool policy and preserves legacy defaults', 
 it('preserves the restriction across non-canonical JSON and marks unknown tags invalid', () => {
   const read = (scriptConfig: string | null) => scheduleToCamel(baseRow({ scriptConfig }));
   expect(read(' { "agentToolPolicy" : "shell-only" } ').codexToolPolicy).toBe('shell-only');
-  for (const value of ['future-policy', null, false, {}, []]) {
+  for (const value of ['future-policy', 'shell_only', null, false, {}, []]) {
     const decoded = read(JSON.stringify({ agentToolPolicy: value, command: 'node legacy.mjs' }));
     expect(decoded.codexToolPolicy).toBe('invalid');
     expect(decoded.scriptConfig).toBeUndefined();
   }
   expect(read(null).codexToolPolicy).toBeUndefined();
   expect(read('{"command":"node legacy.mjs","capabilities":[]}').scriptConfig?.command).toBe('node legacy.mjs');
+});
+
+it('distinguishes a damaged execution config from an untagged legacy row', () => {
+  const read = (scriptConfig: string | null) => scheduleToCamel(baseRow({ scriptConfig }));
+  for (const raw of ['', '   ', '{"agentToolPolicy":', 'not-json', 'null', '[]', '42']) {
+    expect(read(raw).codexToolPolicy).toBe('invalid');
+  }
+  expect(read(null).codexToolPolicy).toBeUndefined();
+  expect(read('{}').codexToolPolicy).toBeUndefined();
 });

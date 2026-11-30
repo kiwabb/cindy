@@ -1387,6 +1387,23 @@ describe('DrizzleScheduleStorage (in-memory)', () => {
     }
   });
 
+  it('lists healthy schedules alongside a damaged execution config', async () => {
+    const h = createStorageHarness();
+    try {
+      await h.storage.insert(baseSchedule({ id: 'damaged' }));
+      await h.storage.insert(baseSchedule({ id: 'healthy' }));
+      h.sqlite.prepare('UPDATE schedules SET script_config = ? WHERE id = ?')
+        .run('{"agentToolPolicy":', 'damaged');
+      const reopened = new DrizzleScheduleStorage(() => h.db);
+      const rows = await reopened.list();
+      expect(rows).toHaveLength(2);
+      expect(rows.find(row => row.id === 'damaged')?.codexToolPolicy).toBe('invalid');
+      expect(rows.find(row => row.id === 'healthy')?.codexToolPolicy).toBeUndefined();
+    } finally {
+      h.close();
+    }
+  });
+
   it('no-break: 不设 providerId 的 schedule 往返为 undefined(= 原生默认来源)', async () => {
     const harness = createStorageHarness();
     const schedule = baseSchedule({ id: 'sch-no-provider' });
