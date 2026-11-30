@@ -35,6 +35,7 @@ export function createScopedStateFile<T extends Scope>(ownerRoot: string, scope:
     validate(value: unknown): void;
     strictRead?: boolean;
     beforeCommit?(): Promise<void>;
+    beforeRename?(): void;
   }) {
   scope = Object.freeze({ ownerId: scope.ownerId, botId: scope.botId });
   assertId(scope.ownerId); assertId(scope.botId);
@@ -97,6 +98,8 @@ export function createScopedStateFile<T extends Scope>(ownerRoot: string, scope:
         assertMutation();
         // Do not yield to the owner/turn invalidation path between the final fence and commit.
         if (realpathSync(directory) !== directory) throw new Error('COMPANION_PRIVATE_ROOT_REDIRECTED');
+        // A deadline can pass during the synchronous path lookup.
+        codec.beforeRename?.();
         renameSync(temp, file);
         return value;
       } finally { await fs.rm(temp, { force: true }); }

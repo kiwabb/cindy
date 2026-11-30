@@ -1,4 +1,5 @@
 import { EventEmitter } from 'node:events';
+import { syncBuiltinESMExports } from 'node:module';
 import { BrowserWindow } from 'electron';
 import * as appSessionState from '../../../appSessionState.js';
 import { setCompanionDocumentAuthorization } from '../../../companion-state/knowledgeDocumentIpc.desktop.js';
@@ -23,7 +24,7 @@ import { startCompanionCloud } from '../../../companion-cloud/runtime';
 import { fakeApi, memoryState } from '../../../companion-cloud/__tests__/fakes';
 import { clearSessionPersistState, noteSessionAgentKind, getAssistantSamplingRuntimeId } from '../../../messagePersistBroadcaster.desktop';
 import { join, resolve } from 'node:path';
-import { existsSync, mkdirSync, promises as fsPromises, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import fs, { existsSync, mkdirSync, promises as fsPromises, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 
 import { drizzle } from 'drizzle-orm/better-sqlite3';
 import { afterAll, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -5795,7 +5796,7 @@ it('rejects a roster read before DbClient publication instead of reporting no bu
 
 /** Real SQLite fixture and production registered document handlers. The window and grant are controlled. */
 describe('registered companion document review', () => {
-  it.each(['hidden', 'unlinked', 'unchanged', 'expired', 'expire-in-flight', 'cancel-in-flight'] as const)('fences publication after confirmation when canonical state is %s', async state => {
+  it.each(['hidden', 'unlinked', 'unchanged', 'expired', 'expire-in-flight', 'expire-before-rename', 'cancel-in-flight'] as const)('fences publication after confirmation when canonical state is %s', async state => {
     const before = appSessionState.getActiveAppSession();
     const session = vi.spyOn(appSessionState, 'getActiveAppSession').mockReturnValue({ ...before, dataOwnerId: 'owner-a' });
     const frame = {};
@@ -5858,6 +5859,35 @@ describe('registered companion document review', () => {
           expect(restoreClock).toBeDefined();
           expect(readdirSync(directory)).toEqual([]);
         } finally { restoreClock?.(); }
+      } else if (state === 'expire-before-rename') {
+        const directory = join(root, 'companion-state');
+        const deadline = Date.now() + 301_000;
+        const realpath = fs.realpathSync;
+        const clock = vi.spyOn(Date, 'now');
+        let stagedChecks = 0;
+        let finalPaths = 0;
+        onGrantCheck = () => {
+          if (existsSync(directory) && readdirSync(directory).some(file => file.endsWith('.tmp'))) stagedChecks++;
+        };
+        const lookup = vi.spyOn(fs, 'realpathSync').mockImplementation((...args: Parameters<typeof realpath>) => {
+          const resolved = realpath(...args);
+          // After the final grant check, the first lookup is the store's assertBound check.
+          // The next lookup is the final directory fence. Cross the deadline inside it.
+          if (args[0] === directory && stagedChecks === 4 && ++finalPaths === 2)
+            clock.mockReturnValueOnce(deadline);
+          return resolved;
+        });
+        syncBuiltinESMExports();
+        try {
+          const receipt = await invoke(finishChannel, approved, event);
+          expect(finalPaths).toBe(2);
+          expect(receipt).toEqual({ status: 'review-expired' });
+          expect(readdirSync(directory)).toEqual([]);
+        } finally {
+          lookup.mockRestore();
+          syncBuiltinESMExports();
+          clock.mockRestore();
+        }
       } else if (state === 'cancel-in-flight') {
         const directory = join(root, 'companion-state');
         let cancel: Promise<unknown> | undefined;

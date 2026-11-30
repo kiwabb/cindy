@@ -105,8 +105,9 @@ export function createCompanionDocumentHost(deps: {
         assertCurrent();
         await owner.assertAuthorized();
         assertCurrent();
-        // The store repeats this guard immediately before the synchronous rename.
-        const store = createCompanionDocumentStore({ ...owner, assertCurrent });
+        const store = createCompanionDocumentStore({
+          ...owner, assertCurrent, assertBeforeRename: assertReviewCurrent,
+        });
         // Publish the approved in-memory snapshot, never reopen its former path.
         const document = await store.importApproved(scope, preview, request.replace);
         owner.assertCurrent();

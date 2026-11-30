@@ -64,6 +64,7 @@ export function createCompanionDocumentStore(input: {
   authorizationEpoch: string;
   assertCurrent(): void;
   assertAuthorized?(): Promise<void>;
+  assertBeforeRename?(): void;
 }) {
   const { ownerRoot, authorizationEpoch, assertCurrent } = input;
   const scope = Object.freeze({ ownerId: input.scope.ownerId, botId: input.scope.botId });
@@ -89,6 +90,7 @@ export function createCompanionDocumentStore(input: {
     validate: validateLedger,
     strictRead: true,
     beforeCommit: input.assertAuthorized,
+    beforeRename: input.assertBeforeRename,
   });
 
   function assertScope(request: Readonly<Scope>) {
