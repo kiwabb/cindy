@@ -48,6 +48,11 @@ function wishScore(wish: Wish, now: number, minute: number) {
   return urgency[wish.urgency] * time * Math.max(.3, .5 ** (Math.max(0, now - wish.createdAt) / (30 * DAY)));
 }
 
+export interface WishAttempt {
+  wishId: string;
+  status: 'unknown' | 'delivered' | 'confirmed-unsent';
+}
+
 export type OriginalOutreach =
   | { kind: 'wish'; id: string; text: string; score: number }
   | { kind: 'date'; occurrences: DateOccurrence[] }
@@ -68,8 +73,8 @@ export function selectOriginalOutreach(input: {
   roll: number;
   recentSentiment?: 'positive' | 'neutral' | 'negative';
   lastActivityAt?: number;
-  /** After the original Wish branch returns a confirmed non-delivery. */
-  afterUnsentWish?: boolean;
+  /** Outcome of the selected Wish in this same tick. Undefined is the initial evaluation. */
+  wishAttempt?: WishAttempt;
 }): OriginalOutreach | null {
   const { day, minute } = localClock(input.now, input.timezone);
   const start = input.quietStart ?? 0;
@@ -81,15 +86,15 @@ export function selectOriginalOutreach(input: {
   const hour = Math.floor(minute / 60);
   const quiet = start <= end ? start <= hour && hour < end : hour >= start || hour < end;
   if (quiet || input.deliveredToday >= limit) return null;
-  if (!input.afterUnsentWish) {
-    let due: Extract<OriginalOutreach, { kind: 'wish' }> | undefined;
-    for (const item of input.items) {
-      if (item.kind !== 'wish') continue;
-      const score = wishScore(item, input.now, minute);
-      if (score >= .55 && (!due || score > due.score)) due = { kind: 'wish', id: item.id, text: item.text, score };
-    }
-    if (due) return due;
+  if (input.wishAttempt && input.wishAttempt.status !== 'confirmed-unsent') return null;
+  let due: Extract<OriginalOutreach, { kind: 'wish' }> | undefined;
+  for (const item of input.items) {
+    if (item.kind !== 'wish') continue;
+    const score = wishScore(item, input.now, minute);
+    if (score >= .55 && (!due || score > due.score)) due = { kind: 'wish', id: item.id, text: item.text, score };
   }
+  if (!input.wishAttempt && due) return due;
+  if (input.wishAttempt && input.wishAttempt.wishId !== due?.id) return null;
   const occurrences = upcomingPersonalDates(input.items, day, 0).slice(0, 2);
   if (occurrences.length) return { kind: 'date', occurrences };
   const probability = (2 + 3 * input.draw) / 288

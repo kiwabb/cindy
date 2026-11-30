@@ -1,12 +1,14 @@
+import { readdirSync } from 'node:fs';
 import { mkdtemp, readdir, readFile, realpath, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { describe, expect, it } from 'vitest';
 import { createPrivatePlanning } from '../privatePlanning.js';
-import { selectOriginalOutreach } from '../originalOutreach.js';
+import { selectOriginalOutreach, upcomingPersonalDates } from '../originalOutreach.js';
 import { companionAffectEventId, projectCompanionAffect, type CompanionAffectEvent } from '../affectTimeline.js';
 import { bindCompanionStateTurns, finishCompanionStateTurn, withCompanionStateTurn } from '../nativeTurns.js';
 import type { Binding, CompletedTurn } from '../types.js';
+import { createScopedStateFile } from '../store.js';
 
 const binding: Binding = { ownerId: 'owner', ownerEpoch: 'epoch', botId: 'bot', sessionId: 'session', instanceId: 'instance', deviceId: 'local' };
 const at = Date.UTC(2026, 11, 1, 10);
@@ -68,6 +70,53 @@ describe('private companion objects', () => {
     expect((await a.read()).items).toHaveLength(1);
   }));
 
+  it('rejects a full sidecar before replacement and preserves the previous bytes', () => fixture(async root => {
+    const scope = { ownerId: binding.ownerId, botId: binding.botId };
+    const disk = createScopedStateFile(root, scope, '-planning', () => {}, (_file, run) => run(), {
+      initial: value => ({ ...value, content: '' }),
+      validate: value => { if (!value || typeof value !== 'object') throw Error('invalid fixture'); },
+    });
+    const directory = path.join(root, 'companion-state');
+    const limit = 4 * 1024 * 1024;
+    await disk.transact(() => {}, state => {
+      state.content = 'x'.repeat(limit - Buffer.byteLength(JSON.stringify(state)));
+      return { value: undefined, changed: true };
+    });
+    const [file] = await readdir(directory);
+    const before = await readFile(path.join(directory, file));
+    expect(before.byteLength).toBe(limit);
+    await expect(disk.transact(() => {}, state => {
+      state.content += 'x';
+      return { value: undefined, changed: true };
+    })).rejects.toThrow('COMPANION_STATE_FULL');
+    expect((await readFile(path.join(directory, file))).equals(before)).toBe(true);
+    expect(await readdir(directory)).toEqual([file]);
+  }));
+
+  it('discards staged bytes if the owner is revoked just before atomic replacement', () => fixture(async root => {
+    const directory = path.join(root, 'companion-state');
+    const h = host(root);
+    await h.api.commitOwner('approved:initial', 0, add);
+    const [file] = await readdir(directory);
+    const before = await readFile(path.join(directory, file));
+    let sawStage = false;
+    const api = createPrivatePlanning({
+      ownerRoot: root, binding, assertCurrent() {},
+      assertOwnerCommand() {
+        if (readdirSync(directory).some(name => name.endsWith('.tmp'))) {
+          sawStage = true;
+          throw Error('revoked at replacement');
+        }
+      },
+      assertStagedCommand() {}, verifyCompletedTurn: async () => false, now: () => at,
+    });
+    await expect(api.commitOwner('approved:late', 1, { ...add, item: { ...add.item, text: 'Fixture late' } }))
+      .rejects.toThrow('revoked at replacement');
+    expect(sawStage).toBe(true);
+    expect((await readFile(path.join(directory, file))).equals(before)).toBe(true);
+    expect(await readdir(directory)).toEqual([file]);
+  }));
+
   it('corrects dates in place and accepts cooldown only through a verified publication receipt', () => fixture(async root => {
     const { api } = host(root);
     const first = await api.commitOwner('approved:date', 0, {
@@ -115,7 +164,14 @@ describe('private companion objects', () => {
       await reserve(3);
       finishCompanionStateTurn(session, 3, 'completed', 'fixture-retry-reply');
       expect(await writing).toMatchObject({ revision: 1, changed: false });
-      expect((await h.api.read()).items).toHaveLength(1);
+      const { items: [item] } = await h.api.read();
+      await h.api.commitOwner('approved:delete', 1, { action: 'delete', id: item.id });
+      await reserve(4);
+      finishCompanionStateTurn(session, 4, 'completed', 'fixture-after-delete');
+      expect(await writing).toMatchObject({ revision: 2, changed: false });
+      expect(await h.api.read()).toEqual({ revision: 2, items: [] });
+      h.revoke();
+      await expect(h.api.commitOwner('approved:delete', 1, { action: 'delete', id: item.id })).rejects.toThrow('revoked');
     } finally { off(); }
   }));
 
@@ -157,7 +213,7 @@ it('selects original Wish, dates and draw in order, preserving both time multipl
     draw: 0, roll: .026, recentSentiment: 'negative' as const };
   const due = { ...items[0], createdAt: input.now };
   expect(selectOriginalOutreach({ ...input, items: [due, items[1]] })).toMatchObject({ kind: 'wish', id: 'w' });
-  expect(selectOriginalOutreach({ ...input, items: [due, items[1]], afterUnsentWish: true, roll: 1 }))
+  expect(selectOriginalOutreach({ ...input, items: [due, items[1]], wishAttempt: { wishId: 'w', status: 'confirmed-unsent' }, roll: 1 }))
     .toMatchObject({ kind: 'date', occurrences: [{ id: 'd', day: '2027-02-28' }] });
   expect(selectOriginalOutreach({ ...input, items: [{ ...due, lastSurfacedAt: input.now - 12 * 3600_000 + 1 }, items[1]] }))
     .toMatchObject({ kind: 'date', occurrences: [{ id: 'd', day: '2027-02-28' }] });
@@ -166,6 +222,35 @@ it('selects original Wish, dates and draw in order, preserving both time multipl
   expect(selectOriginalOutreach({ ...input, items: [], lastActivityAt: input.now - 12 * 3600_000 })).toBeNull();
   expect(selectOriginalOutreach({ ...input, deliveredToday: 6 })).toBeNull();
   expect(selectOriginalOutreach({ ...input, now: Date.UTC(2027, 1, 28, 23) })).toBeNull();
+});
+
+it('stops this tick after unknown or confirmed Wish delivery; only a matching confirmed non-delivery permits dates', () => {
+  const now = Date.UTC(2026, 11, 1, 11);
+  const items = [
+    { id: 'wish', kind: 'wish', text: 'Fixture Wish', urgency: 'high', status: 'pending', createdAt: now, updatedAt: now, sourceId: 'source' },
+    { id: 'date', kind: 'date', label: 'Fixture date', date: '2026-12-01', yearly: false, status: 'pending', createdAt: now, updatedAt: now, sourceId: 'source' },
+  ] as const;
+  const input = { items, timezone: 'Asia/Shanghai', now, deliveredToday: 0, draw: 0, roll: 0 };
+  expect(selectOriginalOutreach({ ...input, wishAttempt: { wishId: 'wish', status: 'unknown' } })).toBeNull();
+  expect(selectOriginalOutreach({ ...input, wishAttempt: { wishId: 'wish', status: 'delivered' } })).toBeNull();
+  expect(selectOriginalOutreach({ ...input, wishAttempt: { wishId: 'another', status: 'confirmed-unsent' } })).toBeNull();
+  expect(selectOriginalOutreach({ ...input, wishAttempt: { wishId: 'wish', status: 'confirmed-unsent' } })).toMatchObject({ kind: 'date' });
+});
+
+it('uses the partner calendar across UTC midnight, year boundary and leap recurrence', () => {
+  const entry = { id: 'anniversary', kind: 'date', label: 'Fixture', date: '2024-01-01', yearly: true,
+    status: 'pending', createdAt: at, updatedAt: at, sourceId: 'source' } as const;
+  const leap = { ...entry, id: 'leap', date: '2024-02-29' };
+  expect(upcomingPersonalDates([entry], '2026-12-30', 2)).toEqual([
+    { id: entry.id, label: entry.label, day: '2027-01-01', daysUntil: 2 },
+  ]);
+  expect(upcomingPersonalDates([leap], '2027-02-28', 0)[0]?.day).toBe('2027-02-28');
+  expect(upcomingPersonalDates([leap], '2028-02-28', 1)[0]?.day).toBe('2028-02-29');
+  const now = Date.UTC(2027, 0, 1, 7, 30); // 23:30 Dec 31 in LA, 15:30 Jan 1 in Shanghai
+  const select = (timezone: string) => selectOriginalOutreach({ items: [entry], timezone, now, deliveredToday: 0,
+    quietStart: 0, quietEnd: 0, draw: 0, roll: 1 });
+  expect(select('America/Los_Angeles')).toBeNull();
+  expect(select('Asia/Shanghai')).toMatchObject({ kind: 'date', occurrences: [{ day: '2027-01-01' }] });
 });
 
 it('uses an explicit relationship baseline and excludes removed or cross-scope affect events', () => {
