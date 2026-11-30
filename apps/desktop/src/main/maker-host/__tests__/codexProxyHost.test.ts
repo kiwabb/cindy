@@ -10741,7 +10741,10 @@ it('blocks a scheduled tool description on the scoped HTTP and WebSocket egress'
   outbound.end(Buffer.concat([header, payload]));
   await expect(error).resolves.toEqual([expect.objectContaining({ message: 'SCHEDULED_CODEX_TOOL_DESCRIPTION_TOO_LARGE' })]);
   expect(onForwarded).not.toHaveBeenCalled();
-  expect(mockState.logger.warn).toHaveBeenCalledWith(
-    'Scheduled Codex tool description rejected', { index: 0, name: 'exec', bytes: 1_048_577 },
-  );
+  const warning = mockState.logger.warn.mock.calls.map(args => args.join(' ')).join('\n');
+  expect(warning).toMatch(/Scheduled Codex tool description rejected[\s\S]*exec[\s\S]*1048577/);
+  expect(warning).not.toContain('x'.repeat(100));
+  await host.ensureCodexCustomContextProxyReady('ordinary-account-test', 'oauth-bearer', []);
+  const ordinary = mockState.createAnthropicCompatProxy.mock.calls[1]![0];
+  expect(ordinary.transformRequest).toHaveLength(scoped.transformRequest.length - 1);
 });

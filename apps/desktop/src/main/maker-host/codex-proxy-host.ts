@@ -3748,10 +3748,10 @@ async function createCodexProxyHandle(
     // Accepted WebSockets route exclusively to CODEX_OAUTH_UPSTREAM (see resolver below).
     webSocketTransforms: ctx => codexTextOnlyWebSocketTransforms(() => isCodexTextOnly(selectedThreadIdFromHeaders(ctx.headers)), true, (message, signal) => {
       const body: unknown = JSON.parse(message.toString('utf8'));
+      checkScheduledTools(body);
       const context = providerContextForRequest(ctx.headers, isPlainObject(body) && typeof body.model === 'string' ? body.model : '');
       const next = restrictSubscriptionRequest(body, context.sessionId ?? guestSessionId, context.providerId ?? guestProviderId ?? 'openai');
       const enriched = injectWebSocketTurnContext(next ?? body, webSocketTurnContexts.get(selectedThreadIdFromHeaders(ctx.headers) ?? ''));
-      checkScheduledTools(enriched);
       const request = enriched !== body ? Buffer.from(JSON.stringify(enriched)) : message;
       const fullReplay = isFullCodexWebSocketReplay(body);
       return fitWebSocketRequest(request, enriched, fullReplay, ctx, signal);

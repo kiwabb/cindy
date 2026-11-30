@@ -193,7 +193,7 @@ describe.skipIf(!binaryPath)('Codex device-hosted guest with a real app-server',
       } : {}),
     };
     try {
-      const handle = await agent.startSession({
+      const startOptions: Parameters<CodexAgent['startSession']>[0] = {
         ...(variant === 'hosted-client-only' ? { deviceHosted } : {}),
         sessionId: guest ? 'guest-native' : 'owner-native',
         model: 'gpt-5.5',
@@ -206,7 +206,8 @@ describe.skipIf(!binaryPath)('Codex device-hosted guest with a real app-server',
           makerMemoryIndexSnapshot: 'PRIVATE_MEMORY_INDEX_CANARY',
         } : {}),
         ...(localClient ? {[LOCAL_AGENT_CLIENT]:{url:`${endpoint}/mcp`,token:'fixture',hostToolsOnly:localHostOnly,mcpName:'hhh',storageDirectory:path.join(sessionRoot,'client-a')}} : scheduled ? { vendorOptions: { source: 'scheduler', ...(shellOnly ? { scheduledShellOnly: true } : {}) } } : {deviceHosted}),
-      });
+      };
+      const handle = await agent.startSession(startOptions);
       const done = (async () => {
         for await (const event of handle.events()) {
           if (event.type === 'error') throw new Error(JSON.stringify(event));
@@ -229,7 +230,25 @@ describe.skipIf(!binaryPath)('Codex device-hosted guest with a real app-server',
         expect(exposesWeb).toBe(!shellOnly);
         expect(JSON.stringify(request.tools)).toMatch(/exec_command|shell_command/);
         expect(hostToolCalls).toBe(0);
+        const threadId = handle.id;
         await handle.close();
+        if (shellOnly) {
+          const resumed = await agent.startSession({ ...startOptions, resumeSessionId: threadId });
+          try {
+            const finished = (async () => {
+              for await (const event of resumed.events()) {
+                if (event.type === 'error') throw new Error(JSON.stringify(event));
+                if (event.type === 'done') return;
+              }
+            })();
+            await resumed.send({ type: 'user', content: 'continue the scheduled task' }, { throwOnStartFailure: true });
+            await finished;
+            const afterResume = JSON.parse(bodies.at(-1)!);
+            expect(afterResume.tools).toEqual(request.tools);
+          } finally {
+            await resumed.close();
+          }
+        }
         return;
       }
       // 按这个线程向 Codex 查功能状态：受邀者线程里白名单之外的功能都是关着的；同账号线程里有开着的。
