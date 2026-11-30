@@ -11,6 +11,8 @@ import { getDbClient } from '../localDb/client/current.js';
 import { createMessage } from '../localDb/ipc/messages.js';
 import { botProfiles, botProfileVersions, botSessionLinks, mediaBlobs, mediaRefs, sessions } from '../localDb/schema.js';
 import { botProfileDir } from '../maker-ipc/botProfileFolder.js';
+import { createCompanionLifeScheduleReader } from '../maker-ipc/companionLifeSchedule.js';
+import type { ReadCompanionScheduleScene } from '../companion-life-context/scheduleAdapter.js';
 import { withBotProfileLocks } from '../maker-ipc/botProfileLock.js';
 import { getSessionRewindGeneration, withSendToSessionLock } from '../maker-ipc/sendToSessionLock.js';
 import { createCompanionPhotoRows } from './photoRows.js';
@@ -29,7 +31,10 @@ interface DesktopMediaBinding {
   /** The verified schedule reader on the integration branch. Omit to disable life-plan input. */
   createLifeScheduleReader?(input: {
     ownerRoot: string; botHome: string; isCurrent(): boolean; now(): Date;
+    readScene?: ReadCompanionScheduleScene;
   }): (soul: string) => Promise<CompanionLifeSlot | undefined>;
+  /** Same Main-owned optional scene port used by the schedule reader. */
+  readScene?: ReadCompanionScheduleScene;
 }
 
 const HASH = /^[0-9a-f]{64}$/;
@@ -76,8 +81,9 @@ export function bindDesktopCompanionMedia(binding: DesktopMediaBinding) {
         rewindGeneration: getSessionRewindGeneration(sessionId) };
     },
     async readLifeSchedule(soul, at) {
-      return binding.createLifeScheduleReader?.({
-        ownerRoot, botHome: botProfileDir(ownerRoot, botId), isCurrent, now: () => at,
+      const factory = binding.readScene ? createCompanionLifeScheduleReader : binding.createLifeScheduleReader;
+      return factory?.({
+        ownerRoot, botHome: botProfileDir(ownerRoot, botId), isCurrent, now: () => at, readScene: binding.readScene,
       })(soul);
     },
     async readAsset(_target, assetId, purpose, jobId, messageId) {

@@ -2,7 +2,7 @@ import { createHash } from 'node:crypto';
 import { constants } from 'node:fs';
 import { lstat, open, realpath } from 'node:fs/promises';
 import path from 'node:path';
-import type { CompanionSceneForGeneration, ReadCompanionScheduleScene } from '../companion-life-context/scheduleAdapter.js';
+import { isCurrentCompanionScene, type CompanionSceneForGeneration, type ReadCompanionScheduleScene } from '../companion-life-context/scheduleAdapter.js';
 
 export interface CompanionLifeScheduleSlot {
   date: string;
@@ -101,9 +101,11 @@ export function createCompanionLifeScheduleReader(input: {
       if (previousEnd !== '24:00' || !current || !input.isCurrent()) return;
       if (!input.readScene) return current;
       try {
-        const scene = input.readScene({ ownerRoot: root, botHome: home, soulSha256, slot: current, at: now.getTime() });
+        const owner = { ownerRoot: root, botHome: home };
+        const request = { soulSha256, slot: current, at: now.getTime() };
+        const scene = input.readScene({ ...owner, ...request });
         if (!input.isCurrent()) return;
-        return scene ? { ...current, scene } : current;
+        return scene && isCurrentCompanionScene(scene, request, owner) ? { ...current, scene } : current;
       } catch {
         // Losing optional context does not turn off the validated fictional plan.
         return input.isCurrent() ? current : undefined;

@@ -1,4 +1,5 @@
 import { createHash } from 'node:crypto';
+import { isCurrentCompanionScene, type CompanionSceneForGeneration } from '../companion-life-context/scheduleAdapter.js';
 
 interface CompanionScope {
   readonly ownerId: string;
@@ -19,11 +20,13 @@ export interface CompanionLifeSlot {
   readonly start: string;
   readonly end: string;
   readonly activity: string;
+  readonly scene?: CompanionSceneForGeneration;
 }
 
 export interface CompanionLifeState {
   readonly kind: 'fictional';
-  readonly plan?: CompanionLifeSlot & { readonly source: 'verified-life-plan' };
+  readonly plan?: Omit<CompanionLifeSlot, 'scene'> & { readonly source: 'verified-life-plan' };
+  readonly scene?: CompanionSceneForGeneration;
 }
 
 type MediaKind = 'selfie' | 'candid' | 'voice';
@@ -88,9 +91,18 @@ function matchesScope(scope: CompanionScope, row: CompanionScope): boolean {
   return row.ownerId === scope.ownerId && row.botId === scope.botId && row.sessionId === scope.sessionId;
 }
 
+function soulHash(soul: string): string {
+  return createHash('sha256').update(soul.trim(), 'utf8').digest('hex');
+}
+
 function scopeKey(context: CompanionContext): string {
-  const soulHash = createHash('sha256').update(context.soul.trim(), 'utf8').digest('hex');
-  return JSON.stringify([context.ownerId, context.botId, context.sessionId, context.generation, soulHash]);
+  return JSON.stringify([context.ownerId, context.botId, context.sessionId, context.generation, soulHash(context.soul)]);
+}
+
+export function isCurrentCompanionMediaLife(life: CompanionLifeState, soul: string, now: Date): boolean {
+  return life.plan ? remainsInSlot(life.plan, now) && (!life.scene || isCurrentCompanionScene(life.scene, {
+    soulSha256: soulHash(soul), slot: life.plan, at: now.getTime(),
+  })) : !life.scene;
 }
 
 export function remainsInSlot(slot: CompanionLifeSlot, now: Date): boolean {
@@ -119,14 +131,15 @@ export function createCompanionMedia(host: CompanionMediaHost) {
       }
     }
     const latest = host.getContext();
-    if (signal?.aborted || !latest || scopeKey(latest) !== key ||
-        (slot && !remainsInSlot(slot, host.now()))) return;
+    if (signal?.aborted || !latest || scopeKey(latest) !== key) return;
     const plan = slot && {
       date: slot.date, timezone: slot.timezone, start: slot.start, end: slot.end, activity: slot.activity,
       source: 'verified-life-plan' as const,
     };
-    const life: CompanionLifeState = Object.freeze({ kind: 'fictional', plan: plan && Object.freeze(plan) });
-    return { scope, life, profileKey: key, key: JSON.stringify([key, plan]) };
+    const scene = slot?.scene;
+    const life: CompanionLifeState = Object.freeze({ kind: 'fictional', plan: plan && Object.freeze(plan), ...(scene && { scene }) });
+    if (!isCurrentCompanionMediaLife(life, context.soul, host.now())) return;
+    return { scope, life, profileKey: key, key: JSON.stringify(scene ? [key, plan, scene.sceneId] : [key, plan]) };
   }
 
   function findAsset(scope: CompanionScope, id: string, purpose: CompanionMediaAsset['purpose']) {
@@ -166,11 +179,11 @@ export function createCompanionMedia(host: CompanionMediaHost) {
     /** Admission only. The native writer rechecks this at its publication boundary. */
     async authorizeCommit(job: PreparedMediaJob, outputAssetId: string, signal?: AbortSignal) {
       const current = await capture(job.useLifeState, signal);
-      if (!current || job.contextKey !== current.key || !hasReference(current.scope, job)) return;
+      if (!current || job.contextKey !== current.key || job.life.scene !== current.life.scene || !hasReference(current.scope, job)) return;
       const asset = findReply(current.scope, job.id, job.kind, outputAssetId);
       const latest = host.getContext();
       if (!asset || !latest || scopeKey(latest) !== current.profileKey ||
-          (current.life.plan && !remainsInSlot(current.life.plan, host.now())) || signal?.aborted) return;
+          !isCurrentCompanionMediaLife(current.life, latest.soul, host.now()) || signal?.aborted) return;
       return asset;
     },
 

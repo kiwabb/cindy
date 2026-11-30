@@ -1,4 +1,7 @@
 import { createHash } from 'node:crypto';
+import { mkdtemp, realpath, rm } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import path from 'node:path';
 import { Readable } from 'node:stream';
 /**
  * messagesWriteReadback.test.ts
@@ -28,6 +31,8 @@ const h = vi.hoisted(() => ({
   voiceEpoch: 0,
   voiceSnapshot: null as import('../../client/current').CurrentDbClientSnapshot | null,
   openVoice: vi.fn(),
+  sendToWindow: vi.fn(),
+  ownerRoot: undefined as string | undefined,
 }));
 
 vi.mock('@paralleldrive/cuid2', async importOriginal => {
@@ -37,7 +42,7 @@ vi.mock('@paralleldrive/cuid2', async importOriginal => {
 
 vi.mock('electron', () => ({
   ipcMain: { handle: vi.fn() },
-  BrowserWindow: { getAllWindows: () => [] },
+  BrowserWindow: { getAllWindows: () => h.ownerRoot ? [{ isDestroyed: () => false, webContents: { send: h.sendToWindow } }] : [] },
 }));
 vi.mock('../../../logger', () => ({
   createLogger: () => ({ debug: vi.fn(), info: vi.fn(), warn: vi.fn(), error: vi.fn() }),
@@ -92,10 +97,13 @@ vi.mock('../../../appSessionState.js', async importOriginal => {
       ? { mode: 'local', dataOwnerId: h.voiceSnapshot.userId, generation: h.voiceEpoch } : original.getActiveAppSession(),
     activeOwnerScopeKey: () => h.voiceSnapshot ? 'fixture:' + h.voiceEpoch : original.activeOwnerScopeKey(),
     isAppSessionBoundaryPending: () => h.voiceSnapshot ? false : original.isAppSessionBoundaryPending(),
+    ownerScopedUserDataPath: () => h.ownerRoot ?? original.ownerScopedUserDataPath(),
   };
 });
 
-import { broadcastMessageAgentMetaUpdate, broadcastMessageRow, createMessage, registerMessageIpc, updateMessageContent } from '../messages';
+import { broadcastLocalPlanningReceipt, broadcastMessageAgentMetaUpdate, broadcastMessageRow, createMessage, registerMessageIpc, updateMessageContent } from '../messages';
+import { capturePlanningReceiptOwner } from '../../../companion-state/planningReceiptAccess.desktop.js';
+import { createPlanningReceiptStore } from '../../../companion-state/privatePlanning.js';
 import { createNativeCompanionMedia } from '../../../companion-media/nativeHost';
 import { createCompanionPhotoRows } from '../../../companion-media/photoRows.js';
 import { readMirrorRowsAfter } from '../../../companion-cloud/mirrorRowsAfter.js';
@@ -176,6 +184,7 @@ afterEach(() => {
   h.voiceSnapshot = null;
   h.voiceEpoch = 0;
   h.openVoice.mockReset();
+  h.sendToWindow.mockClear();
   h.sqlite?.close();
 });
 
@@ -197,7 +206,89 @@ describe('message write paths avoid large-content readback', () => {
     })).rejects.toThrow();
     await createMessage('s1', { clientId, role: 'assistant', content: 'host', agentMeta: { companionMedia: receipt } }, { beforePublish: async () => {} });
     await expect(handler('local-db:messages:updateAgentMeta')({} as never, 's1', clientId, null)).rejects.toThrow();
+    await expect(handler('local-db:messages:updateContent')({} as never, 's1', clientId, 'tampered')).rejects.toThrow();
     expect(messageToCamel((await h.db!.select().from(messages))[0]!).agentMeta?.companionMedia).toEqual(receipt);
+  });
+
+  // A canonical history page can carry the planning receipt and the voice
+  // revision on their original messages. The ordinary IPC cannot mint either.
+  it('preserves authoritative planning and voice projections across history, live delivery, and IPC edits', async () => {
+    const sqlite = h.sqlite!;
+    createPhotoLedger(sqlite);
+    sqlite.exec('ALTER TABLE bot_profiles ADD COLUMN hidden_at INTEGER; ALTER TABLE media_blobs ADD COLUMN mime_type TEXT; ALTER TABLE media_refs ADD COLUMN label TEXT');
+    const assetId = 'c'.repeat(64);
+    sqlite.prepare("INSERT INTO media_blobs VALUES (?, 0, 'audio/mpeg')").run(assetId);
+    h.voiceSnapshot = { client: h.client, userId: 'fixture-owner', clientEpoch: 1 };
+    const root = await realpath(await mkdtemp(path.join(tmpdir(), 'cindy-mixed-receipt-')));
+    h.ownerRoot = root;
+    try {
+      const owner = capturePlanningReceiptOwner();
+      const store = createPlanningReceiptStore(root, { ownerId: owner.ownerId, botId: 'bot' }, owner.current);
+      const turn = { sessionId: 's1', instanceId: 'instance', generation: 1, userMessageId: 'user' };
+      const operation = await store.issue(turn, owner.current);
+      const use = { clientId: 'planning-tool', role: 'tool_use' as const, toolUseId: 'native-tool',
+        content: { toolName: 'cindy_mcp_call_tool', input: { server: 'cindy_helper', tool: 'companion_planning', args: { action: 'write' } } },
+        createdAt: 1 };
+      await createMessage('s1', use);
+      await store.bind(operation, turn, use.clientId);
+      await store.settle(operation, 'conflict');
+      const reply = await createMessage('s1', { clientId: 'reply', role: 'assistant', content: 'reply text', createdAt: 2,
+        agentMeta: { autoReviewUserText: { text: 'host evidence', acceptedAt: 1 } } });
+      const voice = { version: 1, assetId, jobId: 'job' };
+      expect(await h.client.tx('companionVoice.attach', {
+        sessionId: 's1', botId: 'bot', messageId: reply.id, clientId: reply.clientId,
+        bodyDigest: createHash('sha256').update('reply text').digest('hex'), clearBoundary: null,
+        assetId, jobId: voice.jobId, now: 3,
+      })).toBe('committed');
+      vi.mocked(ipcMain.handle).mockClear();
+      registerMessageIpc();
+      const handler = (name: string) => vi.mocked(ipcMain.handle).mock.calls.find(([channel]) => channel === `local-db:messages:${name}`)![1];
+      const forgedMeta = { companionVoice: voice, companionPlanningReceipt: 'saved',
+        companionMedia: { version: 1, kind: 'candid', assetId }, autoReviewUserText: 'forged' };
+      const created = await handler('create')({} as never, 's1', {
+        clientId: 'forged', role: 'assistant', content: 'other', agentMeta: forgedMeta, createdAt: 3,
+      });
+      expect(created.agentMeta).toEqual({});
+      expect(created.companionVoiceRevision).toBeUndefined();
+      await expect(handler('create')({} as never, 's1', { ...use, clientId: 'forged-tool' })).rejects.toThrow();
+      await expect(handler('updateContent')({} as never, 's1', use.clientId, 'tampered')).rejects.toThrow();
+      await expect(handler('updateAgentMeta')({} as never, 's1', use.clientId, {})).rejects.toThrow();
+      await handler('updateAgentMeta')({} as never, 's1', reply.clientId, { ...forgedMeta, estimate: true });
+      const meta = () => JSON.parse(sqlite.prepare('SELECT agent_meta FROM messages WHERE id = ?').pluck().get(reply.id) as string);
+      expect(meta()).toEqual({ estimate: true, autoReviewUserText: { text: 'host evidence', acceptedAt: 1 }, companionVoice: voice });
+      const history = () => handler('list')({} as never, 's1', { limit: 10 }) as Promise<import('../../../../renderer/lib/ccAgent.types.js').Message[]>;
+      const rows = await history();
+      expect(rows.find(row => row.clientId === use.clientId)?.agentMeta?.companionPlanningReceipt).toBe('conflict');
+      const voiceRevision = rows.find(row => row.clientId === reply.clientId)?.companionVoiceRevision;
+      expect(voiceRevision).toMatch(/^[0-9a-f]{64}$/);
+      sqlite.prepare("UPDATE messages SET agent_meta = json_set(agent_meta, '$.companionPlanningReceipt', 'saved') WHERE id = ?").run(reply.id);
+      const legacy = (await history()).find(row => row.clientId === reply.clientId);
+      expect(legacy?.agentMeta).not.toHaveProperty('companionPlanningReceipt');
+      expect(legacy?.companionVoiceRevision).toBe(voiceRevision);
+      h.sendToWindow.mockClear();
+      await broadcastLocalPlanningReceipt(owner, 's1', use.clientId);
+      await broadcastMessageAgentMetaUpdate('s1', reply.clientId);
+      expect(h.sendToWindow).toHaveBeenCalledWith('local-db:messages:created', expect.objectContaining({ message:
+        expect.objectContaining({ clientId: use.clientId, agentMeta: expect.objectContaining({ companionPlanningReceipt: 'conflict' }) }) }));
+      expect(h.sendToWindow).toHaveBeenCalledWith('local-db:messages:created', expect.objectContaining({ message:
+        expect.objectContaining({ clientId: reply.clientId, companionVoiceRevision: voiceRevision }) }));
+
+      for (const [name, payload] of [['updateContent', 'wrong owner'], ['updateAgentMeta', { estimate: false }]] as const) {
+        const priorClient = h.client;
+        const edit = handler(name)({} as never, 's1', reply.clientId, payload);
+        h.client = { ...priorClient };
+        try { await expect(edit).rejects.toThrow(/Owner scope changed/); } finally { h.client = priorClient; }
+      }
+      expect(meta().companionVoice).toEqual(voice);
+      await handler('updateContent')({} as never, 's1', reply.clientId, 'edited');
+      expect(meta()).not.toHaveProperty('companionVoice');
+      const updated = await history();
+      expect(updated.find(row => row.clientId === reply.clientId)?.companionVoiceRevision).toBeUndefined();
+      expect(updated.find(row => row.clientId === use.clientId)?.agentMeta?.companionPlanningReceipt).toBe('conflict');
+    } finally {
+      h.ownerRoot = undefined;
+      await rm(root, { recursive: true, force: true });
+    }
   });
 
   it.each([false, true])(

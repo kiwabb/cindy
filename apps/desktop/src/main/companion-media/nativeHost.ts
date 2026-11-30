@@ -1,5 +1,5 @@
 import { COMPANION_MEDIA_CLIENT_PREFIX, type CompanionMediaReceipt } from '../../shared/companionMediaReceipt.js';
-import { createCompanionMedia, remainsInSlot, type CompanionContext, type CompanionLifeSlot } from './index.js';
+import { createCompanionMedia, isCurrentCompanionMediaLife, type CompanionContext, type CompanionLifeSlot } from './index.js';
 
 type Media = ReturnType<typeof createCompanionMedia>;
 type Job = NonNullable<Awaited<ReturnType<Media['prepare']>>>;
@@ -108,7 +108,7 @@ export function createNativeCompanionMedia(ports: NativePorts) {
       if (!target) return;
       const life = await contract(target).readLifeState(signal);
       const latest = await currentTarget(signal);
-      if (latest && matchesTarget(target, latest)) return life;
+      if (life && latest && matchesTarget(target, latest) && isCurrentCompanionMediaLife(life, latest.soul, ports.now())) return life;
     },
 
     async prepare(request: Request, signal?: AbortSignal) {
@@ -120,7 +120,9 @@ export function createNativeCompanionMedia(ports: NativePorts) {
         ? await ports.readAsset(target, request.referenceAssetId, 'reference', request.id) : undefined;
       const job = await contract(target, reference).prepare(request, signal);
       const latest = await currentTarget(signal);
-      if (job && latest && matchesTarget(target, latest)) return { target, job };
+      if (job && latest && matchesTarget(target, latest) && isCurrentCompanionMediaLife(job.life, latest.soul, ports.now())) {
+        return { target, job };
+      }
     },
 
     async publish(
@@ -167,7 +169,7 @@ export function createNativeCompanionMedia(ports: NativePorts) {
             .authorizeCommit(job, assetId, signal);
           const latest = await currentTarget(signal);
           if (!permitted || !latest || !matchesTarget(target, latest) || fresh.asset.url !== asset.url ||
-              (job.life.plan && !remainsInSlot(job.life.plan, ports.now()))) {
+              !isCurrentCompanionMediaLife(job.life, latest.soul, ports.now())) {
             throw new Error('COMPANION_MEDIA_STALE');
           }
         }

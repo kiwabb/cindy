@@ -1,4 +1,6 @@
+import { createHash } from 'node:crypto';
 import { describe, expect, it } from 'vitest';
+import { prepareCompanionScheduleScene } from '../../companion-life-context/scheduleAdapter.js';
 import { createNativeCompanionMedia, type NativeTarget, type NativeMediaRow } from '../nativeHost.js';
 
 const photo = { id: 'photo', mime: 'image/png', url: 'cindy-media://blobs/photo.png' };
@@ -7,7 +9,7 @@ const target: NativeTarget = {
   clearBoundary: null, rewindGeneration: 0, agentKind: 'pi',
 };
 
-function fixture() {
+function fixture(withScene = false) {
   let now = new Date('2026-11-30T07:30:00Z');
   let current = true;
   let session = target;
@@ -16,13 +18,25 @@ function fixture() {
   const rows = new Map<string, NativeMediaRow>();
   const committed = new Set<string>();
   const assets = new Map([[photo.id, photo]]);
+  const slot = { date: '2026-11-30', timezone: 'Asia/Shanghai', start: '15:00', end: '16:00', activity: '泡茶' };
+  const sceneBinding = { ownerRoot: 'owner-a', botHome: 'bot-a', soulSha256: createHash('sha256').update(target.soul).digest('hex') };
+  const at = now.getTime();
+  const until = at + 1_000;
+  const scene = withScene ? prepareCompanionScheduleScene({
+    binding: sceneBinding, slot, isCurrent: () => current,
+    selection: { city: { id: 'cn-shanghai', timezone: slot.timezone }, capturedAt: at,
+      approvedSources: [{ id: 'fixture', version: 'v1', kinds: ['public-event'] }],
+      records: [{ kind: 'public-event', id: 'event', cityId: 'cn-shanghai', timezone: slot.timezone,
+        localDate: slot.date, startsAt: at - 1_000, endsAt: until, summary: 'Fixture',
+        source: { id: 'fixture', version: 'v1', sampledAt: at, validUntil: until } }],
+    },
+  }) : undefined;
   const host = createNativeCompanionMedia({
     isCurrent: () => current,
     readTarget: async () => session,
     now: () => now,
-    readLifeSchedule: async (soul) => soul === target.soul ? {
-      date: '2026-11-30', timezone: 'Asia/Shanghai', start: '15:00', end: '16:00', activity: '泡茶',
-    } : undefined,
+    readLifeSchedule: async (soul, time) => soul === target.soul
+      ? { ...slot, scene: scene?.read({ ...sceneBinding, slot, at: time.getTime() }) } : undefined,
     readAsset: async (_target, id, purpose, _jobId, messageId) =>
       purpose !== 'committed' || (messageId && committed.has(messageId)) ? assets.get(id) : undefined,
     lock: async action => action(),
@@ -40,9 +54,10 @@ function fixture() {
     },
   });
   return {
-    host, rows, assets, committed,
+    host, rows, assets, committed, scene,
     switchAway: () => { current = false; },
     advanceSlot: () => { now = new Date('2026-11-30T08:00:00Z'); },
+    expireScene: () => { now = new Date(until); },
     clearChat: () => { session = { ...target, clearBoundary: 200 }; },
     during: (run: () => void) => { duringWrite = run; },
     failWrite: () => { fail = true; },
@@ -82,6 +97,17 @@ describe('native companion media publication', () => {
       expect(f.assets.has(photo.id)).toBe(true);
     },
   );
+
+  it('blocks publication when approved scene sources expire during the guarded write in the same slot', async () => {
+    const f = fixture(true);
+    const job = await f.host.prepare({ id: 'job-a', kind: 'candid', useLifeState: true });
+    expect(job?.job.life.scene).toBe(f.scene?.generatorInput);
+    if (!job?.job.life.scene) throw Error('missing fixture scene');
+    f.during(f.expireScene);
+    await expect(f.host.publish(job, photo.id, '')).rejects.toThrow('COMPANION_MEDIA_STALE');
+    expect(f.rows.size).toBe(0);
+    expect((await f.host.readLifeState())?.plan?.activity).toBe('泡茶');
+  });
 
   it('recovers generated jobs only through a matching message reference', async () => {
     const { host, committed } = fixture();

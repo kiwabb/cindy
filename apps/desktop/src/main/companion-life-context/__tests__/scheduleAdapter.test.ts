@@ -4,6 +4,7 @@ import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { expect, it } from 'vitest';
 import { createCompanionLifeScheduleReader } from '../../maker-ipc/companionLifeSchedule.js';
+import { createCompanionMedia } from '../../companion-media/index.js';
 import { prepareCompanionScheduleScene } from '../scheduleAdapter.js';
 
 const at = Date.parse('2026-12-31T15:30:00Z');
@@ -79,6 +80,39 @@ it('attaches only host data after real plan validation and preserves activity af
     const read = createCompanionLifeScheduleReader({ ...settings, readScene: scene.read });
     expect((await ordinary(soul))?.scene).toBeUndefined();
     expect((await read(soul))?.scene).toBe(scene.generatorInput);
+    const scope = { ownerId: 'owner', botId: 'bot', sessionId: 'session' };
+    let context = { ...scope, generation: 1, soul };
+    let readScene = scene.read;
+    const sharedReader = createCompanionLifeScheduleReader({ ...settings, readScene: input => readScene(input) });
+    const media = createCompanionMedia({
+      getContext: () => context, now: settings.now, readLifeSchedule: sharedReader,
+      getAsset: () => ({ ...scope, id: 'reply', producerJobId: 'job', purpose: 'reply', mime: 'image/png' }),
+      getCommittedMedia: () => undefined,
+    });
+    const request = { id: 'job', kind: 'candid', useLifeState: true } as const;
+    const job = (await media.prepare(request))!;
+    expect(job.life.scene).toBe(scene.generatorInput);
+    expect(await media.authorizeCommit(job, 'reply')).toBeDefined();
+    const newerSource = { ...source, version: 'v2' };
+    const newer = prepareCompanionScheduleScene({
+      binding: { ownerRoot, botHome, soulSha256 }, slot, isCurrent: () => true,
+      selection: { ...selection, records: [{ ...event, source: newerSource }],
+        approvedSources: [{ ...selection.approvedSources[0], version: newerSource.version }] },
+    })!;
+    readScene = newer.read;
+    expect((await media.prepare(request))?.life.scene).toBe(newer.generatorInput);
+    expect(await media.authorizeCommit(job, 'reply')).toBeUndefined();
+    readScene = () => ({ ...scene.generatorInput });
+    expect((await sharedReader(soul))?.scene).toBeUndefined();
+    const otherOwner = prepareCompanionScheduleScene({
+      binding: { ownerRoot: 'different-owner', botHome, soulSha256 }, slot, selection, isCurrent: () => true,
+    })!;
+    readScene = () => otherOwner.generatorInput;
+    expect((await sharedReader(soul))?.scene).toBeUndefined();
+    readScene = scene.read;
+    context = { ...context, generation: 2 };
+    expect(await media.authorizeCommit(job, 'reply')).toBeUndefined();
+    context = { ...context, generation: 1 };
     const unavailable = createCompanionLifeScheduleReader({
       ...settings, readScene() { throw Error('Optional scene unavailable'); },
     });
@@ -86,6 +120,8 @@ it('attaches only host data after real plan validation and preserves activity af
     expect(await read('Different profile')).toBeUndefined();
     now = source.validUntil;
     expect(await read(soul)).toEqual({ ...slot, activity: 'Fictional fixture' });
+    expect(await media.authorizeCommit(job, 'reply')).toBeUndefined();
+    expect((await media.prepare(request))?.life.scene).toBeUndefined();
     now = at;
     plan.activities[0].end = '22:58';
     await writeFile(file, JSON.stringify(plan));

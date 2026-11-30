@@ -19,10 +19,23 @@ export interface CompanionSceneForGeneration {
   readonly context: CompanionLifeContextSnapshot;
 }
 
-export type ReadCompanionScheduleScene = (input: Binding & {
+type ReadRequest = Binding & {
   readonly slot: Slot;
   readonly at: number;
-}) => CompanionSceneForGeneration | undefined;
+};
+export type ReadCompanionScheduleScene = (input: ReadRequest) => CompanionSceneForGeneration | undefined;
+
+const sceneAuthorities = new WeakMap<CompanionSceneForGeneration, { binding: Binding; read: ReadCompanionScheduleScene }>();
+
+/** Recheck the original host grant. A serialized or cloned scene cannot carry it. */
+export function isCurrentCompanionScene(
+  scene: CompanionSceneForGeneration,
+  request: Pick<ReadRequest, 'soulSha256' | 'slot' | 'at'>,
+  owner?: Pick<Binding, 'ownerRoot' | 'botHome'>,
+): boolean {
+  const authority = sceneAuthorities.get(scene);
+  return authority?.read({ ...authority.binding, ...owner, ...request }) === scene;
+}
 
 const timePattern = /^(?:[01]\d|2[0-3]):[0-5]\d$/;
 
@@ -73,5 +86,6 @@ export function prepareCompanionScheduleScene(input: {
       || (record.kind === 'weather-observation' && request.at < record.source.sampledAt))) return;
     return generatorInput;
   };
+  sceneAuthorities.set(generatorInput, { binding, read });
   return Object.freeze({ generatorInput, read });
 }
