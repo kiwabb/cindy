@@ -4,6 +4,7 @@ import path from 'node:path';
 import { expect, it, vi } from 'vitest';
 import { bindCompanionAffectAnalysis } from '../affectAnalysis.js';
 import { finishCompanionStateTurn, withCompanionStateTurn } from '../nativeTurns.js';
+import { withBotProfileLocks } from '../../maker-ipc/botProfileLock.js';
 
 it('analyzes only attested durable completions, once per source, with a bounded assistant excerpt', async () => {
   const root = await realpath(await mkdtemp(path.join(tmpdir(), 'companion-affect-fixture-')));
@@ -14,8 +15,21 @@ it('analyzes only attested durable completions, once per source, with a bounded 
   const reportFailure = vi.fn();
   const classification = JSON.stringify({ sentiment: 'positive', intensity: .6, topic: 'plans', summary: 'Looking forward', followUp: true });
   const request = vi.fn(async (_prompt: string, _signal: AbortSignal) => classification);
+  const writes = Array.from({ length: 5 }, () => Promise.withResolvers<{ finished: Promise<unknown> }>());
+  let writeIndex = 0;
+  // Match the Desktop's per-bot serialization, and await the actual disk
+  // transaction (including lock release) instead of polling for a snapshot.
+  const withCanonicalWrite = <T,>(write: () => Promise<T>): Promise<T> => {
+    const finished = withBotProfileLocks([binding.botId], write);
+    writes[writeIndex++]?.resolve({ finished });
+    return finished;
+  };
+  const waitForWrite = async (index: number) => {
+    const { finished } = await writes[index].promise;
+    await finished;
+  };
   const setup = () => bindCompanionAffectAnalysis({
-    session, binding, ownerRoot: root, assertCurrent() {}, verify, request, reportFailure, withCanonicalWrite: write => write(),
+    session, binding, ownerRoot: root, assertCurrent() {}, verify, request, reportFailure, withCanonicalWrite,
   });
   let observer = setup();
   const send = async (generation: number, logicalTurnId: string, outcome: 'completed' | 'failed' = 'completed', userKey = logicalTurnId) => {
@@ -32,7 +46,8 @@ it('analyzes only attested durable completions, once per source, with a bounded 
     expect(request).not.toHaveBeenCalled();
     durable = true;
     await send(3, 'success');
-    await vi.waitFor(async () => expect(await observer.read()).toHaveLength(1));
+    await waitForWrite(1);
+    expect(await observer.read()).toHaveLength(1);
     const [prompt] = request.mock.calls[0];
     expect(prompt).toContain('original owner text');
     expect(prompt).toContain('🐈'.repeat(500));
@@ -41,11 +56,12 @@ it('analyzes only attested durable completions, once per source, with a bounded 
     observer.dispose();
     observer = setup();
     await send(4, 'retry-with-new-logical-token', 'completed', 'success');
-    await vi.waitFor(() => expect(verify).toHaveBeenCalledTimes(3));
-    // Wait for this attempt to reach the same source key. A different source
-    // completing afterwards demonstrates the original repeat did not dispatch.
+    await waitForWrite(2);
+    expect(verify).toHaveBeenCalledTimes(3);
+    expect(request).toHaveBeenCalledOnce();
     await send(5, 'later');
-    await vi.waitFor(async () => expect(await observer.read()).toHaveLength(2));
+    await waitForWrite(4);
+    expect(await observer.read()).toHaveLength(2);
     expect(request).toHaveBeenCalledTimes(2);
   } finally {
     observer.dispose();
