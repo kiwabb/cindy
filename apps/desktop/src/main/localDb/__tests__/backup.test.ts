@@ -28,12 +28,11 @@ const GB = 1024 ** 3;
 let tmpDir: string;
 let dbFilePath: string;
 
-/** 造一个指定"名义大小"的假备份文件——真写 size 字节太慢，用 truncate 打洞。 */
+/** 用实际文件验证 stat 和删除，避免依赖文件系统的稀疏分配行为。 */
 function makeBackup(iso: string, sizeBytes: number): string {
+  if (sizeBytes > 4096) throw new Error('Backup fixture exceeds 4 KiB');
   const p = `${dbFilePath}.bak.${iso}`;
-  const fd = fs.openSync(p, 'w');
-  fs.ftruncateSync(fd, sizeBytes);
-  fs.closeSync(fd);
+  fs.writeFileSync(p, Buffer.alloc(sizeBytes, 0x61));
   return p;
 }
 
@@ -72,34 +71,32 @@ describe('pruneIsoBackupsToBudget', () => {
     expect(listIsoBackups(dbFilePath)).toHaveLength(3);
   });
 
-  it('大库场景（事故回归）：总体积超预算 → 只留最新一份', () => {
-    // 模拟 4GB 库、budget = max(1.5×4, 3) = 6GB：留下最新 4GB 后，再往旧一份就超预算。
-    // 用 4GB 而非事故现场的 13GB：Windows 上 truncate 不会打洞，3×13GB 会写满 CI 磁盘
-    // (ENOSPC)，而比例关系（单份 > 预算/2）与 13GB 场景相同。
-    const b1 = makeBackup('2026-06-29T00-00-00-000Z', 4 * GB);
-    const b2 = makeBackup('2026-07-01T00-00-00-000Z', 4 * GB);
-    const b3 = makeBackup('2026-07-06T00-00-00-000Z', 4 * GB);
+  it('总体积超预算（事故回归）：只留最新一份', () => {
+    // 缩小文件和传入的预算，保留 4 GiB 文件与 6 GiB 预算的比例。
+    const b1 = makeBackup('2026-06-29T00-00-00-000Z', 400);
+    const b2 = makeBackup('2026-07-01T00-00-00-000Z', 400);
+    const b3 = makeBackup('2026-07-06T00-00-00-000Z', 400);
     const removed = pruneIsoBackupsToBudget(dbFilePath, {
       maxCount: 3,
-      maxTotalBytes: isoBackupTotalBudgetBytes(4 * GB),
+      maxTotalBytes: 600,
     });
     expect(removed.sort()).toEqual([b1, b2].sort());
     expect(listIsoBackups(dbFilePath)).toEqual([b3]);
   });
 
   it('keepNewest 默认 true：最新一份即使单份超预算也保留', () => {
-    const only = makeBackup('2026-07-06T00-00-00-000Z', 13 * GB);
+    const only = makeBackup('2026-07-06T00-00-00-000Z', 1_300);
     const removed = pruneIsoBackupsToBudget(dbFilePath, {
       maxCount: 3,
-      maxTotalBytes: 1 * GB,
+      maxTotalBytes: 100,
     });
     expect(removed).toEqual([]);
     expect(listIsoBackups(dbFilePath)).toEqual([only]);
   });
 
   it('keepNewest=false（备份前腾预算）：预算为 0 时可清空全部旧备份', () => {
-    makeBackup('2026-07-01T00-00-00-000Z', 13 * GB);
-    makeBackup('2026-07-06T00-00-00-000Z', 13 * GB);
+    makeBackup('2026-07-01T00-00-00-000Z', 100);
+    makeBackup('2026-07-06T00-00-00-000Z', 100);
     const removed = pruneIsoBackupsToBudget(dbFilePath, {
       maxCount: 0,
       maxTotalBytes: 0,
@@ -141,8 +138,9 @@ describe('isoBackupTotalBudgetBytes', () => {
   it('小库走 3GB 保底', () => {
     expect(isoBackupTotalBudgetBytes(100 * 1024 * 1024)).toBe(3 * GB);
   });
-  it('大库按 1.5 倍 db 大小', () => {
-    expect(isoBackupTotalBudgetBytes(13 * GB)).toBe(Math.floor(13 * GB * 1.5));
+  it.each([4, 13])('大库按 1.5 倍 db 大小（%s GiB）', (sizeGiB) => {
+    const sizeBytes = sizeGiB * GB;
+    expect(isoBackupTotalBudgetBytes(sizeBytes)).toBe(Math.floor(sizeBytes * 1.5));
   });
 });
 
