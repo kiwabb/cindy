@@ -41,8 +41,8 @@ jobs:
         ((toJSON(github.event.repository.private) == 'true' &&
           github.event.label.name == 'build-private-companion-candidate') ||
          (toJSON(github.event.repository.private) == 'false' &&
-          github.event.label.name == 'build-public-companion-d55259bb-60m'))))
-    runs-on: macos-15
+          github.event.label.name == 'build-public-companion-d55259bb-linux-assets'))))
+    runs-on: ubuntu-24.04
     timeout-minutes: 60
     env:
       CANDIDATE_REF: codex/companion-planning-receipt-structured
@@ -58,7 +58,7 @@ jobs:
           EVENT_REPO_PRIVATE: ${{ toJSON(github.event.repository.private) }}
           ALLOW_PUBLIC: >-
             ${{ (github.event_name == 'workflow_dispatch' && inputs.allow_public_artifact == true) ||
-                (github.event_name == 'pull_request' && github.event.label.name == 'build-public-companion-d55259bb-60m') }}
+                (github.event_name == 'pull_request' && github.event.label.name == 'build-public-companion-d55259bb-linux-assets') }}
         shell: bash
         run: |
           set -euo pipefail
@@ -104,14 +104,16 @@ jobs:
           set -euo pipefail
           test "$(git rev-parse HEAD)" = "$APPROVED_SHA"
           test -z "$(git status --porcelain --untracked-files=no)"
-          test "$(uname -m)" = arm64
-          node -e 'if (process.platform !== "darwin" || process.arch !== "arm64") process.exit(1)'
+          test "$(uname -m)" = x86_64
+          node -e 'if (process.platform !== "linux" || process.arch !== "x64") process.exit(1)'
           pnpm install --frozen-lockfile
 
       - name: Build Desktop assets
         working-directory: apps/desktop
         env:
           NODE_OPTIONS: --max-old-space-size=8192
+          ELECTRON_FORGE_PLATFORM: darwin
+          ELECTRON_FORGE_ARCH: arm64
         run: node scripts/dev-remote-env.mjs node scripts/build-personal-assets.mjs --region=global
 
       - name: Stage only Desktop assets and provenance
@@ -124,42 +126,83 @@ jobs:
           set -euo pipefail
           test "$(git rev-parse HEAD)" = "$APPROVED_SHA"
           test -z "$(git status --porcelain --untracked-files=no)"
-          for file in build/index.js build/preload.js renderer/main_window/index.html renderer/desktop_capture/index.html; do
-            test -s ".vite/$file"
-          done
-          test -z "$(find .vite/build .vite/renderer ! -type f ! -type d -print -quit)"
           test ! -e "$ARTIFACT_DIR"
           mkdir -m 700 "$ARTIFACT_DIR"
-          export ELECTRON_BIN
-          ELECTRON_BIN=$(node -p "require('electron')")
-          test "$(lipo -archs "$ELECTRON_BIN")" = arm64
-          ELECTRON_RUN_AS_NODE=1 "$ELECTRON_BIN" -e '
-            const assert = require("node:assert/strict");
-            const fs = require("node:fs");
-            const path = require("node:path");
-            assert.equal(process.platform, "darwin");
-            assert.equal(process.arch, "arm64");
-            assert.match(process.versions.modules, /^\d+$/);
-            assert.equal(process.versions.electron, require("electron/package.json").version);
-            const manifest = {
-              schemaVersion: 1,
-              sourceRepository: process.env.GITHUB_REPOSITORY,
-              sourceRef: process.env.CANDIDATE_REF,
-              sourceCommit: process.env.APPROVED_SHA,
-              platform: process.platform,
-              arch: process.arch,
-              electronVersion: process.versions.electron,
-              electronAbi: process.versions.modules,
-              artifactRepositoryVisibility: process.env.ARTIFACT_VISIBILITY,
-              runId: process.env.GITHUB_RUN_ID,
-              runAttempt: process.env.GITHUB_RUN_ATTEMPT,
-            };
-            fs.writeFileSync(path.join(process.env.ARTIFACT_DIR, "manifest.json"), JSON.stringify(manifest, null, 2) + "\n");
-          '
-          COPYFILE_DISABLE=1 tar -cf "$ARTIFACT_DIR/desktop-assets.tar" .vite/build .vite/renderer
-          cd "$ARTIFACT_DIR"
-          shasum -a 256 desktop-assets.tar manifest.json > SHA256SUMS
-          shasum -a 256 -c SHA256SUMS
+          export EXPECTED_ELECTRON_VERSION
+          EXPECTED_ELECTRON_VERSION=$(node -p 'require("electron/package.json").version')
+          python3 - <<'PY_ASSETS'
+          from pathlib import Path
+          import hashlib, json, os, platform, stat, subprocess, tarfile
+
+          stage = Path(os.environ['ARTIFACT_DIR'])
+          assert platform.system() == 'Linux' and platform.machine() == 'x86_64'
+          roots = (Path('.vite/build'), Path('.vite/renderer'))
+          expected = {Path('.vite') / name for name in (
+              'build/index.js', 'build/preload.js', 'build/dbWorker.js',
+              'renderer/main_window/index.html', 'renderer/desktop_capture/index.html',
+          )}
+          assert not Path('.vite').is_symlink()
+          native_extensions = {'.node', '.so', '.dylib', '.dll', '.exe', '.a', '.lib', '.o'}
+          native_magic = {
+              b'\x7fELF', b'\xfe\xed\xfa\xce', b'\xce\xfa\xed\xfe',
+              b'\xfe\xed\xfa\xcf', b'\xcf\xfa\xed\xfe',
+              b'\xca\xfe\xba\xbe', b'\xbe\xba\xfe\xca',
+              b'\xca\xfe\xba\xbf', b'\xbf\xba\xfe\xca',
+          }
+          validated = set()
+          def fail_walk(error):
+              raise error
+          for tree in roots:
+              assert tree.is_dir() and not tree.is_symlink(), tree
+              for current, folders, files in os.walk(tree, onerror=fail_walk, followlinks=False):
+                  for name in folders + files:
+                      path = Path(current) / name
+                      kind = path.lstat().st_mode
+                      assert name.lower() != 'node_modules' and not stat.S_ISLNK(kind), path
+                      if not stat.S_ISDIR(kind):
+                          assert stat.S_ISREG(kind) and path.suffix.lower() not in native_extensions, path
+                          with path.open('rb') as f:
+                              prefix = f.read(4)
+                          assert prefix not in native_magic and not prefix.startswith(b'MZ'), path
+                          validated.add(path)
+          assert expected <= validated and all(p.stat().st_size for p in expected), expected - validated
+          checkout = Path(subprocess.check_output(['git', 'rev-parse', '--show-toplevel'], text=True).strip())
+          with (checkout / 'pnpm-lock.yaml').open('rb') as lock:
+              lock_sha = hashlib.file_digest(lock, 'sha256').hexdigest()
+          manifest = {
+              'schemaVersion': 2,
+              'kind': 'desktop-assets',
+              'sourceRepository': os.environ['GITHUB_REPOSITORY'],
+              'sourceRef': os.environ['CANDIDATE_REF'],
+              'sourceCommit': os.environ['APPROVED_SHA'],
+              'lockfileSha256': lock_sha,
+              'buildHostPlatform': 'linux',
+              'buildHostArch': 'x64',
+              'assetTargetPlatform': 'darwin',
+              'assetTargetArch': 'arm64',
+              'expectedElectronVersion': os.environ['EXPECTED_ELECTRON_VERSION'],
+              'artifactRepositoryVisibility': os.environ['ARTIFACT_VISIBILITY'],
+              'runId': os.environ['GITHUB_RUN_ID'],
+              'runAttempt': os.environ['GITHUB_RUN_ATTEMPT'],
+          }
+          (stage / 'manifest.json').write_text(json.dumps(manifest, indent=2) + '\n')
+          with tarfile.open(stage / 'desktop-assets.tar', 'w') as archive:
+              for path in sorted(validated):
+                  with os.fdopen(os.open(path, os.O_RDONLY | os.O_NOFOLLOW), 'rb') as f:
+                      info = os.fstat(f.fileno())
+                      assert stat.S_ISREG(info.st_mode), path
+                      prefix = f.read(4)
+                      assert prefix not in native_magic and not prefix.startswith(b'MZ'), path
+                      f.seek(0)
+                      member = tarfile.TarInfo(path.as_posix())
+                      member.mode = 0o644
+                      member.size = info.st_size
+                      archive.addfile(member, f)
+          with (stage / 'SHA256SUMS').open('w') as checksums:
+              for name in ['desktop-assets.tar', 'manifest.json']:
+                  with (stage / name).open('rb') as f:
+                      checksums.write(f"{hashlib.file_digest(f, 'sha256').hexdigest()}  {name}\n")
+          PY_ASSETS
 
       - name: Recheck artifact access
         env:
@@ -175,7 +218,7 @@ jobs:
       - name: Upload approved candidate artifact
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
-          name: companion-candidate-darwin-arm64-${{ steps.candidate.outputs.visibility }}-${{ steps.candidate.outputs.sha }}
+          name: companion-desktop-assets-linux-x64-${{ steps.candidate.outputs.visibility }}-${{ steps.candidate.outputs.sha }}
           path: |
             ${{ runner.temp }}/companion-candidate-out/desktop-assets.tar
             ${{ runner.temp }}/companion-candidate-out/manifest.json
