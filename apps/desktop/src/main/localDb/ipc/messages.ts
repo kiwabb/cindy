@@ -1391,6 +1391,9 @@ export async function createMessage(
     /** Host-only admission guard, checked before and after the publication transaction.
      * Must be repeatable. A failed final check rolls back this exact row before delivery hooks. */
     beforePublish?: () => Promise<void>;
+    /** Host-only fresh publication proof. An idempotency readback is not a
+     * result of this attempt. Requires the guarded publication transaction. */
+    requireNewPublication?: true;
     /** Host delivery owns its guarded attachment commit and compensation. */
     deferMediaRefs?: boolean;
     /**
@@ -1410,9 +1413,13 @@ export async function createMessage(
     broadcastOwnerScope?: DataOwnerBroadcastScope | null;
   },
 ): Promise<Message> {
+  if (opts?.requireNewPublication && !opts.beforePublish) throw Error('MESSAGE_PUBLICATION_GUARD_REQUIRED');
   const dbClient = getDbClient();
   const { row, created } = await writeMessageRow(dbClient, sessionId, body, opts);
-  if (!created) return messageToCamel(row);
+  if (!created) {
+    if (opts?.requireNewPublication) throw Error('MESSAGE_PUBLICATION_ALREADY_EXISTS');
+    return messageToCamel(row);
+  }
   const [restoredRow] = await restoreTaskImageRows(dbClient, [row]);
   const msg = messageToCamel(restoredRow);
   // 媒体总仓挂账钩子(规则 25):消息落库是"blob 归属本会话"的

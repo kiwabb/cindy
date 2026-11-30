@@ -327,6 +327,16 @@ describe('message write paths avoid large-content readback', () => {
     expect(h.sqlite!.prepare('SELECT count(*) FROM temp.cindy_pending_message_publications').pluck().get()).toBe(0);
   });
 
+  it('requires a newly committed row for a fresh native publication proof', async () => {
+    const beforePublish = vi.fn(async () => {});
+    const body = { clientId: 'fresh-proof', role: 'assistant' as const, content: 'Private result' };
+    await expect(createMessage('s1', body, { beforePublish, requireNewPublication: true })).resolves.toMatchObject(body);
+    await expect(createMessage('s1', body, { beforePublish, requireNewPublication: true }))
+      .rejects.toThrow('MESSAGE_PUBLICATION_ALREADY_EXISTS');
+    expect(beforePublish).toHaveBeenCalledTimes(2);
+    expect(h.sqlite!.prepare('SELECT count(*) FROM messages').pluck().get()).toBe(1);
+  });
+
   describe('createMessage happy path', () => {
     it('issues no SELECT after the INSERT and returns the inserted row', async () => {
       const msg = await createMessage('s1', {

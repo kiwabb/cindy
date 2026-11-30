@@ -140,6 +140,26 @@ async function recentPublications(botId: string, floor: number) {
     .orderBy(desc(messages.createdAt)).limit(32);
 }
 
+/** Shared native publisher for #41 and explicitly admitted Wish attempts. */
+export function publishCompanionOutreachMessage(input: {
+  sessionId: string; clientId: string; text: string; agentKind: 'pi' | 'codex' | 'cc';
+  createdAt: number; slotId: string; label: string; attemptId: string;
+}, options: Parameters<typeof createMessage>[2]) {
+  return createMessage(input.sessionId, {
+    clientId: input.clientId, role: 'assistant', content: input.text,
+    agentKind: input.agentKind, createdAt: input.createdAt,
+    agentMeta: { origin: { kind: 'scheduler', scheduleId: input.slotId,
+      scheduleName: input.label, runId: input.attemptId } },
+  }, options);
+}
+
+export function publishCompanionWishMessage(
+  input: Parameters<typeof publishCompanionOutreachMessage>[0],
+  options: NonNullable<Parameters<typeof createMessage>[2]> & { beforePublish(): Promise<void> },
+) {
+  return publishCompanionOutreachMessage(input, { ...options, requireNewPublication: true });
+}
+
 export async function readCompanionOutreachNote(sessionId: string) {
   const db = getDbClient().drizzle;
   const [link] = await db.select({ botId: botSessionLinks.botId }).from(botSessionLinks)
@@ -308,11 +328,10 @@ async function fireCompanionOutreach(botId: string, request: OutreachRequest, ct
         return result.text.trim();
       },
       async publish({ clientId, text, conversationEpoch }) {
-        const saved = await createMessage(target.id, {
-          clientId, role: 'assistant', content: text, agentKind,
+        const saved = await publishCompanionOutreachMessage({
+          sessionId: target.id, clientId, text, agentKind,
           createdAt: Math.max(Date.now(), (target.clearedAt ?? 0) + 1),
-          agentMeta: { origin: { kind: 'scheduler', scheduleId,
-            scheduleName: request.label, runId: ctx.runId } },
+          slotId: scheduleId, label: request.label, attemptId: ctx.runId,
         }, {
           broadcastOwnerScope: scope,
           shouldBroadcast: () => !signal.aborted && isDataOwnerBroadcastScopeCurrent(scope) && isHome(botId),

@@ -116,6 +116,15 @@ function planningDisk(root: string, scope: Scope, current: () => void) {
   });
 }
 
+async function readPlanningSnapshot(disk: ReturnType<typeof planningDisk>) {
+  const state = await disk.read();
+  return { revision: state.revision, items: Object.values(state.items) };
+}
+
+export function readPrivatePlanningSnapshot(root: string, scope: Scope, assertCurrent: () => void) {
+  return readPlanningSnapshot(planningDisk(root, scope, assertCurrent));
+}
+
 export function createPlanningReceiptStore(root: string, scope: Scope, current: () => void) {
   const disk = planningDisk(root, scope, current);
   return {
@@ -195,10 +204,7 @@ export function createPrivatePlanning(host: {
     });
   }
   return {
-    async read() {
-      const state = await disk.read();
-      return { revision: state.revision, items: Object.values(state.items) };
-    },
+    read: () => readPlanningSnapshot(disk),
     /** Optional host port accepts only a reconciled publication receipt. */
     async recordWishDelivery(receiptId: string, rawWishId: string, deliveredAt: number, expectedRevision: number) {
       const wishId = digest.parse(rawWishId);

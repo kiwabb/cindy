@@ -2,13 +2,17 @@ import { readdirSync } from 'node:fs';
 import { mkdtemp, readdir, readFile, realpath, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import { createPrivatePlanning } from '../privatePlanning.js';
 import { selectOriginalOutreach, upcomingPersonalDates } from '../originalOutreach.js';
 import { companionAffectEventId, projectCompanionAffect, type CompanionAffectEvent } from '../affectTimeline.js';
 import { bindCompanionStateTurns, finishCompanionStateTurn, withCompanionStateTurn } from '../nativeTurns.js';
 import type { Binding, CompletedTurn } from '../types.js';
 import { createScopedStateFile } from '../store.js';
+import { prepareOriginalCompanionDraft, type OriginalOutreachReceipt } from '../../scheduler-host/companionOriginalDraft.js';
+import { createCompanionWishReceipts } from '../../scheduler-host/companionWishReceipts.js';
+import { CompanionOutreachLedger } from '../../scheduler-host/companionOutreachLedger.js';
+import { withBotProfileLocks } from '../../maker-ipc/botProfileLock.js';
 
 const binding: Binding = { ownerId: 'owner', ownerEpoch: 'epoch', botId: 'bot', sessionId: 'session', instanceId: 'instance', deviceId: 'local' };
 const at = Date.UTC(2026, 11, 1, 10);
@@ -236,6 +240,220 @@ it('stops this tick after unknown or confirmed Wish delivery; only a matching co
   expect(selectOriginalOutreach({ ...input, wishAttempt: { wishId: 'another', status: 'confirmed-unsent' } })).toBeNull();
   expect(selectOriginalOutreach({ ...input, wishAttempt: { wishId: 'wish', status: 'confirmed-unsent' } })).toMatchObject({ kind: 'date' });
 });
+
+// Scheduler's read-only draft boundary uses the owner-scoped files. The pure
+// selector tests cannot prove that real stored wishes and receipts reach it.
+it('blocks a reopened slot and falls back only on its matching confirmed-unsent Wish', () => fixture(async root => {
+  const { api, assertCurrent, revoke } = host(root);
+  const selection = {
+    slotId: 'autonomous:fixture', now: at, timezone: 'Asia/Shanghai', deliveredToday: 0, draw: 0, roll: 1,
+  };
+  expect(await prepareOriginalCompanionDraft(selection)).toBeNull();
+  expect(await readdir(root)).toEqual([]);
+  const wish = await api.commitOwner('approved:wish', 0, add);
+  await api.commitOwner('approved:date', 1, {
+    action: 'put', item: { kind: 'date', label: 'Fixture date', date: '2026-12-01', yearly: false },
+  });
+  const scope = { ownerId: binding.ownerId, botId: binding.botId };
+  const slot = { ...scope, slotId: selection.slotId };
+  let receipt: OriginalOutreachReceipt = { ...slot, status: 'open' };
+  const authorization = { ownerRoot: root, scope, assertCurrent, async readSlotReceipt() { return receipt; } };
+  const first = await prepareOriginalCompanionDraft(selection, authorization);
+  expect(first?.candidate).toMatchObject({ kind: 'wish', id: wish.id });
+  const attemptId = 'attempt';
+  const publish = vi.fn<Parameters<typeof createCompanionWishReceipts>[0]['publish']>();
+  const options = {
+    ownerRoot: root, binding, assertCurrent, publish,
+    beforeDispatch: async () => 'confirmed-unsent' as const,
+    withPublicationLock: <T,>(action: () => Promise<T>) => withBotProfileLocks([binding.botId], action),
+  };
+  const receipts = createCompanionWishReceipts(options);
+  const durableAuthorization = { ...authorization, readSlotReceipt: receipts.readSlotReceipt };
+  const matching = await prepareOriginalCompanionDraft(selection, durableAuthorization);
+  const secondHandle = await prepareOriginalCompanionDraft(selection, durableAuthorization);
+  const result = await receipts.attempt(selection.slotId, wish.id, attemptId);
+  expect(result?.receipt.status).toBe('confirmed-unsent');
+  const capability = result?.fallback;
+  expect(capability).toBeDefined();
+  if (!capability) throw Error('Missing confirmed non-delivery grant');
+
+  receipt = { ...slot, status: 'unknown', wishId: wish.id, attemptId };
+  expect(await first?.afterWish?.(capability)).toBeNull();
+  receipt = { ...slot, status: 'claimed' };
+  expect(await prepareOriginalCompanionDraft(selection, authorization)).toBeNull();
+  for (const mismatch of [{ wishId: 'different' }, { slotId: 'other-slot' }, { ownerId: 'other-owner' }, { botId: 'other-bot' }, { attemptId: 'other-attempt' }]) {
+    receipt = { ...slot, status: 'open' };
+    const initial = await prepareOriginalCompanionDraft(selection, authorization);
+    receipt = { ...slot, status: 'confirmed-unsent', wishId: wish.id, attemptId, ...mismatch };
+    expect(await initial?.afterWish?.(capability)).toBeNull();
+  }
+  const reopened = createCompanionWishReceipts(options);
+  expect(await reopened.readSlotReceipt(selection.slotId)).toMatchObject({ status: 'confirmed-unsent', attemptId });
+  expect(await reopened.attempt(selection.slotId, wish.id, attemptId)).toBeNull();
+  expect(await prepareOriginalCompanionDraft(selection, { ...authorization, readSlotReceipt: reopened.readSlotReceipt })).toBeNull();
+  expect(await matching?.afterWish?.({ ...capability })).toBeNull();
+  const fallbacks = await Promise.all([matching?.afterWish?.(capability), secondHandle?.afterWish?.(capability)]);
+  expect(fallbacks.filter(Boolean)).toMatchObject([{ kind: 'date', occurrences: [{ label: 'Fixture date' }] }]);
+  expect(await matching?.afterWish?.(capability)).toBeNull();
+  expect(publish).not.toHaveBeenCalled();
+  receipt = { ...slot, status: 'open' };
+  await expect(prepareOriginalCompanionDraft(selection, {
+    ...authorization, async readSlotReceipt() { revoke(); return receipt; },
+  })).rejects.toThrow('revoked');
+}));
+
+// Unit through the host receipt authority with the existing isolated sidecar.
+// A claim without a receipt or an interrupted publish must survive reopening
+// without authorizing another delivery. Native publication uses a test port.
+it('persists unknown before native publication and never turns a thrown write into permission to resend', () => fixture(async root => {
+  const { api, assertCurrent, revoke } = host(root);
+  const wish = await api.commitOwner('approved:wish', 0, add);
+  const publish = vi.fn<Parameters<typeof createCompanionWishReceipts>[0]['publish']>()
+    .mockRejectedValue(Error('publisher lost its acknowledgement'));
+  const beforeDispatch = vi.fn<Parameters<typeof createCompanionWishReceipts>[0]['beforeDispatch']>()
+    .mockResolvedValue('publish');
+  const options = {
+    ownerRoot: root, binding, assertCurrent, beforeDispatch, publish,
+    withPublicationLock: <T,>(action: () => Promise<T>) => withBotProfileLocks([binding.botId], action),
+  };
+  const first = createCompanionWishReceipts(options);
+  const legacyClaim = new CompanionOutreachLedger(root, binding.botId);
+  await legacyClaim.claim('autonomous:old');
+  expect(await first.readSlotReceipt('autonomous:old')).toMatchObject({ status: 'claimed' });
+  expect(await first.attempt('autonomous:unknown', wish.id, 'attempt-1')).toMatchObject({ receipt: { status: 'unknown' } });
+  const reopened = createCompanionWishReceipts(options);
+  expect(await reopened.readSlotReceipt('autonomous:unknown')).toMatchObject({ status: 'unknown', wishId: wish.id, attemptId: 'attempt-1' });
+  expect(await reopened.attempt('autonomous:unknown', wish.id, 'attempt-2')).toBeNull();
+  expect(await reopened.attempt('autonomous:later-slot', wish.id, 'attempt-later')).toBeNull();
+  expect(await reopened.readSlotReceipt('autonomous:later-slot')).toMatchObject({ status: 'open' });
+  expect(await reopened.repairCooldown('autonomous:unknown')).toBeUndefined();
+  expect(publish).toHaveBeenCalledOnce();
+  expect((await api.read()).revision).toBe(1);
+
+  const otherWish = await api.commitOwner('approved:other-wish', 1, {
+    ...add, item: { ...add.item, text: 'Another fixture wish' },
+  });
+  beforeDispatch.mockResolvedValueOnce('confirmed-unsent');
+  expect(await reopened.attempt('autonomous:unsent', otherWish.id, 'attempt-3')).toMatchObject({ receipt: { status: 'confirmed-unsent' } });
+  expect(await reopened.attempt('autonomous:unsent', otherWish.id, 'attempt-4')).toBeNull();
+  expect(publish).toHaveBeenCalledOnce();
+  publish.mockResolvedValueOnce({
+    id: 'wrong-row', role: 'assistant', clientId: legacyClaim.clientId('autonomous:wrong-origin'),
+    sessionId: binding.sessionId, createdAt: new Date(at).toISOString(),
+    agentMeta: { origin: { kind: 'scheduler', scheduleId: 'autonomous:wrong-origin', scheduleName: 'wish', runId: 'other-attempt' } },
+  });
+  expect(await reopened.attempt('autonomous:wrong-origin', otherWish.id, 'attempt-4')).toMatchObject({ receipt: { status: 'unknown' } });
+  expect((await api.read()).revision).toBe(2);
+  const revokedWish = await api.commitOwner('approved:revoked-wish', 2, {
+    ...add, item: { ...add.item, text: 'Revoked fixture wish' },
+  });
+  beforeDispatch.mockImplementationOnce(async () => { revoke(); return 'publish'; });
+  await expect(reopened.attempt('autonomous:revoked', revokedWish.id, 'attempt-5')).rejects.toThrow('revoked');
+  expect(publish).toHaveBeenCalledTimes(2);
+  const sameOwner = createCompanionWishReceipts({ ...options, assertCurrent() {} });
+  expect(await sameOwner.readSlotReceipt('autonomous:revoked')).toMatchObject({ status: 'unknown', attemptId: 'attempt-5' });
+  const anotherOwner = createCompanionWishReceipts({
+    ...options, binding: { ...binding, ownerId: 'other-owner' }, assertCurrent() {},
+  });
+  // Even with the same fixture root, the other owner cannot read the Wish receipt.
+  expect(await anotherOwner.readSlotReceipt('autonomous:revoked')).toMatchObject({ ownerId: 'other-owner', status: 'claimed' });
+}));
+
+// Unit through two independent receipt authorities and the real sidecar lock.
+it('lets only one concurrent slot reach the publisher for the same Wish', () => fixture(async root => {
+  const { api, assertCurrent } = host(root);
+  const wish = await api.commitOwner('approved:wish', 0, add);
+  const publish = vi.fn<Parameters<typeof createCompanionWishReceipts>[0]['publish']>()
+    .mockRejectedValue(Error('publisher lost its acknowledgement'));
+  const options = {
+    ownerRoot: root, binding, assertCurrent, publish,
+    beforeDispatch: async () => 'publish' as const,
+    withPublicationLock: <T,>(action: () => Promise<T>) => action(),
+  };
+  const first = createCompanionWishReceipts(options);
+  const second = createCompanionWishReceipts(options);
+  const results = await Promise.all([
+    first.attempt('autonomous:concurrent-1', wish.id, 'attempt-1'),
+    second.attempt('autonomous:concurrent-2', wish.id, 'attempt-2'),
+  ]);
+  expect(results.filter(Boolean)).toMatchObject([{ receipt: { status: 'unknown' } }]);
+  expect(publish).toHaveBeenCalledOnce();
+  expect(await second.attempt('autonomous:later', wish.id, 'attempt-3')).toBeNull();
+}));
+
+it('keeps confirmed delivery available for atomic, idempotent cooldown repair after reopening', () => fixture(async root => {
+  const { api, assertCurrent } = host(root);
+  const wish = await api.commitOwner('approved:wish', 0, add);
+  let now = at;
+  const deliveredAt = at + 200;
+  let publicationTime = deliveredAt;
+  const publish = vi.fn<Parameters<typeof createCompanionWishReceipts>[0]['publish']>(async attempt => ({
+    id: 'persisted-row', clientId: attempt.clientId, sessionId: attempt.sessionId, role: 'assistant',
+    createdAt: new Date(publicationTime).toISOString(),
+    agentMeta: { origin: { kind: 'scheduler', scheduleId: attempt.slotId, scheduleName: 'wish', runId: attempt.attemptId } },
+  }));
+  const options = {
+    ownerRoot: root, binding, assertCurrent,
+    beforeDispatch: async () => 'publish' as const, publish, now: () => now,
+    withPublicationLock: <T,>(action: () => Promise<T>) => withBotProfileLocks([binding.botId], action),
+  };
+  const slot = 'autonomous:wish';
+  const first = createCompanionWishReceipts(options);
+  expect(await first.attempt(slot, wish.id, 'attempt-1')).toMatchObject({
+    receipt: { status: 'delivered', deliveredAt, messageId: 'persisted-row' }, cooldown: 'pending',
+  });
+  expect((await api.read()).revision).toBe(1);
+  now = deliveredAt + 12 * 3600_000 - 1;
+  const reopened = createCompanionWishReceipts(options);
+  expect(await reopened.readSlotReceipt(slot)).toMatchObject({ status: 'delivered', attemptId: 'attempt-1' });
+  expect(await reopened.attempt('autonomous:before-cooldown', wish.id, 'attempt-2')).toBeNull();
+  expect((await api.read()).revision).toBe(1);
+  expect(await reopened.repairCooldown(slot)).toMatchObject({ changed: true, revision: 2 });
+  expect(await reopened.repairCooldown(slot)).toMatchObject({ changed: false, revision: 2 });
+  expect((await api.read()).items[0]).toMatchObject({ lastSurfacedAt: deliveredAt, surfaceCount: 1 });
+  expect(await reopened.attempt(slot, wish.id, 'duplicate')).toBeNull();
+  expect(publish).toHaveBeenCalledOnce();
+  publicationTime = ++now;
+  expect(await reopened.attempt('autonomous:end-of-cooldown', wish.id, 'attempt-3')).toMatchObject({ receipt: { status: 'delivered' } });
+  expect(publish).toHaveBeenCalledTimes(2);
+}));
+
+it('uses committed affect and trusted silence through the scheduler draft boundary', () => fixture(async root => {
+  const { assertCurrent } = host(root);
+  const scope = { ownerId: binding.ownerId, botId: binding.botId };
+  const selection = {
+    slotId: 'autonomous:fixture', now: at, timezone: 'Asia/Shanghai', deliveredToday: 0, draw: 0, roll: .016,
+  };
+  const authorization = {
+    ownerRoot: root, scope, assertCurrent,
+    async readSlotReceipt() { return { ...scope, slotId: selection.slotId, status: 'open' } as const; },
+  };
+  expect(await prepareOriginalCompanionDraft(selection, authorization)).toBeNull();
+  expect((await prepareOriginalCompanionDraft({ ...selection, roll: .009 }, authorization))?.candidate.kind).toBe('random');
+  expect(await prepareOriginalCompanionDraft({ ...selection, roll: .009, lastActivityAt: at }, authorization)).toBeNull();
+  const source = { sessionId: 'session', logicalTurnId: 'root', userMessageId: 'user', assistantMessageId: 'reply' };
+  const event: CompanionAffectEvent = {
+    ...scope, id: companionAffectEventId(scope, source), completedAt: at, version: 1,
+    source, sentiment: 'negative', intensity: 1, topic: 'Fixture', summary: 'Fixture summary', followUp: true,
+  };
+  const disk = createScopedStateFile(root, scope, '-affect', assertCurrent, (_file, run) => run(), {
+    initial: value => ({ ...value, schema: 1, attempts: {} as Record<string, CompanionAffectEvent | 'reserved'> }),
+    validate() {},
+  });
+  await disk.transact(assertCurrent, state => {
+    state.attempts[event.id] = event;
+    state.attempts['0'.repeat(64)] = 'reserved';
+    return { value: undefined, changed: true };
+  });
+  expect(await prepareOriginalCompanionDraft(selection, authorization)).toEqual({
+    candidate: { kind: 'random', probability: 2 / 288 * 2.5 },
+  });
+  const other = { ...scope, botId: 'other-bot' };
+  expect(await prepareOriginalCompanionDraft(selection, {
+    ...authorization, scope: other,
+    async readSlotReceipt() { return { ...other, slotId: selection.slotId, status: 'open' }; },
+  })).toBeNull();
+}));
 
 it('uses the partner calendar across UTC midnight, year boundary and leap recurrence', () => {
   const entry = { id: 'anniversary', kind: 'date', label: 'Fixture', date: '2024-01-01', yearly: true,
