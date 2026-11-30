@@ -62,8 +62,8 @@ it('registers private owner planning, stages CRUD, and saves only on verified pr
     async onReserved => { onReserved?.(generation); return { accepted: true }; });
   };
   const finish = (outcome: 'completed' | 'failed') => finishCompanionStateTurn(session, f.generation, outcome, 'assistant-' + f.generation);
-  const call = async (args: Record<string, unknown>) => {
-    const response = await tool.call('companion_planning', args);
+  const call = async (args: Record<string, unknown>, signal?: AbortSignal) => {
+    const response = await tool.call('companion_planning', args, signal);
     const first = response.content[0];
     if (first.type !== 'text') throw Error('Expected a tool payload');
     return JSON.parse(first.text);
@@ -114,7 +114,30 @@ it('registers private owner planning, stages CRUD, and saves only on verified pr
     expect((await call({ action: 'write', expected_revision: 3, command: { action: 'put', item } })).result.status).toBe('staged');
     finish('completed');
     await vi.waitFor(() => expect(f.durableLookups).toBe(before + 1));
+    f.durable = true;
     await reserve(6);
+    expect((await call({ action: 'list' })).result).toMatchObject({ revision: 3, items: [] });
+    const write = { action: 'write', expected_revision: 3, command: { action: 'put', item } };
+    const controller = new AbortController();
+    let decide!: (approved: boolean) => void;
+    const confirmation = new Promise<boolean>(resolve => { decide = resolve; });
+    const confirmationCount = f.confirm.mock.calls.length;
+    f.confirm.mockReturnValueOnce(confirmation);
+    const interrupted = call(write, controller.signal);
+    await vi.waitFor(() => expect(f.confirm).toHaveBeenCalledTimes(confirmationCount + 1));
+    controller.abort();
+    decide(true);
+    expect(await interrupted).toMatchObject({ ok: false });
+    const beforeRevocation = f.durableLookups;
+    finish('completed');
+
+    await reserve(7);
+    expect((await call({ action: 'write', expected_revision: 3, command: { action: 'put', item } })).result.status).toBe('staged');
+    f.epoch++;
+    finish('completed');
+    expect(f.durableLookups).toBe(beforeRevocation);
+
+    await reserve(8);
     expect((await call({ action: 'list' })).result).toMatchObject({ revision: 3, items: [] });
     f.canonical = false;
     expect(await call({ action: 'list' })).toMatchObject({ ok: false, errorCode: 'CAPABILITY_NOT_AVAILABLE' });
