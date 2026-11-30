@@ -2,6 +2,7 @@ import { createHash } from 'node:crypto';
 import { constants } from 'node:fs';
 import { lstat, open, realpath } from 'node:fs/promises';
 import path from 'node:path';
+import type { CompanionSceneForGeneration, ReadCompanionScheduleScene } from '../companion-life-context/scheduleAdapter.js';
 
 export interface CompanionLifeScheduleSlot {
   date: string;
@@ -9,6 +10,8 @@ export interface CompanionLifeScheduleSlot {
   start: string;
   end: string;
   activity: string;
+  /** Host-approved inputs to this fictional slot; never read from the plan JSON. */
+  scene?: CompanionSceneForGeneration;
 }
 
 const TIME = /^(?:[01]\d|2[0-3]):[0-5]\d$/;
@@ -53,6 +56,7 @@ export function createCompanionLifeScheduleReader(input: {
   botHome: string;
   isCurrent(): boolean;
   now?: () => Date;
+  readScene?: ReadCompanionScheduleScene;
 }) {
   return async (soul: string): Promise<CompanionLifeScheduleSlot | undefined> => {
     if (!soul.trim() || !input.isCurrent()) return;
@@ -94,7 +98,16 @@ export function createCompanionLifeScheduleReader(input: {
         if (slot.start <= time && time < slot.end) current = { date, timezone, start: slot.start, end: slot.end, activity };
         previousEnd = slot.end;
       }
-      return previousEnd === '24:00' && input.isCurrent() ? current : undefined;
+      if (previousEnd !== '24:00' || !current || !input.isCurrent()) return;
+      if (!input.readScene) return current;
+      try {
+        const scene = input.readScene({ ownerRoot: root, botHome: home, soulSha256, slot: current, at: now.getTime() });
+        if (!input.isCurrent()) return;
+        return scene ? { ...current, scene } : current;
+      } catch {
+        // Losing optional context does not turn off the validated fictional plan.
+        return input.isCurrent() ? current : undefined;
+      }
     } catch {
       // Optional data: stale, missing, unreadable or malformed plans never block a send.
       return;
