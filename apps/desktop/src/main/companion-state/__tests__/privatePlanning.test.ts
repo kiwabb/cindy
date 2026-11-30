@@ -14,6 +14,7 @@ import { companionAffectEventId, projectCompanionAffect, type CompanionAffectEve
 import { bindCompanionStateTurns, finishCompanionStateTurn, withCompanionStateTurn } from '../nativeTurns.js';
 import type { Binding, CompletedTurn } from '../types.js';
 import { createScopedStateFile } from '../store.js';
+import { createCompanionDocumentHost, MAX_COMPANION_DOCUMENT_BYTES } from '../knowledgeDocumentHost.js';
 import { createCompanionDocumentStore } from '../knowledgeDocumentStore.js';
 import type { Deleted, LateResult, Reserved, Updated } from './fixtures/knowledgeDocumentProcess.js';
 import { prepareOriginalCompanionDraft, type OriginalOutreachReceipt } from '../../scheduler-host/companionOriginalDraft.js';
@@ -697,5 +698,107 @@ describe('durable companion knowledge documents', () => {
       await expect(reopened.begin(scope, 'doc', 2, text('word'))).rejects.toThrow();
       expect(await readFile(file)).toEqual(corrupt);
     }
+  }));
+});
+
+/** Host contract with injected dialog, file and private authorization, and the existing real scoped sidecar. */
+describe('companion document host', () => {
+  function documentHost(root: string) {
+    const scope = { ownerId: 'owner', botId: 'bot' };
+    const assertCurrent = vi.fn<() => void>();
+    const assertAuthorized = vi.fn<() => Promise<void>>().mockResolvedValue(undefined);
+    const resolve = vi.fn(async (botId: string) => {
+      if (botId !== scope.botId) throw Error('unapproved');
+      return { scope, ownerRoot: root, authorizationEpoch: 'test-epoch', assertCurrent, assertAuthorized };
+    });
+    const choose = vi.fn<() => Promise<string | null>>().mockResolvedValue(path.join(root, 'note.md'));
+    const read = vi.fn<(file: string) => Promise<Uint8Array | null>>().mockResolvedValue(Buffer.from('开头\nalpha beta'));
+    return { host: createCompanionDocumentHost({ resolve, read }), choose, read, resolve, assertCurrent, assertAuthorized };
+  }
+
+  it('imports a selected snapshot, replaces by version, invalidates old citations, then deletes and rebuilds', () => fixture(async root => {
+    const { host, choose, read } = documentHost(root);
+    const saved = await host.import({ botId: 'bot' }, choose);
+    expect(saved.status).toBe('imported');
+    if (saved.status !== 'imported') throw Error('snapshot was not imported');
+    expect(read).toHaveBeenCalledWith(path.join(root, 'note.md'));
+    expect(await host.list({ botId: 'bot' })).toEqual([saved.document]);
+    expect(saved.document).toEqual({ documentId: expect.any(String), version: 1, filename: 'note.md' });
+    const lookup = await host.search({ botId: 'bot', query: 'alpha' });
+    expect(lookup.mode).toBe('lexical-bm25');
+    const citation = lookup.hits[0]!.citation;
+    expect(await host.open({ botId: 'bot', citation })).toMatchObject({ text: '开头\nalpha beta', location: { startOffset: 0, endOffset: 13 } });
+    const revision = { documentId: saved.document.documentId, version: 1 };
+    read.mockResolvedValue(Buffer.from('gamma'));
+    expect(await host.import({ botId: 'bot', replace: revision }, choose)).toMatchObject({ status: 'imported', document: { version: 2 } });
+    expect(await host.import({ botId: 'bot', replace: revision }, choose)).toEqual({ status: 'stale' });
+    expect(await host.open({ botId: 'bot', citation })).toBeNull();
+    expect(await host.delete({ botId: 'bot', ...revision })).toBe(false);
+    expect(await host.delete({ botId: 'bot', ...revision, version: 2 })).toBe(true);
+    expect(await host.rebuild({ botId: 'bot' })).toEqual({ mode: 'lexical-bm25', documentCount: 0 });
+    expect(await host.search({ botId: 'bot', query: 'gamma' })).toEqual({ mode: 'lexical-bm25', hits: [] });
+  }));
+
+  it('rejects injected paths and authority, wrong bots, cancellation, invalid UTF-8 and excess bytes before persistence', () => fixture(async root => {
+    const { host, choose, read, resolve } = documentHost(root);
+    for (const field of ['path', 'ownerRoot', 'authorizationEpoch', 'ticket']) {
+      await expect(host.import({ botId: 'bot', [field]: 'injected' }, choose)).rejects.toThrow('INVALID_PARAMS');
+    }
+    expect(resolve).not.toHaveBeenCalled();
+    await expect(host.import({ botId: 'another' }, choose)).rejects.toThrow('unapproved');
+    expect(choose).not.toHaveBeenCalled();
+    choose.mockResolvedValueOnce(null);
+    expect(await host.import({ botId: 'bot' }, choose)).toEqual({ status: 'canceled' });
+    expect(read).not.toHaveBeenCalled();
+    choose.mockResolvedValueOnce(path.join(root, 'note.pdf'));
+    await expect(host.import({ botId: 'bot' }, choose)).rejects.toThrow('INVALID_PARAMS');
+    expect(read).not.toHaveBeenCalled();
+    for (const bytes of [null, Buffer.from([0xff]), Buffer.from([0x00]), Buffer.alloc(MAX_COMPANION_DOCUMENT_BYTES + 1)]) {
+      read.mockResolvedValueOnce(bytes);
+      await expect(host.import({ botId: 'bot' }, choose)).rejects.toThrow('INVALID_PARAMS');
+    }
+    expect(await readdir(root)).toEqual([]);
+  }));
+
+  it('drops old-scope results during native selection and file read', () => fixture(async root => {
+    const { host, choose, read, assertCurrent, assertAuthorized } = documentHost(root);
+    const revoke = () => assertCurrent.mockImplementation(() => { throw Error('scope changed'); });
+    choose.mockImplementationOnce(async () => { revoke(); return path.join(root, 'note.md'); });
+    await expect(host.import({ botId: 'bot' }, choose)).rejects.toThrow('scope changed');
+    expect(read).not.toHaveBeenCalled();
+    assertCurrent.mockReset();
+    read.mockImplementationOnce(async () => {
+      assertAuthorized.mockRejectedValue(new Error('canonical changed'));
+      return Buffer.from('late');
+    });
+    await expect(host.import({ botId: 'bot' }, choose)).rejects.toThrow('canonical changed');
+    expect(await readdir(root)).toEqual([]);
+  }));
+
+  it('does not make staged text visible if the canonical grant expires before rename', () => fixture(async root => {
+    const { host, choose, assertAuthorized } = documentHost(root);
+    const failures = vi.fn();
+    assertAuthorized.mockResolvedValueOnce(undefined).mockResolvedValueOnce(undefined)
+      .mockImplementationOnce(async () => {
+        const files = await readdir(path.join(root, 'companion-state'));
+        expect(files.some(file => file.endsWith('.tmp'))).toBe(true);
+        failures();
+        throw Error('canonical changed before publish');
+      });
+    await expect(host.import({ botId: 'bot' }, choose)).rejects.toThrow('canonical changed before publish');
+    expect(failures).toHaveBeenCalledOnce();
+    expect(await readdir(path.join(root, 'companion-state'))).toEqual([]);
+    expect(await host.list({ botId: 'bot' })).toEqual([]);
+  }));
+
+  it('preserves approved snapshots when the cumulative ledger budget is full', () => fixture(async root => {
+    const { host, choose, read } = documentHost(root);
+    // Backslashes are two bytes when JSON-escaped, so four maximum input files exceed the 4 MiB ledger.
+    read.mockResolvedValue(Buffer.alloc(MAX_COMPANION_DOCUMENT_BYTES, 92));
+    for (let i = 0; i < 3; i++) expect((await host.import({ botId: 'bot' }, choose)).status).toBe('imported');
+    const before = await host.list({ botId: 'bot' });
+    await expect(host.import({ botId: 'bot' }, choose)).rejects.toThrow('COMPANION_STATE_FULL');
+    expect(await host.list({ botId: 'bot' })).toEqual(before);
+    expect(new Set(before.map(document => document.documentId)).size).toBe(3);
   }));
 });

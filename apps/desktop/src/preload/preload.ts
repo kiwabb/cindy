@@ -1,3 +1,4 @@
+import { COMPANION_DOCUMENT_CHANNELS, type CompanionDocumentBridge } from '../shared/companionDocuments';
 import { parseSettingsNavigationTarget, type SettingsNavigationTarget } from '@cindy/maker-shared/settings-navigation';
 import type { HostConnectionState } from '@cindy/maker-shared/host-event-stream';
 import { APP_PREFERENCE_REQUEST, APP_PREFERENCE_REPLY, APP_SETTINGS_CHANGED, type AppPreferenceControlBridge } from '../shared/appPreferenceControl.js';
@@ -6422,6 +6423,14 @@ contextBridge.exposeInMainWorld('electronAPI', {
         onChanged: fanOutHostBotReadStateChanged,
       },
       get: (botId: string): Promise<unknown> => ipcRenderer.invoke('local-db:bots:get', botId),
+      companionDocuments: {
+        import: request => ipcRenderer.invoke(COMPANION_DOCUMENT_CHANNELS.import, request),
+        list: request => ipcRenderer.invoke(COMPANION_DOCUMENT_CHANNELS.list, request),
+        search: request => ipcRenderer.invoke(COMPANION_DOCUMENT_CHANNELS.search, request),
+        open: request => ipcRenderer.invoke(COMPANION_DOCUMENT_CHANNELS.open, request),
+        delete: request => ipcRenderer.invoke(COMPANION_DOCUMENT_CHANNELS.delete, request),
+        rebuild: request => ipcRenderer.invoke(COMPANION_DOCUMENT_CHANNELS.rebuild, request),
+      } satisfies CompanionDocumentBridge,
       chooseAvatarSource: (): Promise<{ canceled: boolean; previewDataUrl?: string }> =>
         ipcRenderer.invoke('local-db:bots:choose-avatar-source'),
       chooseAvatar: (body: { botId: string; avatarImageBase64?: string }): Promise<unknown> =>

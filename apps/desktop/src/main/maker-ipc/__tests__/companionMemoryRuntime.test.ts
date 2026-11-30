@@ -109,3 +109,23 @@ it('keeps the selected local analysis and private store when the chat switches t
   }));
   f.runtime.dispose();
 });
+
+it('documents require the exact active private owner and bot and lose access on revoke and rebind', async () => {
+  const f = fixture();
+  const { ownerId, botId, sessionId } = f.selection;
+  expect(f.runtime.captureDocumentAuthorization(ownerId, botId, sessionId)).toBeUndefined();
+  expect(f.store).not.toHaveBeenCalled();
+  await f.runtime.activate(f.selection);
+  expect(f.runtime.captureDocumentAuthorization(ownerId, 'other-bot', sessionId)).toBeUndefined();
+  expect(f.runtime.captureDocumentAuthorization('other-owner', botId, sessionId)).toBeUndefined();
+  const oldGrant = f.runtime.captureDocumentAuthorization(ownerId, botId, sessionId)!;
+  expect(() => oldGrant.assertCurrent()).not.toThrow();
+  f.runtime.deactivate(sessionId);
+  await f.runtime.activate(f.selection);
+  expect(() => oldGrant.assertCurrent()).toThrow('STALE');
+  const newGrant = f.runtime.captureDocumentAuthorization(ownerId, botId, sessionId)!;
+  expect(newGrant.authorizationEpoch).not.toBe(oldGrant.authorizationEpoch);
+  f.changeOwner();
+  expect(() => newGrant.assertCurrent()).toThrow('STALE');
+  f.runtime.dispose();
+});

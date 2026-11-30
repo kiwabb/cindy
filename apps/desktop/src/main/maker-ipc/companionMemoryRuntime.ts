@@ -1,5 +1,5 @@
 import { validateFactRoute } from '@cindy/maker-core';
-import { createHash } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import path from 'node:path';
 import { assertPrivateCompanionStore } from './privateCompanionStore.js';
 import type { FactAnalysisPort, FactRoute, MakerMemoryStore, Session } from '@cindy/maker-core';
@@ -22,7 +22,7 @@ export interface CompanionMemoryRuntimeDeps {
 /** Only explicit Main activation populates selections. No startup configuration scan or model calls. */
 export class CompanionMemoryRuntime {
   private readonly selections = new Map<string, { selection: CompanionMemorySelection; epoch: string }>();
-  private readonly bindings = new Map<string, { instanceId: string; routeKey: string; dispose(): void }>();
+  private readonly bindings = new Map<string, { instanceId: string; routeKey: string; dispose(): void; authorizationEpoch: string; assertCurrent(): void }>();
   private readonly preparing = new Map<string, Promise<void>>();
   constructor(private readonly deps: CompanionMemoryRuntimeDeps) {}
   async activate(input: CompanionMemorySelection): Promise<void> {
@@ -38,6 +38,14 @@ export class CompanionMemoryRuntime {
     catch (error) { if (this.selections.get(input.sessionId) === selected) this.selections.delete(input.sessionId); throw error; }
   }
   hasSelection(sessionId: string): boolean { return this.selections.has(sessionId); }
+  /** Local document settings borrow an existing private binding, never activate it. */
+  captureDocumentAuthorization(ownerId: string, botId: string, sessionId: string) {
+    const entry = this.selections.get(sessionId);
+    const active = this.bindings.get(sessionId);
+    if (!entry || !active || entry.selection.ownerId !== ownerId || entry.selection.botId !== botId) return;
+    active.assertCurrent();
+    return { authorizationEpoch: active.authorizationEpoch, assertCurrent: active.assertCurrent };
+  }
   ensure(sessionId: string): Promise<void> {
     if (!this.selections.has(sessionId)) return Promise.resolve();
     const pending = this.preparing.get(sessionId);
@@ -135,7 +143,8 @@ export class CompanionMemoryRuntime {
       });
       unsubscribe = session!.onStatusChange(status => { if (status !== 'active') dispose(); });
       current();
-      this.bindings.set(sessionId, { instanceId: session!.instanceId, routeKey, dispose });
+      this.bindings.set(sessionId, { instanceId: session!.instanceId, routeKey, dispose,
+        authorizationEpoch: randomUUID(), assertCurrent: current });
     } catch (error) { dispose(); throw error; }
   }
   deactivate(sessionId: string): void { this.selections.delete(sessionId); this.bindings.get(sessionId)?.dispose(); }

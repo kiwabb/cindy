@@ -1,3 +1,4 @@
+import { registerCompanionDocumentIpc } from '../../companion-state/knowledgeDocumentIpc.desktop.js';
 import { companionMemoryPreview, registerCompanionMemoryPreviewIpc } from '../../maker-ipc/companionMemoryPreview.js';
 import { registerBotPrivateFactIpc } from '../../maker-ipc/botPrivateFactIpc.js';
 import { registerPersonalTodoIpc, registerPersonalTodoSyncIpc } from '../../maker-ipc/personalTodoIpc.js';
@@ -2785,7 +2786,13 @@ export function registerBotIpc(onCreatedTopic?: (id: string, subject: string, in
     captureOwner: captureBotOperationOwner,
     getService: () => getBotMemoryAccess().privateService,
   });
-  app.once('will-quit', () => { disposePreview(); disposePrivateFacts(); invalidateBotMemoryAccess(); });
+  const disposeDocuments = registerCompanionDocumentIpc(captureBotOperationOwner);
+  app.once('will-quit', () => {
+    disposePreview();
+    disposePrivateFacts();
+    disposeDocuments();
+    invalidateBotMemoryAccess();
+  });
   const memory = getBotMemoryService();
   /** Bind each memory operation to the account that started it. */
   const withMemoryOwner = async <T>(run: () => Promise<T>): Promise<T> => {

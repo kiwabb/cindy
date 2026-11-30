@@ -34,6 +34,7 @@ export function createScopedStateFile<T extends Scope>(ownerRoot: string, scope:
     initial(scope: Scope): T;
     validate(value: unknown): void;
     strictRead?: boolean;
+    beforeCommit?(): Promise<void>;
   }) {
   scope = Object.freeze({ ownerId: scope.ownerId, botId: scope.botId });
   assertId(scope.ownerId); assertId(scope.botId);
@@ -91,6 +92,7 @@ export function createScopedStateFile<T extends Scope>(ownerRoot: string, scope:
       try {
         const handle = await fs.open(temp, 'wx', 0o600);
         try { await handle.writeFile(bytes); await handle.sync(); } finally { await handle.close(); }
+        if (codec.beforeCommit) await codec.beforeCommit();
         assertCurrent();
         assertMutation();
         // Do not yield to the owner/turn invalidation path between the final fence and commit.

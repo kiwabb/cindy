@@ -6,6 +6,7 @@ import { withCrossProcessLock } from '../device-link/crossProcessLock.js';
 import { createCompanionDocumentIndex, isSupportedDocumentText, type ApprovedText, type DocumentCitation } from './knowledgeDocuments.js';
 import { createScopedStateFile, type TransactionLock } from './store.js';
 import { assertId, type Scope } from './types.js';
+import type { CompanionDocumentRevision, CompanionDocumentSummary } from '../../shared/companionDocuments.js';
 
 const id = z.string().min(1).max(256);
 const versionNumber = z.number().int().positive().max(Number.MAX_SAFE_INTEGER);
@@ -62,6 +63,7 @@ export function createCompanionDocumentStore(input: {
   scope: Readonly<Scope>;
   authorizationEpoch: string;
   assertCurrent(): void;
+  assertAuthorized?(): Promise<void>;
 }) {
   const { ownerRoot, authorizationEpoch, assertCurrent } = input;
   const scope = Object.freeze({ ownerId: input.scope.ownerId, botId: input.scope.botId });
@@ -86,6 +88,7 @@ export function createCompanionDocumentStore(input: {
     initial: owner => ({ ...owner, schema: 1, documents: {} }),
     validate: validateLedger,
     strictRead: true,
+    beforeCommit: input.assertAuthorized,
   });
 
   function assertScope(request: Readonly<Scope>) {
@@ -138,20 +141,74 @@ export function createCompanionDocumentStore(input: {
     });
   }
 
+  /** Dialog approval is already complete. Publish directly with no pending reservation. */
+  async function importApproved(request: Readonly<Scope>, approved: ApprovedText,
+    replace?: CompanionDocumentRevision): Promise<CompanionDocumentSummary | undefined> {
+    assertScope(request);
+    const documentId = replace?.documentId ?? randomUUID();
+    assertId(documentId);
+    const snapshot = { filename: approved.filename, text: approved.text };
+    if (!isSupportedDocumentText(snapshot)) throw Error('COMPANION_DOCUMENT_INVALID_SNAPSHOT');
+    return disk.transact(assertBound, state => {
+      const previous = ownEntry(state, documentId);
+      if (replace ? previous?.published?.version !== replace.version : !!previous)
+        return { value: undefined, changed: false };
+      const version = (previous?.latestVersion ?? 0) + 1;
+      if (!versionNumber.safeParse(version).success) throw Error('COMPANION_DOCUMENT_VERSION_EXHAUSTED');
+      state.documents[documentId] = {
+        latestVersion: version,
+        published: { ...snapshot, version, publicationId: randomUUID(), snapshotDigest: snapshotDigest(snapshot) },
+      };
+      return { value: { documentId, version, filename: snapshot.filename }, changed: true };
+    });
+  }
+
+  function removePublished(request: Readonly<Scope>, { documentId, version }: CompanionDocumentRevision) {
+    assertScope(request);
+    return disk.transact(assertBound, state => {
+      const saved = ownEntry(state, documentId);
+      if (saved?.published?.version !== version) return { value: false, changed: false };
+      state.documents[documentId] = { latestVersion: saved.latestVersion };
+      return { value: true, changed: true };
+    });
+  }
+
   async function read<T>(request: Readonly<Scope>, project: (state: Ledger) => T): Promise<T> {
     assertScope(request);
     // Order rebuild and citation reads with updates. The transient index never leaves this transaction.
     const value = await disk.transact(assertBound, state => ({ value: project(state), changed: false }));
+    if (input.assertAuthorized) await input.assertAuthorized();
     assertBound();
     return value;
   }
 
+  function list(request: Readonly<Scope>) {
+    return read(request, state => summaries(state));
+  }
+
+  function summaries(state: Ledger): CompanionDocumentSummary[] {
+    return Object.entries(state.documents).flatMap(([documentId, { published }]) =>
+      published ? [{ documentId, version: published.version, filename: published.filename }] : []);
+  }
+
+  function rebuildIndex(state: Ledger) {
+    const index = createCompanionDocumentIndex(scope, () => true);
+    for (const [documentId, { published }] of Object.entries(state.documents)) {
+      if (published) addToIndex(index, scope, documentId, published);
+    }
+    return index;
+  }
+
+  function rebuild(request: Readonly<Scope>) {
+    return read(request, state => ({
+      mode: rebuildIndex(state).search(scope, '')!.mode,
+      documentCount: summaries(state).length,
+    }));
+  }
+
   function search(request: Readonly<Scope>, query: string, limit?: number) {
     return read(request, state => {
-      const index = createCompanionDocumentIndex(scope, () => true);
-      for (const [documentId, { published }] of Object.entries(state.documents)) {
-        if (published) addToIndex(index, scope, documentId, published);
-      }
+      const index = rebuildIndex(state);
       const result = index.search(scope, query, limit)!;
       return { mode: result.mode, hits: result.hits.map(hit => ({
         ...hit, citation: { ...hit.citation, publicationId: ownEntry(state, hit.citation.documentId)!.published!.publicationId },
@@ -159,7 +216,7 @@ export function createCompanionDocumentStore(input: {
     });
   }
 
-  function openCitation(request: Readonly<Scope>, citation: Citation) {
+  function openCitation(request: Readonly<Scope>, citation: Citation, view: 'excerpt' | 'snapshot' = 'excerpt') {
     return read(request, state => {
       const document = ownEntry(state, citation.documentId)?.published;
       if (!document || document.publicationId !== citation.publicationId || document.version !== citation.version)
@@ -167,9 +224,9 @@ export function createCompanionDocumentStore(input: {
       const index = createCompanionDocumentIndex(scope, () => true);
       addToIndex(index, scope, citation.documentId, document);
       const found = index.openCitation(scope, citation);
-      if (found) return { ...found, citation: { ...found.citation, publicationId: document.publicationId } };
+      if (found) return { ...found, text: view === 'snapshot' ? document.text : found.text, citation: { ...found.citation, publicationId: document.publicationId } };
     });
   }
 
-  return { begin, commit, remove, search, openCitation };
+  return { begin, commit, remove, importApproved, removePublished, list, search, rebuild, openCitation };
 }
