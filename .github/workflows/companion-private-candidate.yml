@@ -32,21 +32,21 @@ jobs:
       github.triggering_actor == github.repository_owner &&
       github.run_attempt == 1 &&
       ((github.event_name == 'workflow_dispatch' &&
-        github.ref == 'refs/heads/codex/ci-private-companion-candidate' &&
+        github.ref == 'refs/heads/codex/ci-companion-structured-artifact' &&
         (toJSON(github.event.repository.private) == 'true' ||
          (toJSON(github.event.repository.private) == 'false' && inputs.allow_public_artifact == true))) ||
        (github.event_name == 'pull_request' &&
         github.event.pull_request.head.repo.full_name == github.repository &&
-        github.event.pull_request.head.ref == 'codex/ci-private-companion-candidate' &&
+        github.event.pull_request.head.ref == 'codex/ci-companion-structured-artifact' &&
         ((toJSON(github.event.repository.private) == 'true' &&
           github.event.label.name == 'build-private-companion-candidate') ||
          (toJSON(github.event.repository.private) == 'false' &&
-          github.event.label.name == 'build-public-companion-ee5b391e-macos15'))))
+          github.event.label.name == 'build-public-companion-d55259bb'))))
     runs-on: macos-15
     timeout-minutes: 45
     env:
-      CANDIDATE_REF: codex/companion-planning-receipt
-      APPROVED_SHA: ee5b391e721cfa95c9e977b22e8a8684cb34d1f0
+      CANDIDATE_REF: codex/companion-planning-receipt-structured
+      APPROVED_SHA: d55259bb9c37e7d646f8517a7aebaabe8b1a0773
       XDT_SKIP_AGENT_BIN_INSTALL: '1'
 
     steps:
@@ -58,7 +58,7 @@ jobs:
           EVENT_REPO_PRIVATE: ${{ toJSON(github.event.repository.private) }}
           ALLOW_PUBLIC: >-
             ${{ (github.event_name == 'workflow_dispatch' && inputs.allow_public_artifact == true) ||
-                (github.event_name == 'pull_request' && github.event.label.name == 'build-public-companion-ee5b391e-macos15') }}
+                (github.event_name == 'pull_request' && github.event.label.name == 'build-public-companion-d55259bb') }}
         shell: bash
         run: |
           set -euo pipefail
