@@ -5183,6 +5183,13 @@ contextBridge.exposeInMainWorld('electronAPI', {
   },
 
   /**
+   * Personal builds, after a refused restart: restart once the work that refused it has finished
+   * (`cancel` drops the wait). `waiting` is false when there is no ready personal update to wait for.
+   */
+  relaunchToUpdateWhenIdle: (request: { theme: 'light' | 'dark' } | { cancel: true }): Promise<{ waiting: boolean }> =>
+    ipcRenderer.invoke('update-relaunch-when-idle', request),
+
+  /**
    * Apply a startup-discovered update only after main rechecks the complete
    * unattended-relaunch policy at the actual execution boundary.
    */

@@ -1914,6 +1914,70 @@ describe('app update forward-only policy', () => {
       } finally { exitSpy.mockRestore(); service.stopUpdateService(); }
     });
 
+    // 2026-11-17 (personal build): with a task running, "restart" could only be clicked again and again. After
+    // a refusal the user can now let the restart wait: it re-reads the same click guard (local reads, no
+    // network) and applies through the same manual path once the work that refused the click has ended.
+    describe('restart when the work ends', () => {
+      const waitingPushes = (sends: Array<{ channel: string; payload: unknown }>) => sends
+        .filter(entry => entry.channel === 'update-status')
+        .map(entry => (entry.payload as { relaunchWhenIdle?: true }).relaunchWhenIdle === true);
+
+      async function refusedClick() {
+        const work = { busy: true };
+        const sends: Array<{ channel: string; payload: unknown }> = [];
+        const fixture = await personalClickFixture({
+          readLocalActivity: async () => (work.busy
+            ? { busy: true, reasons: ['background-bash'] }
+            : { busy: false, reasons: [] }),
+          describeTurns: async () => null, hasInFlightRemoteOperations: () => false,
+        });
+        browserWindowGetAllWindows.mockReturnValue([{
+          isDestroyed: () => false,
+          webContents: { send: (channel: string, payload: unknown) => { sends.push({ channel, payload }); } },
+        } as never]);
+        await expect(fixture.service.checkForUpdate()).resolves.toBe('ready');
+        ipcListeners.get('update-relaunch')?.({}, 'dark');
+        await vi.waitFor(() => expect(sends.some(entry =>
+          (entry.payload as { relaunchBlock?: unknown }).relaunchBlock)).toBe(true));
+        return { ...fixture, work, sends };
+      }
+
+      it('waits while the work runs and restarts once it has ended', async () => {
+        const { service, exitSpy, zip, work, sends } = await refusedClick();
+        vi.useFakeTimers({ toFake: ['setInterval', 'clearInterval'] });
+        try {
+          expect(ipcHandlers.get('update-relaunch-when-idle')?.({}, { theme: 'dark' })).toEqual({ waiting: true });
+          expect(waitingPushes(sends).at(-1)).toBe(true);
+          await vi.advanceTimersByTimeAsync(30_000);
+          expect(personalApply).not.toHaveBeenCalled();
+          // Waiting is quiet: no new refusal notice while the work keeps running.
+          expect(sends.filter(entry => (entry.payload as { relaunchBlock?: unknown }).relaunchBlock)).toHaveLength(1);
+          expect(ipcHandlers.get('update-get-status')?.()).toMatchObject({ status: 'ready', relaunchWhenIdle: true });
+
+          work.busy = false;
+          await vi.advanceTimersByTimeAsync(10_000);
+          vi.useRealTimers();
+          await vi.waitFor(() => expect(personalApply).toHaveBeenCalledWith(zip));
+          await vi.waitFor(() => expect(appQuit).toHaveBeenCalledOnce());
+        } finally { vi.useRealTimers(); exitSpy.mockRestore(); service.stopUpdateService(); }
+      });
+
+      it('stops waiting when the user cancels', async () => {
+        const { service, exitSpy, work, sends } = await refusedClick();
+        vi.useFakeTimers({ toFake: ['setInterval', 'clearInterval'] });
+        try {
+          expect(ipcHandlers.get('update-relaunch-when-idle')?.({}, { theme: 'dark' })).toEqual({ waiting: true });
+          expect(ipcHandlers.get('update-relaunch-when-idle')?.({}, { cancel: true })).toEqual({ waiting: false });
+          expect(waitingPushes(sends).at(-1)).toBe(false);
+          work.busy = false;
+          await vi.advanceTimersByTimeAsync(60_000);
+          expect(personalApply).not.toHaveBeenCalled();
+          expect(appQuit).not.toHaveBeenCalled();
+          expect(service.getUpdateStatus()).toBe('ready');
+        } finally { vi.useRealTimers(); exitSpy.mockRestore(); service.stopUpdateService(); }
+      });
+    });
+
     it('keeps the Agent install on the unattended probe even when the click guard is idle', async () => {
       const { service, exitSpy, blocks } = await personalClickFixture({
         readLocalActivity: idleLocal, describeTurns: async () => null, hasInFlightRemoteOperations: () => false,
