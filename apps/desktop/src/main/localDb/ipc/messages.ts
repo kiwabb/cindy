@@ -1,4 +1,5 @@
 import { preserveCompanionVoiceMeta } from '../companionVoiceMeta.js';
+import type { ScenePublicationWindow } from '../../companion-life-context/publicationWindow.js';
 import { COMPANION_MEDIA_CLIENT_PREFIX } from '../../../shared/companionMediaReceipt.js';
 import { projectHandoffPreview, type HandoffCoverage } from '../../maker-ipc/agentHandoff.js';
 import { commitContextRebuildWithPorts } from '../contextRebuildPersistence.js';
@@ -661,7 +662,7 @@ export function registerMessageIpc(
       toolUseId: typeof b.toolUseId === 'string' ? b.toolUseId : undefined,
       agentMeta: ipcMeta as AgentMeta | null,
       createdAt,
-    }, { broadcastOwnerScope: owner.ownerScope, shouldBroadcast: owner.isCurrent });
+    }, { ipcOwner: owner });
     owner.assertCurrent();
     return message;
   });
@@ -1339,7 +1340,7 @@ export async function updateMessageContent(
   const row: MessageRow | undefined = updated
     ? (await restoreTaskImageRows(dbClient, [updated]))[0] : undefined;
   ipcOwner?.assertCurrent();
-  if (row && (!finalSnapshot || isCurrent())) {
+  if (row && isCurrent()) {
     // 挂账钩子同样覆盖"先摘要 create、后全文 update"的 tool_result 顺序
     // (review P2:vendor 事件顺序一变,首现于 update 的 blob URL 若不在这里
     // 挂账就永久零引用);幂等,create 时已挂的 hasRef 跳过。
@@ -1347,7 +1348,7 @@ export async function updateMessageContent(
       sessionId,
       role: row.role,
       content: row.content,
-    }).then(() => undefined).catch((err) => {
+    }, db).then(() => undefined).catch((err) => {
       log.warn('message media ref commit failed (update)', {
         sessionId,
         clientId,
@@ -1430,6 +1431,8 @@ export async function createMessage(
     deferMediaRefs?: boolean;
     /** Host-only: publish a generated photo with its native message reference in one transaction. */
     companionMedia?: CompanionPhotoPublication;
+    sceneWindow?: ScenePublicationWindow;
+    ipcOwner?: ReturnType<typeof captureMessageIpcOwner>;
     /**
      * Optional clear-boundary compare-and-set for optimistic user sends.  The
      * insert is accepted only while the session still has this exact
@@ -1448,7 +1451,10 @@ export async function createMessage(
   },
 ): Promise<Message> {
   if (opts?.requireNewPublication && !opts.beforePublish) throw Error('MESSAGE_PUBLICATION_GUARD_REQUIRED');
-  const dbClient = getDbClient();
+  const dbClient = opts?.ipcOwner?.dbClient ?? getDbClient();
+  const ownerScope = opts?.ipcOwner ? opts.ipcOwner.ownerScope
+    : opts?.broadcastOwnerScope === undefined ? captureOwnerBroadcastScope() : opts.broadcastOwnerScope;
+  opts?.ipcOwner?.assertCurrent();
   const { row, created } = await writeMessageRow(dbClient, sessionId, body, opts);
   if (!created) {
     if (opts?.requireNewPublication) throw Error('MESSAGE_PUBLICATION_ALREADY_EXISTS');
@@ -1456,6 +1462,8 @@ export async function createMessage(
   }
   const [restoredRow] = await restoreTaskImageRows(dbClient, [row]);
   const msg = messageToCamel(restoredRow);
+  opts?.ipcOwner?.assertCurrent();
+  if (!isOwnerBroadcastScopeCurrent(ownerScope)) return msg;
   // 媒体总仓挂账钩子(规则 25):消息落库是"blob 归属本会话"的
   // 确定时点,覆盖所有落库来源(renderer IPC / hook / im / agent echo / 合成
   // tool_result)。生成产物(art/mivo/codex)入仓时零引用,在这里补挂
@@ -1467,7 +1475,7 @@ export async function createMessage(
         sessionId,
         role: body.role,
         content: row.content,
-      });
+      }, dbClient.drizzle);
     } catch (err) {
       log.warn('message media ref commit failed', {
         sessionId,
@@ -1494,8 +1502,8 @@ export async function createMessage(
   // Renderer 自己调 createMessage IPC 时也会触发这个 broadcast, 但因为它已经
   // 主动 push 过, 监听端按 (sessionId, clientId) dedupe 就不会重复显示。
   if (opts?.shouldBroadcast?.() !== false) {
-    broadcastMessageRow(sessionId, msg, opts?.broadcastOwnerScope);
-    await maybeBroadcastSessionListPreview(sessionId, restoredRow, opts?.broadcastOwnerScope);
+    broadcastMessageRow(sessionId, msg, ownerScope);
+    await maybeBroadcastSessionListPreview(sessionId, restoredRow, ownerScope);
   }
   // chat-history-embedder hook (Phase 1.2) —— fire-and-forget, 不 await。
   // 内部已有 enabled / cutoff / role / size 守卫; 关闭状态下零成本直接 return。

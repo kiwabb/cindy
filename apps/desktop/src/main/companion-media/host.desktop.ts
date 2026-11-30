@@ -119,10 +119,11 @@ export function bindDesktopCompanionMedia(binding: DesktopMediaBinding) {
     lock: (action, hash) => withBotProfileLocks([botId], () => withSendToSessionLock(sessionId,
       () => hash ? withBlobLifecycleLock(hash, action) : action())),
     ...photoRows,
-    async write(body, check, target, signal, newAssetId) {
+    async write(body, check, target, signal, newAssetId, sceneWindow) {
       if (signal?.aborted || !isCurrent() || getDbClient() !== client) throw new Error('COMPANION_MEDIA_STALE');
       const saved = await createMessage(sessionId, { ...body, agentKind: target.agentKind }, {
         beforePublish: check,
+        sceneWindow,
         deferMediaRefs: true,
         ...(newAssetId ? { companionMedia: { hash: newAssetId, botId, profileVersion: target.generation,
           clearBoundary: target.clearBoundary } } : {}),

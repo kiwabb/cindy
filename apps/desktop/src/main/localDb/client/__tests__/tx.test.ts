@@ -3524,6 +3524,26 @@ describe('db worker tx handlers', () => {
     }, { useInlineWorker });
   });
 
+  it.each([false, true])('rejects expired staged scene photos in the real worker (inline=%s)', async useInlineWorker => {
+    await withClient(async client => {
+      await seedSession(client, 'scene-chat');
+      const args = {
+        sessionId: 'scene-chat', id: 'scene-row', clientId: 'host-companion-media-scene', role: 'assistant',
+        content: 'fixture', agentKind: null, agentMeta: null, toolUseId: null, createdAt: 1, guarded: false,
+        finalAdmission: true,
+      };
+      const sceneWindow = { date: '2026-11-30', timezone: 'UTC', start: '00:00', end: '24:00', validUntil: 1 };
+      await client.tx('message.insert', { ...args, sceneWindow, publication: 'stage' });
+      await client.tx('message.insert', { ...args, sceneWindow, publication: 'seal' });
+      // A publish cannot clear the time fence attached at stage.
+      await expect(client.tx('message.insert', { ...args, publication: 'publish' })).resolves.toEqual({ changes: 0 });
+      await expect(client.tx('message.insert', { ...args, sceneWindow, publication: 'publish' }))
+        .rejects.toThrow('COMPANION_MEDIA_SCENE_EXPIRED');
+      await expect(client.query('SELECT id FROM messages')).resolves.toEqual([]);
+      await expect(client.tx('message.insert', { ...args, sceneWindow, publication: 'discard' })).resolves.toEqual({ changes: 1 });
+    }, { useInlineWorker });
+  });
+
   it.each([false, true])('persists exactly one companion voice receipt on the original row (inline=%s)', async useInlineWorker => {
     await withClient(async (client, reopen) => {
       await seedSession(client, 'voice-chat', { source: 'bot' });

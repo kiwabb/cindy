@@ -1,3 +1,4 @@
+import { isScenePublicationWindowCurrent, type ScenePublicationWindow } from '../../../companion-life-context/publicationWindow.js';
 import { createHash } from 'node:crypto';
 import { runCompanionVoiceTransaction, reconcileCompanionVoiceMutation, invalidateCompanionVoiceOnEdit, type CompanionVoiceArgs } from './companionVoiceTx.js';
 import { COMPANION_MEDIA_CLIENT_PREFIX } from '../../../../shared/companionMediaReceipt.js';
@@ -1631,6 +1632,8 @@ function messageInsert(db: Database.Database, args: unknown): { changes: number 
   const agentMeta = nullableString(payload.agentMeta);
   const agentKind = nullableString(payload.agentKind);
   const createdAt = expectNumber(payload.createdAt, 'createdAt');
+  const sceneWindow = payload.sceneWindow as ScenePublicationWindow | undefined;
+  const sceneWindowJson = sceneWindow === undefined ? null : JSON.stringify(sceneWindow);
   const guarded = payload.guarded === true;
   const expected =
     payload.expectedClearBoundaryMs === undefined || payload.expectedClearBoundaryMs === null
@@ -1650,7 +1653,7 @@ function messageInsert(db: Database.Database, args: unknown): { changes: number 
     // Connection-local stages never enter history, counts or persistent FTS.
     // SQLite discards them automatically when this worker exits.
     if (payload.publication) {
-      db.exec('CREATE TEMP TABLE IF NOT EXISTS cindy_pending_message_publications (id TEXT PRIMARY KEY, client_id TEXT NOT NULL, session_id TEXT NOT NULL, role TEXT NOT NULL, content TEXT NOT NULL, tool_use_id TEXT, agent_meta TEXT, agent_kind TEXT, created_at INTEGER NOT NULL, sealed INTEGER NOT NULL DEFAULT 0)');
+      db.exec('CREATE TEMP TABLE IF NOT EXISTS cindy_pending_message_publications (id TEXT PRIMARY KEY, client_id TEXT NOT NULL, session_id TEXT NOT NULL, role TEXT NOT NULL, content TEXT NOT NULL, tool_use_id TEXT, agent_meta TEXT, agent_kind TEXT, created_at INTEGER NOT NULL, sealed INTEGER NOT NULL DEFAULT 0, scene_window TEXT)');
     }
     if ((payload.companionMedia || clientId.startsWith(COMPANION_MEDIA_CLIENT_PREFIX)) && payload.finalAdmission !== true) {
       throw new Error('Companion media requires final admission');
@@ -1661,16 +1664,22 @@ function messageInsert(db: Database.Database, args: unknown): { changes: number 
     )) {
       throw new Error('Final admission requires a staged publication');
     }
+    if (sceneWindow !== undefined && payload.finalAdmission !== true) {
+      throw new Error('Scene window requires final admission');
+    }
     if (payload.publication === 'seal') {
       if (payload.finalAdmission !== true) throw new Error('Final admission is required to seal');
       changes = db.prepare(
         'UPDATE temp.cindy_pending_message_publications SET sealed = 1 WHERE id = ? AND session_id = ? AND client_id = ? AND sealed = 0',
       ).run(id, sessionId, clientId).changes;
     } else if (payload.publication === 'publish') {
+      if (sceneWindow !== undefined && !isScenePublicationWindowCurrent(sceneWindow, Date.now())) {
+        throw new Error('COMPANION_MEDIA_SCENE_EXPIRED');
+      }
       changes = db.prepare(
-        'INSERT INTO messages (id, client_id, session_id, role, content, tool_use_id, agent_meta, agent_kind, created_at) SELECT id, client_id, session_id, role, content, tool_use_id, agent_meta, agent_kind, created_at FROM temp.cindy_pending_message_publications WHERE id = ? AND session_id = ? AND client_id = ? AND sealed = ? AND role = ? AND content = ? AND tool_use_id IS ? AND agent_meta IS ? AND agent_kind IS ? AND created_at = ?',
+        'INSERT INTO messages (id, client_id, session_id, role, content, tool_use_id, agent_meta, agent_kind, created_at) SELECT id, client_id, session_id, role, content, tool_use_id, agent_meta, agent_kind, created_at FROM temp.cindy_pending_message_publications WHERE id = ? AND session_id = ? AND client_id = ? AND sealed = ? AND role = ? AND content = ? AND tool_use_id IS ? AND agent_meta IS ? AND agent_kind IS ? AND created_at = ? AND scene_window IS ?',
       ).run(id, sessionId, clientId, payload.finalAdmission === true ? 1 : 0,
-        role, content, toolUseId, agentMeta, agentKind, createdAt).changes;
+        role, content, toolUseId, agentMeta, agentKind, createdAt, sceneWindowJson).changes;
       if (changes > 0) db.prepare('DELETE FROM temp.cindy_pending_message_publications WHERE id = ? AND session_id = ?').run(id, sessionId);
     } else if (payload.publication === 'rollback') {
       // CAS the complete published row; never remove a replacement or edited row.
@@ -1681,8 +1690,8 @@ function messageInsert(db: Database.Database, args: unknown): { changes: number 
       changes = db.prepare('DELETE FROM temp.cindy_pending_message_publications WHERE id = ? AND session_id = ? AND client_id = ?').run(id, sessionId, clientId).changes;
     } else if (payload.publication === 'stage') {
       changes = db.prepare(
-        'INSERT INTO temp.cindy_pending_message_publications (id, client_id, session_id, role, content, tool_use_id, agent_meta, agent_kind, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)',
-      ).run(id, clientId, sessionId, role, content, toolUseId, agentMeta, agentKind, createdAt).changes;
+        'INSERT INTO temp.cindy_pending_message_publications (id, client_id, session_id, role, content, tool_use_id, agent_meta, agent_kind, created_at, scene_window) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
+      ).run(id, clientId, sessionId, role, content, toolUseId, agentMeta, agentKind, createdAt, sceneWindowJson).changes;
     } else if (guarded) {
       changes = db
         .prepare(
@@ -1741,7 +1750,7 @@ function messageInsert(db: Database.Database, args: unknown): { changes: number 
     }
     return { changes };
   });
-  return transaction();
+  return payload.publication === 'publish' && sceneWindow !== undefined ? transaction.immediate() : transaction();
 }
 
 function messageUpdateContent(db: Database.Database, args: unknown): { changes: number } {

@@ -1,6 +1,7 @@
 import { createHash } from 'node:crypto';
 import { describe, expect, it } from 'vitest';
 import { prepareCompanionScheduleScene } from '../../companion-life-context/scheduleAdapter.js';
+import type { ScenePublicationWindow } from '../../companion-life-context/publicationWindow.js';
 import { createNativeCompanionMedia, type NativeTarget, type NativeMediaRow } from '../nativeHost.js';
 
 const photo = { id: 'photo', mime: 'image/png', url: 'cindy-media://blobs/photo.png' };
@@ -15,6 +16,7 @@ function fixture(withScene = false) {
   let session = target;
   let fail = false;
   let duringWrite: (() => void) | undefined;
+  let publicationWindow: ScenePublicationWindow | undefined;
   const rows = new Map<string, NativeMediaRow>();
   const committed = new Set<string>();
   const assets = new Map([[photo.id, photo]]);
@@ -42,7 +44,8 @@ function fixture(withScene = false) {
     lock: async action => action(),
     readRow: async (clientId) => rows.get(clientId),
     listRows: async () => [...rows.values()],
-    write: async (body, check, _target, _signal, newAssetId) => {
+    write: async (body, check, _target, _signal, newAssetId, window) => {
+      publicationWindow = window;
       await check();
       duringWrite?.();
       await check();
@@ -58,6 +61,7 @@ function fixture(withScene = false) {
     switchAway: () => { current = false; },
     advanceSlot: () => { now = new Date('2026-11-30T08:00:00Z'); },
     expireScene: () => { now = new Date(until); },
+    publicationWindow: () => publicationWindow,
     clearChat: () => { session = { ...target, clearBoundary: 200 }; },
     during: (run: () => void) => { duringWrite = run; },
     failWrite: () => { fail = true; },
@@ -105,6 +109,7 @@ describe('native companion media publication', () => {
     if (!job?.job.life.scene) throw Error('missing fixture scene');
     f.during(f.expireScene);
     await expect(f.host.publish(job, photo.id, '')).rejects.toThrow('COMPANION_MEDIA_STALE');
+    expect(f.publicationWindow()).toEqual({ ...job.job.life.scene.slot, validUntil: Date.parse('2026-11-30T07:30:01Z') });
     expect(f.rows.size).toBe(0);
     expect((await f.host.readLifeState())?.plan?.activity).toBe('泡茶');
   });

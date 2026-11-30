@@ -27,6 +27,8 @@ const h = vi.hoisted(() => ({
   client: null as any,
   queries: [] as string[],
   mediaRefCalls: [] as Array<{ sessionId: string; role: string; content: unknown }>,
+  mediaRefDbs: [] as unknown[],
+  afterRestore: undefined as (() => Promise<void>) | undefined,
   nextIds: [] as string[],
   voiceEpoch: 0,
   voiceSnapshot: null as import('../../client/current').CurrentDbClientSnapshot | null,
@@ -61,12 +63,21 @@ vi.mock('../../../git-context/prRefsStore', () => ({
   recordPrRefsForMessage: vi.fn(async () => undefined),
 }));
 vi.mock('../../../cindy-media/chatAttachments', () => ({
-  commitMessageMediaRefs: vi.fn(async (params: { sessionId: string; role: string; content: unknown }) => {
+  commitMessageMediaRefs: vi.fn(async (params: { sessionId: string; role: string; content: unknown }, db?: unknown) => {
     h.mediaRefCalls.push(params);
+    h.mediaRefDbs.push(db);
     return null;
   }),
   collectCindyMediaHashes: vi.fn(() => []),
 }));
+vi.mock('../../../cindy-media/taskImageDelivery', async importOriginal => {
+  const original = await importOriginal<typeof import('../../../cindy-media/taskImageDelivery')>();
+  return { ...original, async restoreTaskImageRows(...args: Parameters<typeof original.restoreTaskImageRows>) {
+    const rows = await original.restoreTaskImageRows(...args);
+    await h.afterRestore?.();
+    return rows;
+  } };
+});
 vi.mock('../../../cindy-media/ledger', () => ({
   removeRefs: vi.fn(async () => undefined),
   removeSessionAttachmentRefIfUnreferencedByLiveMessage: vi.fn(async () => undefined),
@@ -192,7 +203,37 @@ describe('message write paths avoid large-content readback', () => {
   beforeEach(() => {
     h.queries.length = 0;
     h.mediaRefCalls.length = 0;
+    h.mediaRefDbs.length = 0;
     setupDb();
+  });
+
+  // The row can commit before owner changes. Readback must not hand old
+  // session content to a hook that resolves the new owner's media ledger.
+  it('pins create and edit media refs to their DB and refuses late IPC create hooks', async () => {
+    const content = `![fixture](cindy-media://blobs/${'a'.repeat(64)}.png)`;
+    await createMessage('s1', { clientId: 'normal', role: 'assistant', content });
+    await updateMessageContent('s1', 'normal', content + ' updated');
+    expect(h.mediaRefDbs.map(db => db === h.db)).toEqual([true, true]);
+    h.mediaRefCalls.length = 0;
+    vi.mocked(ipcMain.handle).mockClear();
+    registerMessageIpc();
+    const create = vi.mocked(ipcMain.handle).mock.calls.find(([channel]) => channel === 'local-db:messages:create')![1];
+    const oldClient = h.client;
+    let resume!: () => void;
+    let entered!: () => void;
+    const suspended = new Promise<void>(resolve => { entered = resolve; });
+    h.afterRestore = () => new Promise<void>(resolve => { resume = resolve; entered(); });
+    const creating = create({} as never, 's1', { clientId: 'old-owner', role: 'assistant', content });
+    try {
+      await suspended;
+      h.client = { ...oldClient };
+      resume();
+      await expect(creating).rejects.toThrow(/Owner scope changed/);
+      expect(h.mediaRefCalls).toEqual([]);
+    } finally {
+      h.client = oldClient;
+      h.afterRestore = undefined;
+    }
   });
 
   it('keeps the companion media receipt namespace and updates host-only', async () => {
@@ -391,6 +432,43 @@ describe('message write paths avoid large-content readback', () => {
     },
   );
 
+
+  // Model Main sending a publish request while valid and the worker seeing it
+  // at the deadline. The real SQLite tx must leave no visible row or ref.
+  it.each(['source', 'slot', 'valid'] as const)('checks the staged photo window immediately before visibility (%s)', async boundary => {
+    const hash = 'a'.repeat(64);
+    const sqlite = h.sqlite!;
+    createPhotoLedger(sqlite);
+    sqlite.prepare('INSERT INTO media_blobs VALUES (?, 0)').run(hash);
+    const start = Date.parse('2026-11-30T07:30:00Z');
+    const endsAt = boundary === 'source' ? start + 1_000 : Date.parse('2026-11-30T08:00:00Z');
+    const clock = vi.spyOn(Date, 'now').mockReturnValue(start);
+    const tx = h.client.tx;
+    tx.mockImplementation(async (name: string, args: { publication?: string }) => {
+      if (args.publication === 'publish' && boundary !== 'valid') clock.mockReturnValue(endsAt);
+      return runInprocTx(sqlite, { name, args });
+    });
+    try {
+      const publication = createMessage('s1', {
+        clientId: 'host-companion-media-expired', role: 'assistant',
+        content: `![fixture](cindy-media://blobs/${hash}.png)`,
+        agentMeta: { companionMedia: { version: 1, kind: 'candid', assetId: hash, storage: 'message' } },
+      }, {
+        beforePublish: async () => { expect(Date.now()).toBe(start); },
+        companionMedia: { hash, botId: 'bot', profileVersion: 1, clearBoundary: null },
+        sceneWindow: { date: '2026-11-30', timezone: 'Asia/Shanghai', start: '15:00', end: '16:00',
+          validUntil: boundary === 'source' ? endsAt : endsAt + 1_000 },
+      });
+      const committed = boundary === 'valid' ? 1 : 0;
+      if (committed) await expect(publication).resolves.toMatchObject({ clientId: 'host-companion-media-expired' });
+      else await expect(publication).rejects.toThrow('COMPANION_MEDIA_SCENE_EXPIRED');
+      expect(sqlite.prepare('SELECT count(*) FROM messages').pluck().get()).toBe(committed);
+      expect(sqlite.prepare('SELECT count(*) FROM media_refs').pluck().get()).toBe(committed);
+      expect(sqlite.prepare('SELECT count(*) FROM temp.cindy_pending_message_publications').pluck().get()).toBe(0);
+    } finally {
+      clock.mockRestore();
+    }
+  });
 
   it('publishes a companion photo and its exact message reference atomically', async () => {
     const hash = 'a'.repeat(64);

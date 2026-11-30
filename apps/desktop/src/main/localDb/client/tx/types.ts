@@ -1,4 +1,5 @@
 import type { CompanionVoiceArgs, CompanionVoiceResult } from '../../worker/opHandlers/companionVoiceTx.js';
+import type { ScenePublicationWindow } from '../../../companion-life-context/publicationWindow.js';
 import type { ProjectArchiveGuard } from '../../projectArchiveGuard.js';
 import type { PluginUsageTransaction, PluginUsageHandle } from '../../../../shared/pluginUsage.js';
 import type { TaskTagRequest, TaskTagResult } from '@cindy/maker-shared';
@@ -442,6 +443,7 @@ export interface MessageInsertArgs {
   publication?: 'stage' | 'seal' | 'publish' | 'discard' | 'rollback';
   finalAdmission?: boolean;
   companionMedia?: CompanionPhotoPublication;
+  sceneWindow?: ScenePublicationWindow;
 }
 
 export interface MessageUpdateContentArgs {

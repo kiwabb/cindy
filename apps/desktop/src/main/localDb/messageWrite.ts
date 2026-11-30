@@ -2,6 +2,7 @@ import { COMPANION_MEDIA_CLIENT_PREFIX } from '../../shared/companionMediaReceip
 import { createId } from '@paralleldrive/cuid2';
 import { and, eq } from 'drizzle-orm';
 import type { CompanionPhotoPublication } from './client/tx/types.js';
+import type { ScenePublicationWindow } from '../companion-life-context/publicationWindow.js';
 import { isDbTransportOutcomeUnknown } from './client/DbTransport.js';
 import type { DbClient } from './client/DbClient.js';
 import { messages, sessions } from './schema.js';
@@ -22,6 +23,7 @@ export interface MessageWriteOptions {
   expectedClearBoundaryMs?: number | null;
   beforePublish?: () => Promise<void>;
   companionMedia?: CompanionPhotoPublication;
+  sceneWindow?: ScenePublicationWindow;
   requireNoUserMessage?: boolean;
 }
 
@@ -38,6 +40,7 @@ export async function writeMessageRow(
   // Host media jobs stage and seal only TEMP state. Readers see them after final admission.
   const finalAdmission = body.clientId.startsWith(COMPANION_MEDIA_CLIENT_PREFIX) || opts?.companionMedia !== undefined;
   if (finalAdmission && !opts?.beforePublish) throw new Error('Final admission requires guarded publication');
+  if (opts?.sceneWindow && !finalAdmission) throw new Error('Scene window requires final admission');
   const guarded =
     opts !== undefined && Object.prototype.hasOwnProperty.call(opts, 'expectedClearBoundaryMs');
   const expected = guarded ? opts?.expectedClearBoundaryMs : undefined;
@@ -86,6 +89,7 @@ export async function writeMessageRow(
     expectedClearBoundaryMs: guarded ? (expected ?? null) : undefined,
     ...(finalAdmission ? { finalAdmission: true } : {}),
     ...(opts?.companionMedia ? { companionMedia: opts.companionMedia } : {}),
+    ...(opts?.sceneWindow ? { sceneWindow: opts.sceneWindow } : {}),
     ...(opts?.requireNoUserMessage ? { requireNoUserMessage: true } : {}),
   };
   try {

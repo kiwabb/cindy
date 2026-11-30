@@ -1,5 +1,6 @@
 import { COMPANION_MEDIA_CLIENT_PREFIX, type CompanionMediaReceipt } from '../../shared/companionMediaReceipt.js';
 import { createCompanionMedia, isCurrentCompanionMediaLife, type CompanionContext, type CompanionLifeSlot } from './index.js';
+import type { ScenePublicationWindow } from '../companion-life-context/publicationWindow.js';
 
 type Media = ReturnType<typeof createCompanionMedia>;
 type Job = NonNullable<Awaited<ReturnType<Media['prepare']>>>;
@@ -40,7 +41,8 @@ interface NativePorts {
   lock<T>(action: () => Promise<T>, generatedHash?: string): Promise<T>;
   readRow(clientId: string): Promise<NativeMediaRow | undefined>;
   listRows(page: NativeAlbumPage): Promise<NativeMediaRow[]>;
-  write(body: NativeMediaBody, check: () => Promise<void>, target: NativeTarget, signal?: AbortSignal, newAssetId?: string): Promise<NativeMediaRow>;
+  write(body: NativeMediaBody, check: () => Promise<void>, target: NativeTarget, signal?: AbortSignal,
+    newAssetId?: string, sceneWindow?: ScenePublicationWindow): Promise<NativeMediaRow>;
 }
 
 const ID = /^[A-Za-z0-9_-]{1,128}$/;
@@ -175,6 +177,14 @@ export function createNativeCompanionMedia(ports: NativePorts) {
         }
 
         await check();
+        const scene = job.life.scene;
+        let sceneWindow: ScenePublicationWindow | undefined;
+        if (scene) {
+          const { weather, publicItems } = scene.context;
+          const records = weather ? [weather, ...publicItems] : publicItems;
+          sceneWindow = { ...scene.slot, validUntil: Math.min(...records.map(record =>
+            Math.min(record.endsAt, record.source.validUntil))) };
+        }
         // The native writer stages the row and calls check before and after committing it.
         const row = await ports.write({
           clientId,
@@ -183,7 +193,7 @@ export function createNativeCompanionMedia(ports: NativePorts) {
           createdAt: Math.max(ports.now().getTime(), (active.clearBoundary ?? -1) + 1),
           agentMeta: { companionMedia: { version: 1, kind: job.kind, assetId,
             ...(generated ? { storage: 'message' as const } : {}) } },
-        }, check, active, signal, generated ? assetId : undefined);
+        }, check, active, signal, generated ? assetId : undefined, sceneWindow);
         return verify(row);
       }, generated ? assetId : undefined);
     },
