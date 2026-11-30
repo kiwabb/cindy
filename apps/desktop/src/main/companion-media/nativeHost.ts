@@ -1,0 +1,194 @@
+import { COMPANION_MEDIA_CLIENT_PREFIX, type CompanionMediaReceipt } from '../../shared/companionMediaReceipt.js';
+import { createCompanionMedia, remainsInSlot, type CompanionContext, type CompanionLifeSlot } from './index.js';
+
+type Media = ReturnType<typeof createCompanionMedia>;
+type Job = NonNullable<Awaited<ReturnType<Media['prepare']>>>;
+type Request = Parameters<Media['prepare']>[0];
+export type NativeMediaAsset = { id: string; mime: string; url: string };
+
+export interface NativeTarget extends CompanionContext {
+  clearBoundary: number | null;
+  rewindGeneration: number;
+  agentKind: 'cc' | 'codex' | 'pi' | 'acp' | null;
+}
+
+export interface NativeMediaBody {
+  clientId: string;
+  role: 'assistant';
+  content: string;
+  createdAt: number;
+  agentMeta: { companionMedia: CompanionMediaReceipt };
+}
+
+export interface NativeMediaRow extends NativeMediaBody {
+  id: string;
+}
+
+export interface NativeAlbumPage {
+  limit: number;
+  visibleSince?: number;
+  before?: { createdAt: number; messageId: string };
+}
+
+interface NativePorts {
+  isCurrent(): boolean;
+  now(): Date;
+  readTarget(): Promise<NativeTarget | undefined>;
+  readLifeSchedule(soul: string, at: Date): Promise<CompanionLifeSlot | undefined>;
+  readAsset(target: NativeTarget, id: string, purpose: 'reference' | 'reply' | 'album', jobId?: string): Promise<NativeMediaAsset | undefined>;
+  lock<T>(action: () => Promise<T>): Promise<T>;
+  readRow(clientId: string): Promise<NativeMediaRow | undefined>;
+  listRows(page: NativeAlbumPage): Promise<NativeMediaRow[]>;
+  write(body: NativeMediaBody, check: () => Promise<void>, target: NativeTarget): Promise<NativeMediaRow>;
+}
+
+const ID = /^[A-Za-z0-9_-]{1,128}$/;
+
+function photoLink(url: string): string {
+  return `![照片](${url})`;
+}
+
+function captionAsText(value: string): string {
+  return value.trim().replace(/[\\!\[\]()<>`]/g, '\\$&');
+}
+
+function matchesTarget(left: NativeTarget, right: NativeTarget): boolean {
+  return left.ownerId === right.ownerId && left.botId === right.botId && left.sessionId === right.sessionId &&
+    left.generation === right.generation && left.soul.trim() === right.soul.trim() &&
+    left.clearBoundary === right.clearBoundary && left.rewindGeneration === right.rewindGeneration &&
+    left.agentKind === right.agentKind;
+}
+
+function matchesReceipt(row: NativeMediaRow, kind: Request['kind'], asset: NativeMediaAsset): boolean {
+  const receipt = row.agentMeta?.companionMedia;
+  return row.role === 'assistant' && receipt?.version === 1 && receipt.kind === kind &&
+    receipt.assetId === asset.id && row.content.endsWith(photoLink(asset.url));
+}
+
+export function createNativeCompanionMedia(ports: NativePorts) {
+  async function currentTarget(signal?: AbortSignal) {
+    if (!ports.isCurrent() || signal?.aborted) return;
+    const target = await ports.readTarget();
+    if (ports.isCurrent() && !signal?.aborted) return target;
+  }
+
+  function contract(target: NativeTarget, reference?: NativeMediaAsset, reply?: { asset: NativeMediaAsset; jobId: string }, row?: NativeMediaRow) {
+    return createCompanionMedia({
+      getContext: () => ports.isCurrent() ? target : undefined,
+      now: ports.now,
+      readLifeSchedule: ports.readLifeSchedule,
+      getAsset: (_scope, id) => {
+        if (reply?.asset.id === id) {
+          return { ...target, id, mime: reply.asset.mime, purpose: 'reply', producerJobId: reply.jobId };
+        }
+        if (reference?.id === id) return { ...target, id, mime: reference.mime, purpose: 'reference' };
+      },
+      getCommittedMedia: (_scope, messageId, jobId) => {
+        if (!row || row.id !== messageId || row.clientId !== COMPANION_MEDIA_CLIENT_PREFIX + jobId) return;
+        const receipt = row.agentMeta.companionMedia;
+        return {
+          ...target, jobId, messageId, kind: receipt.kind, role: row.role,
+          attachmentAssetIds: [receipt.assetId], committedAt: row.createdAt,
+        };
+      },
+    });
+  }
+
+  return {
+    async readLifeState(signal?: AbortSignal) {
+      const target = await currentTarget(signal);
+      if (!target) return;
+      const life = await contract(target).readLifeState(signal);
+      const latest = await currentTarget(signal);
+      if (latest && matchesTarget(target, latest)) return life;
+    },
+
+    async prepare(request: Request, signal?: AbortSignal) {
+      // Voice has to attach to the existing final answer, not create another assistant bubble.
+      if (request.kind === 'voice') return;
+      const target = await currentTarget(signal);
+      if (!target) return;
+      const reference = request.referenceAssetId && ID.test(request.referenceAssetId)
+        ? await ports.readAsset(target, request.referenceAssetId, 'reference', request.id) : undefined;
+      const job = await contract(target, reference).prepare(request, signal);
+      const latest = await currentTarget(signal);
+      if (job && latest && matchesTarget(target, latest)) return { target, job };
+    },
+
+    async publish(prepared: { target: NativeTarget; job: Job }, assetId: string, caption: string, signal?: AbortSignal) {
+      return ports.lock(async () => {
+        const { target, job } = prepared;
+        if (job.kind === 'voice') throw new Error('COMPANION_MEDIA_VOICE_APPEND_UNAVAILABLE');
+        const clientId = COMPANION_MEDIA_CLIENT_PREFIX + job.id;
+        async function authorize() {
+          const active = await currentTarget(signal);
+          if (!active || !matchesTarget(active, target) || !ID.test(assetId)) throw new Error('COMPANION_MEDIA_STALE');
+          const asset = await ports.readAsset(active, assetId, 'reply', job.id);
+          if (!asset) throw new Error('COMPANION_MEDIA_ASSET_UNAVAILABLE');
+          return { active, asset };
+        }
+        const { active, asset } = await authorize();
+
+        function verify(row: NativeMediaRow) {
+          if (row.clientId !== clientId || !matchesReceipt(row, job.kind, asset)) {
+            throw new Error('COMPANION_MEDIA_RECEIPT_MISMATCH');
+          }
+          return row;
+        }
+
+        // Recover an already committed publication via the native unique key, including after restart.
+        const existing = await ports.readRow(clientId);
+        if (existing) {
+          await authorize();
+          return verify(existing);
+        }
+        async function check() {
+          const fresh = await authorize();
+          const reference = job.referenceAssetId
+            ? await ports.readAsset(fresh.active, job.referenceAssetId, 'reference', job.id) : undefined;
+          const permitted = await contract(fresh.active, reference, { asset: fresh.asset, jobId: job.id })
+            .commitIfCurrent(job, assetId, () => true, signal);
+          const latest = await currentTarget(signal);
+          if (!permitted || !latest || !matchesTarget(target, latest) || fresh.asset.url !== asset.url ||
+              (job.life.plan && !remainsInSlot(job.life.plan, ports.now()))) {
+            throw new Error('COMPANION_MEDIA_STALE');
+          }
+        }
+
+        await check();
+        // The native writer stages the row and calls check before and after committing it.
+        const row = await ports.write({
+          clientId,
+          role: 'assistant',
+          content: [captionAsText(caption), photoLink(asset.url)].filter(Boolean).join('\n\n'),
+          createdAt: Math.max(ports.now().getTime(), (active.clearBoundary ?? -1) + 1),
+          agentMeta: { companionMedia: { version: 1, kind: job.kind, assetId } },
+        }, check, active);
+        return verify(row);
+      });
+    },
+
+    async readAlbum(page: NativeAlbumPage) {
+      const target = await currentTarget();
+      if (!target || !Number.isSafeInteger(page.limit) || page.limit < 1 || page.limit > 30 ||
+          (page.visibleSince !== undefined && !Number.isSafeInteger(page.visibleSince)) ||
+          (page.before && (!Number.isSafeInteger(page.before.createdAt) || !ID.test(page.before.messageId)))) return [];
+      const rows = await ports.listRows(page);
+      const items = await Promise.all(rows.map(async row => {
+        const jobId = row.clientId.slice(COMPANION_MEDIA_CLIENT_PREFIX.length);
+        const receipt = row.agentMeta?.companionMedia;
+        if (!row.clientId.startsWith(COMPANION_MEDIA_CLIENT_PREFIX) || !ID.test(jobId) ||
+            !receipt || (receipt.kind !== 'selfie' && receipt.kind !== 'candid') ||
+            !ID.test(receipt.assetId)) return [];
+        const asset = await ports.readAsset(target, receipt.assetId, 'album');
+        if (!asset || !matchesReceipt(row, receipt.kind, asset)) return [];
+        return contract(target, undefined, { asset, jobId }, row).projectAlbum(
+          [{ jobId, messageId: row.id, assetId: asset.id }],
+          page.visibleSince === undefined ? undefined : { visibleSince: page.visibleSince },
+        );
+      }));
+      const latest = await currentTarget();
+      return latest && matchesTarget(target, latest) ? items.flat() : [];
+    },
+  };
+}

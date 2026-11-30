@@ -9,6 +9,7 @@
  *      createMessage happy path 在 INSERT 之后没有任何 SELECT。
  */
 import Database from 'better-sqlite3';
+import { ipcMain } from 'electron';
 import { drizzle } from 'drizzle-orm/better-sqlite3';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
@@ -73,7 +74,8 @@ vi.mock('../../client/current', () => ({
   tryGetDbClient: () => h.client,
 }));
 
-import { broadcastMessageRow, createMessage, updateMessageContent } from '../messages';
+import { broadcastMessageRow, createMessage, registerMessageIpc, updateMessageContent } from '../messages';
+import { createNativeCompanionMedia, type NativeMediaRow } from '../../../companion-media/nativeHost';
 import { messageToCamel } from '../../mapper';
 import { getMessagesForHistory } from '../../chatHistoryReader';
 import { setTaskChangeListener } from '../../taskEvents';
@@ -140,6 +142,66 @@ describe('message write paths avoid large-content readback', () => {
     h.queries.length = 0;
     h.mediaRefCalls.length = 0;
     setupDb();
+  });
+
+  it('keeps the companion media receipt namespace and updates host-only', async () => {
+    vi.mocked(ipcMain.handle).mockClear();
+    registerMessageIpc();
+    const handler = (name: string) => vi.mocked(ipcMain.handle).mock.calls.find(([channel]) => channel === name)![1];
+    const clientId = 'host-companion-media-job-a';
+    const receipt = { version: 1 as const, kind: 'candid' as const, assetId: 'a'.repeat(64) };
+    await expect(handler('local-db:messages:create')({} as never, 's1', {
+      clientId, role: 'assistant', content: 'forged', agentMeta: { companionMedia: receipt },
+    })).rejects.toThrow();
+    await createMessage('s1', { clientId, role: 'assistant', content: 'host', agentMeta: { companionMedia: receipt } });
+    await expect(handler('local-db:messages:updateAgentMeta')({} as never, 's1', clientId, null)).rejects.toThrow();
+    expect(messageToCamel((await h.db!.select().from(messages))[0]!).agentMeta?.companionMedia).toEqual(receipt);
+  });
+
+  it('recovers one native companion media row per job and rolls back a revoked SQLite publication', async () => {
+    const asset = { id: 'a'.repeat(64), mime: 'image/png', url: `cindy-media://blobs/${'a'.repeat(64)}.png` };
+    let current = true;
+    const target = {
+      ownerId: 'owner', botId: 'bot', sessionId: 's1', soul: 'profile', generation: 1,
+      clearBoundary: null, rewindGeneration: 0, agentKind: 'pi' as const,
+    };
+    const read = (): NativeMediaRow[] => h.db!.select().from(messages).all().flatMap(row => {
+      const value = messageToCamel(row);
+      const receipt = value.agentMeta?.companionMedia;
+      return row.role === 'assistant' && row.rewindAt === null && receipt && typeof value.content === 'string'
+        ? [{ id: row.id, clientId: row.clientId, role: 'assistant' as const, createdAt: row.createdAt,
+          content: value.content, agentMeta: { companionMedia: receipt } }] : [];
+    });
+    const build = () => createNativeCompanionMedia({
+      isCurrent: () => current,
+      readTarget: async () => target,
+      readLifeSchedule: async () => undefined,
+      readAsset: async () => asset,
+      now: () => new Date(),
+      lock: async action => action(),
+      readRow: async id => read().find(row => row.clientId === id),
+      listRows: async () => read(),
+      write: async (body, check) => {
+        const saved = await createMessage('s1', body, { beforePublish: check, deferMediaRefs: true });
+        return read().find(row => row.id === saved.id)!;
+      },
+    });
+    const host = build();
+    const request = { id: 'one-photo', kind: 'candid', useLifeState: false } as const;
+    const prepared = (await host.prepare(request))!;
+    const saved = await host.publish(prepared, asset.id, '窗边');
+    const reopened = build();
+    expect(await reopened.publish((await reopened.prepare(request))!, asset.id, '重复')).toEqual(saved);
+    expect(await reopened.readAlbum({ limit: 10 })).toMatchObject([{ messageId: saved.id }]);
+    h.client.tx.mockImplementation(async (name: string, args: { publication?: string }) => {
+      const result = runInprocTx(h.sqlite!, { name, args });
+      if (args.publication === 'publish') current = false;
+      return result;
+    });
+    const late = (await reopened.prepare({ ...request, id: 'late-photo' }))!;
+    await expect(reopened.publish(late, asset.id, '过期')).rejects.toThrow('COMPANION_MEDIA_STALE');
+    expect(read().map(row => row.id)).toEqual([saved.id]);
+    expect(h.mediaRefCalls).toEqual([]);
   });
 
   // Unit, #9801 performance contract: the existing tests only checked the index,

@@ -1,3 +1,4 @@
+import { COMPANION_MEDIA_CLIENT_PREFIX } from '../../../shared/companionMediaReceipt.js';
 import { projectHandoffPreview, type HandoffCoverage } from '../../maker-ipc/agentHandoff.js';
 import { commitContextRebuildWithPorts } from '../contextRebuildPersistence.js';
 import { rebroadcastAgentSwitchBoundaryWith } from '../agentSwitchRows.js';
@@ -583,6 +584,7 @@ export function registerMessageIpc(
       createdAt?: unknown;
     };
     const cid = requireString(b.clientId, 'clientId');
+    if (cid.startsWith(COMPANION_MEDIA_CLIENT_PREFIX)) throwIpcError('INVALID_PARAMS', 'clientId is reserved');
     if (typeof b.role !== 'string' || !VALID_ROLES.has(b.role as MessageRole)) {
       throwIpcError('INVALID_PARAMS', 'role 不合法');
     }
@@ -608,7 +610,10 @@ export function registerMessageIpc(
     }
 
     const ipcMeta = b.agentMeta ? { ...(b.agentMeta as Record<string, unknown>) } : null;
-    if (ipcMeta) delete ipcMeta.autoReviewUserText;
+    if (ipcMeta) {
+      delete ipcMeta.autoReviewUserText;
+      delete ipcMeta.companionMedia;
+    }
     return createMessage(sid, {
       clientId: cid,
       role: b.role as MessageRole,
@@ -626,11 +631,15 @@ export function registerMessageIpc(
     async (_e, sessionId: unknown, clientId: unknown, agentMeta: unknown) => {
       const sid = requireString(sessionId, 'sessionId');
       const cid = requireString(clientId, 'clientId');
+      if (cid.startsWith(COMPANION_MEDIA_CLIENT_PREFIX)) throwIpcError('INVALID_PARAMS', 'clientId is reserved');
       if (agentMeta !== null && (typeof agentMeta !== 'object' || Array.isArray(agentMeta))) {
         throwIpcError('INVALID_PARAMS', 'agentMeta 必须是对象或 null');
       }
       const ipcMeta = agentMeta ? { ...(agentMeta as Record<string, unknown>) } : null;
-      if (ipcMeta) delete ipcMeta.autoReviewUserText;
+      if (ipcMeta) {
+        delete ipcMeta.autoReviewUserText;
+        delete ipcMeta.companionMedia;
+      }
       const serialized = ipcMeta ? JSON.stringify(ipcMeta) : null;
       // Preserve Host-authored evidence atomically; the renderer may neither mint nor replace it.
       await getDbClient().drizzle.update(messages).set({ agentMeta: sql`CASE
@@ -645,6 +654,7 @@ export function registerMessageIpc(
     async (_e, sessionId: unknown, clientId: unknown, content: unknown) => {
       const sid = requireString(sessionId, 'sessionId');
       const cid = requireString(clientId, 'clientId');
+      if (cid.startsWith(COMPANION_MEDIA_CLIENT_PREFIX)) throwIpcError('INVALID_PARAMS', 'clientId is reserved');
       // User edits invalidate authored text. Card display PATCHes cannot alter the
       // independent Host-accepted answer (older renderers still send those PATCHes).
       await getDbClient().drizzle.update(messages).set({

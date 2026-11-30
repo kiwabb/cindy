@@ -93,7 +93,7 @@ function scopeKey(context: CompanionContext): string {
   return JSON.stringify([context.ownerId, context.botId, context.sessionId, context.generation, soulHash]);
 }
 
-function remainsInSlot(slot: CompanionLifeSlot, now: Date): boolean {
+export function remainsInSlot(slot: CompanionLifeSlot, now: Date): boolean {
   const parts = Object.fromEntries(new Intl.DateTimeFormat('en-CA', {
     timeZone: slot.timezone, year: 'numeric', month: '2-digit', day: '2-digit',
     hour: '2-digit', minute: '2-digit', hourCycle: 'h23',
