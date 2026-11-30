@@ -618,7 +618,9 @@ export function finishSessionTerminalEvent(
       if (terminalOwner?.instanceId === session.instanceId) {
         settleNativeMemoryTurn(session, event);
         finishNativeFactMemoryTurn(session, terminalOwner.generation, 'completed');
-        finishCompanionStateTurn(session, terminalOwner.generation, 'completed', turnAssistantPersistId);
+        const result = (event.data as { result?: unknown } | null)?.result;
+        finishCompanionStateTurn(session, terminalOwner.generation, 'completed', turnAssistantPersistId,
+          typeof result === 'string' ? result : undefined);
       }
       const callback = deps.onSuccessfulProductTurn;
       if (callback && terminalOwner) {
