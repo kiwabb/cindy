@@ -105,12 +105,19 @@ export function remainsInSlot(slot: CompanionLifeSlot, now: Date): boolean {
 
 /** Desktop-host contracts only. Providers, publishing and retention storage are wired separately. */
 export function createCompanionMedia(host: CompanionMediaHost) {
-  async function capture(signal?: AbortSignal) {
+  async function capture(useLifeState: boolean, signal?: AbortSignal) {
     const context = host.getContext();
     if (!context?.soul.trim() || signal?.aborted) return;
     const key = scopeKey(context);
     const scope = { ownerId: context.ownerId, botId: context.botId, sessionId: context.sessionId };
-    const slot = await host.readLifeSchedule(context.soul, host.now());
+    let slot: CompanionLifeSlot | undefined;
+    if (useLifeState) {
+      try {
+        slot = await host.readLifeSchedule(context.soul, host.now());
+      } catch {
+        // An unavailable optional plan must not be treated as an actual activity.
+      }
+    }
     const latest = host.getContext();
     if (signal?.aborted || !latest || scopeKey(latest) !== key ||
         (slot && !remainsInSlot(slot, host.now()))) return;
@@ -143,33 +150,28 @@ export function createCompanionMedia(host: CompanionMediaHost) {
 
   return {
     async readLifeState(signal?: AbortSignal): Promise<CompanionLifeState | undefined> {
-      return (await capture(signal))?.life;
+      return (await capture(true, signal))?.life;
     },
 
     async prepare(request: MediaRequest, signal?: AbortSignal): Promise<PreparedMediaJob | undefined> {
       const { id, kind, useLifeState, referenceAssetId } = request;
       const input = { id, kind, useLifeState, referenceAssetId };
       if (!OPAQUE_ID.test(id)) return;
-      const current = await capture(signal);
+      const current = await capture(useLifeState, signal);
       if (!current || signal?.aborted || (useLifeState && !current.life.plan) ||
           !hasReference(current.scope, input)) return;
       return Object.freeze({ ...input, life: current.life, contextKey: current.key });
     },
 
-    /** The host publisher commits idempotently by job ID and returns true after durable success. */
-    async commitIfCurrent(
-      job: PreparedMediaJob,
-      outputAssetId: string,
-      publish: (asset: CompanionMediaAsset) => boolean,
-      signal?: AbortSignal,
-    ): Promise<boolean> {
-      const current = await capture(signal);
-      if (!current || job.contextKey !== current.key || !hasReference(current.scope, job)) return false;
+    /** Admission only. The native writer rechecks this at its publication boundary. */
+    async authorizeCommit(job: PreparedMediaJob, outputAssetId: string, signal?: AbortSignal) {
+      const current = await capture(job.useLifeState, signal);
+      if (!current || job.contextKey !== current.key || !hasReference(current.scope, job)) return;
       const asset = findReply(current.scope, job.id, job.kind, outputAssetId);
       const latest = host.getContext();
       if (!asset || !latest || scopeKey(latest) !== current.profileKey ||
-          (current.life.plan && !remainsInSlot(current.life.plan, host.now())) || signal?.aborted) return false;
-      return publish(asset);
+          (current.life.plan && !remainsInSlot(current.life.plan, host.now())) || signal?.aborted) return;
+      return asset;
     },
 
     /** Project one host-supplied page. Hiding entries never changes chat or releases asset references. */

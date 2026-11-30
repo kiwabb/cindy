@@ -66,7 +66,7 @@ describe('companion media host contracts', () => {
       const job = await media.prepare({ id: 'job-a', kind: 'selfie', referenceAssetId: 'portrait', useLifeState: true }, abort.signal);
       expect(job).toBeDefined();
       if (!job) return;
-      expect(await media.commitIfCurrent(job, 'asset-a', () => true, abort.signal)).toBe(true);
+      expect(await media.authorizeCommit(job, 'asset-a', abort.signal)).toMatchObject({ id: 'asset-a' });
       switch (change) {
         case 'slot':
           state.now = new Date('2026-11-30T08:00:00Z');
@@ -78,12 +78,7 @@ describe('companion media host contracts', () => {
         case 'cancel': abort.abort(); break;
         case 'reference': assets.delete('portrait'); break;
       }
-      let published = false;
-      expect(await media.commitIfCurrent(job, 'asset-a', () => {
-        published = true;
-        return true;
-      }, abort.signal)).toBe(false);
-      expect(published).toBe(false);
+      expect(await media.authorizeCommit(job, 'asset-a', abort.signal)).toBeUndefined();
     },
   );
 
@@ -113,25 +108,46 @@ describe('companion media host contracts', () => {
     const job = await media.prepare({ ...request, referenceAssetId: 'portrait' });
     expect(job).toBeDefined();
     if (job) {
-      expect(await media.commitIfCurrent(job, '/tmp/result.mp3', () => true)).toBe(false);
-      expect(await media.commitIfCurrent(job, 'portrait', () => true)).toBe(false);
+      expect(await media.authorizeCommit(job, '/tmp/result.mp3')).toBeUndefined();
+      expect(await media.authorizeCommit(job, 'portrait')).toBeUndefined();
     }
     assets.set('portrait', { ...assets.get('portrait')!, botId: 'bot-b' });
     expect(await media.prepare({ ...request, referenceAssetId: 'portrait' })).toBeUndefined();
   });
 
-  it('returns the publisher result and requires a matching producer and media type', async () => {
+  it('requires a matching producer and media type', async () => {
     const { media, assets } = fixture();
     const job = await media.prepare({ id: 'job-a', kind: 'voice', useLifeState: false });
     expect(job).toBeDefined();
     if (!job) return;
     const asset = assets.get('asset-a')!;
-    expect(await media.commitIfCurrent(job, asset.id, () => true)).toBe(false);
+    expect(await media.authorizeCommit(job, asset.id)).toBeUndefined();
     assets.set(asset.id, { ...asset, mime: 'audio/mpeg', producerJobId: 'job-b' });
-    expect(await media.commitIfCurrent(job, asset.id, () => true)).toBe(false);
+    expect(await media.authorizeCommit(job, asset.id)).toBeUndefined();
     assets.set(asset.id, { ...asset, mime: 'audio/mpeg' });
-    expect(await media.commitIfCurrent(job, asset.id, () => false)).toBe(false);
-    expect(await media.commitIfCurrent(job, asset.id, current => current.mime === 'audio/mpeg')).toBe(true);
+    expect(await media.authorizeCommit(job, asset.id)).toMatchObject({ mime: 'audio/mpeg' });
+  });
+
+  it('never calls the schedule reader for a generic photo or voice job', async () => {
+    const { media, state, assets } = fixture();
+    const contextual = await media.prepare({ id: 'job-a', kind: 'candid', useLifeState: true });
+    expect(contextual?.life.plan).toBeDefined();
+    let reads = 0;
+    state.readSlot = async () => {
+      reads++;
+      throw new Error('schedule unavailable');
+    };
+    const candid = await media.prepare({ id: 'job-a', kind: 'candid', useLifeState: false });
+    expect(candid?.life.plan).toBeUndefined();
+    expect(candid && await media.authorizeCommit(candid, 'asset-a')).toMatchObject({ id: 'asset-a' });
+    assets.set('asset-a', { ...assets.get('asset-a')!, mime: 'audio/mpeg' });
+    const voice = await media.prepare({ id: 'job-a', kind: 'voice', useLifeState: false });
+    expect(voice && await media.authorizeCommit(voice, 'asset-a')).toMatchObject({ mime: 'audio/mpeg' });
+    expect(reads).toBe(0);
+    assets.set('asset-a', { ...assets.get('asset-a')!, mime: 'image/png' });
+    expect(contextual && await media.authorizeCommit(contextual, 'asset-a')).toBeUndefined();
+    await expect(media.prepare({ id: 'job-a', kind: 'candid', useLifeState: true })).resolves.toBeUndefined();
+    expect(reads).toBe(2);
   });
 
   it('projects only durable assistant media and deduplicates by message and asset; retention is a view', () => {

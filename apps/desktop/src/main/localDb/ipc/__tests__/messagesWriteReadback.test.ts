@@ -158,13 +158,15 @@ describe('message write paths avoid large-content readback', () => {
     expect(messageToCamel((await h.db!.select().from(messages))[0]!).agentMeta?.companionMedia).toEqual(receipt);
   });
 
-  it('recovers one native companion media row per job and rolls back a revoked SQLite publication', async () => {
+  it('recovers one native companion media row per job and rolls back cancelled, owner-switched and bot-switched SQLite publications', async () => {
     const asset = { id: 'a'.repeat(64), mime: 'image/png', url: `cindy-media://blobs/${'a'.repeat(64)}.png` };
-    let current = true;
+    const { tapWindowBroadcast } = await import('../../../device-link/broadcast-tap');
+    const broadcasts = vi.mocked(tapWindowBroadcast);
     const target = {
       ownerId: 'owner', botId: 'bot', sessionId: 's1', soul: 'profile', generation: 1,
       clearBoundary: null, rewindGeneration: 0, agentKind: 'pi' as const,
     };
+    let activeTarget = target;
     const read = (): NativeMediaRow[] => h.db!.select().from(messages).all().flatMap(row => {
       const value = messageToCamel(row);
       const receipt = value.agentMeta?.companionMedia;
@@ -173,8 +175,8 @@ describe('message write paths avoid large-content readback', () => {
           content: value.content, agentMeta: { companionMedia: receipt } }] : [];
     });
     const build = () => createNativeCompanionMedia({
-      isCurrent: () => current,
-      readTarget: async () => target,
+      isCurrent: () => true,
+      readTarget: async () => activeTarget,
       readLifeSchedule: async () => undefined,
       readAsset: async () => asset,
       now: () => new Date(),
@@ -193,14 +195,35 @@ describe('message write paths avoid large-content readback', () => {
     const reopened = build();
     expect(await reopened.publish((await reopened.prepare(request))!, asset.id, '重复')).toEqual(saved);
     expect(await reopened.readAlbum({ limit: 10 })).toMatchObject([{ messageId: saved.id }]);
-    h.client.tx.mockImplementation(async (name: string, args: { publication?: string }) => {
-      const result = runInprocTx(h.sqlite!, { name, args });
-      if (args.publication === 'publish') current = false;
-      return result;
-    });
-    const late = (await reopened.prepare({ ...request, id: 'late-photo' }))!;
-    await expect(reopened.publish(late, asset.id, '过期')).rejects.toThrow('COMPANION_MEDIA_STALE');
-    expect(read().map(row => row.id)).toEqual([saved.id]);
+    for (const interruption of ['cancel', 'owner', 'bot'] as const) {
+      activeTarget = target;
+      broadcasts.mockClear();
+      const abort = new AbortController();
+      let reachedPublish!: () => void;
+      let acknowledgePublish!: () => void;
+      const publishing = new Promise<void>(resolve => { reachedPublish = resolve; });
+      const acknowledge = new Promise<void>(resolve => { acknowledgePublish = resolve; });
+      h.client.tx.mockImplementation(async (name: string, args: { publication?: string }) => {
+        const result = runInprocTx(h.sqlite!, { name, args });
+        if (args.publication === 'publish') {
+          reachedPublish();
+          await acknowledge;
+        }
+        return result;
+      });
+      const jobId = `late-${interruption}`;
+      const late = (await reopened.prepare({ ...request, id: jobId }, abort.signal))!;
+      const pending = expect(reopened.publish(late, asset.id, '过期', abort.signal))
+        .rejects.toThrow('COMPANION_MEDIA_STALE');
+      await publishing;
+      if (interruption === 'cancel') abort.abort();
+      if (interruption === 'owner') activeTarget = { ...target, ownerId: 'other-owner' };
+      if (interruption === 'bot') activeTarget = { ...target, botId: 'other-bot', sessionId: 'other-chat' };
+      acknowledgePublish();
+      await pending;
+      expect(read().map(row => row.id)).toEqual([saved.id]);
+      expect(broadcasts).not.toHaveBeenCalled();
+    }
     expect(h.mediaRefCalls).toEqual([]);
   });
 

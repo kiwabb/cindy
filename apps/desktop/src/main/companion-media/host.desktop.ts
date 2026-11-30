@@ -140,15 +140,15 @@ export function bindDesktopCompanionMedia(binding: DesktopMediaBinding) {
         return media ? [media] : [];
       });
     },
-    async write(body, check, target) {
-      if (!isCurrent() || getDbClient() !== client) throw new Error('COMPANION_MEDIA_STALE');
+    async write(body, check, target, signal) {
+      if (signal?.aborted || !isCurrent() || getDbClient() !== client) throw new Error('COMPANION_MEDIA_STALE');
       const saved = await createMessage(sessionId, { ...body, agentKind: target.agentKind }, {
         beforePublish: check,
         // Admission already checks the canonical chat's native reference. Never create or remove
         // a reference here, even if the message write fails or is cancelled.
         deferMediaRefs: true,
         broadcastOwnerScope: broadcastScope,
-        shouldBroadcast: isCurrent,
+        shouldBroadcast: () => !signal?.aborted && isCurrent(),
       });
       const [row] = await db.select().from(messages).where(and(visible, eq(messages.id, saved.id))).limit(1);
       const committed = isCurrent() ? mediaRow(row) : undefined;

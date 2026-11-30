@@ -39,7 +39,7 @@ interface NativePorts {
   lock<T>(action: () => Promise<T>): Promise<T>;
   readRow(clientId: string): Promise<NativeMediaRow | undefined>;
   listRows(page: NativeAlbumPage): Promise<NativeMediaRow[]>;
-  write(body: NativeMediaBody, check: () => Promise<void>, target: NativeTarget): Promise<NativeMediaRow>;
+  write(body: NativeMediaBody, check: () => Promise<void>, target: NativeTarget, signal?: AbortSignal): Promise<NativeMediaRow>;
 }
 
 const ID = /^[A-Za-z0-9_-]{1,128}$/;
@@ -140,6 +140,8 @@ export function createNativeCompanionMedia(ports: NativePorts) {
         const existing = await ports.readRow(clientId);
         if (existing) {
           await authorize();
+          const latest = await currentTarget(signal);
+          if (!latest || !matchesTarget(target, latest)) throw new Error('COMPANION_MEDIA_STALE');
           return verify(existing);
         }
         async function check() {
@@ -147,7 +149,7 @@ export function createNativeCompanionMedia(ports: NativePorts) {
           const reference = job.referenceAssetId
             ? await ports.readAsset(fresh.active, job.referenceAssetId, 'reference', job.id) : undefined;
           const permitted = await contract(fresh.active, reference, { asset: fresh.asset, jobId: job.id })
-            .commitIfCurrent(job, assetId, () => true, signal);
+            .authorizeCommit(job, assetId, signal);
           const latest = await currentTarget(signal);
           if (!permitted || !latest || !matchesTarget(target, latest) || fresh.asset.url !== asset.url ||
               (job.life.plan && !remainsInSlot(job.life.plan, ports.now()))) {
@@ -163,7 +165,7 @@ export function createNativeCompanionMedia(ports: NativePorts) {
           content: [captionAsText(caption), photoLink(asset.url)].filter(Boolean).join('\n\n'),
           createdAt: Math.max(ports.now().getTime(), (active.clearBoundary ?? -1) + 1),
           agentMeta: { companionMedia: { version: 1, kind: job.kind, assetId } },
-        }, check, active);
+        }, check, active, signal);
         return verify(row);
       });
     },
