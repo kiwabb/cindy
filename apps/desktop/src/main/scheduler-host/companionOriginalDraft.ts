@@ -3,10 +3,11 @@ import { projectCompanionAffect } from '../companion-state/affectTimeline.js';
 import { selectOriginalOutreach, type OriginalOutreach, type WishAttempt } from '../companion-state/originalOutreach.js';
 import { readPrivatePlanningSnapshot } from '../companion-state/privatePlanning.js';
 import { assertId, assertTime, type Scope } from '../companion-state/types.js';
+import { takeWishFallback, type WishFallbackCapability } from './companionWishReceipts.js';
 
 export type OriginalOutreachReceipt = Scope & { slotId: string } & (
   | { status: 'open' | 'claimed' }
-  | WishAttempt
+  | (WishAttempt & { attemptId: string })
 );
 
 type Selection = Omit<Parameters<typeof selectOriginalOutreach>[0], 'items' | 'recentSentiment' | 'wishAttempt'> & {
@@ -25,7 +26,7 @@ interface DraftAuthorization {
 
 interface PreparedDraft {
   candidate: OriginalOutreach;
-  afterWish?(): Promise<OriginalOutreach | null>;
+  afterWish?(capability: WishFallbackCapability): Promise<OriginalOutreach | null>;
 }
 
 /** Read-only preparation for the scheduler. Neither an open receipt nor a
@@ -67,19 +68,20 @@ export async function prepareOriginalCompanionDraft(
   if (candidate.kind !== 'wish') return { candidate };
 
   const wishId = candidate.id;
-  let checkedWish = false;
   return {
     candidate,
-    async afterWish() {
-      if (checkedWish) return null;
-      checkedWish = true;
+    async afterWish(capability) {
       const receipt = await readReceipt();
       if (receipt?.status !== 'confirmed-unsent' || receipt.wishId !== wishId) return null;
+      const { attemptId } = receipt;
+      const assertPublisherCurrent = takeWishFallback(capability, { ...scope, ownerRoot, slotId, wishId, attemptId });
+      if (!assertPublisherCurrent) return null;
       // Re-read the private data so a revoked or deleted item cannot become
       // a fallback draft. Keep the same slot clock and draws.
       const fallback = await select({ wishId, status: 'confirmed-unsent' });
       const latest = await readReceipt();
-      return latest?.status === 'confirmed-unsent' && latest.wishId === wishId ? fallback : null;
+      assertPublisherCurrent();
+      return latest?.status === 'confirmed-unsent' && latest.wishId === wishId && latest.attemptId === attemptId ? fallback : null;
     },
   };
 }

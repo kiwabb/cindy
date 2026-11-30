@@ -30,7 +30,7 @@ export function createStateStore(ownerRoot: string, scope: Scope, assertCurrent:
 
 /** Atomically store one private, versioned document alongside the existing state file. */
 export function createScopedStateFile<T extends Scope>(ownerRoot: string, scope: Scope,
-  variant: '' | '-planning' | '-affect', assertCurrent: () => void, lock: TransactionLock, codec: {
+  variant: '' | '-planning' | '-affect' | '-wish-outreach', assertCurrent: () => void, lock: TransactionLock, codec: {
     initial(scope: Scope): T;
     validate(value: unknown): void;
   }) {
