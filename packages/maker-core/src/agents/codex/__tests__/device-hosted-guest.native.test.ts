@@ -117,7 +117,7 @@ describe.skipIf(!binaryPath)('Codex device-hosted guest with a real app-server',
     await mkdir(path.join(root, 'task-codex-home'), { recursive: true });
     await new Promise((resolve) => setTimeout(resolve, 1_000));
 
-    const spawnContexts: Array<{ accountHostKey?: string; runtimeCodexHome?: string; deviceHostedGuestProviderId?: string }> = [];
+    const spawnContexts: Array<{ accountHostKey?: string; runtimeCodexHome?: string; deviceHostedGuestProviderId?: string; scheduledShellOnly?: boolean }> = [];
     const registeredRoutes: Array<{ threadId: string; text: string; smartSubagentRoutes?: unknown; subagentRoute?: unknown }> = [];
     const agent = new CodexAgent({
       binaryPath: binaryPath!,
@@ -216,6 +216,7 @@ describe.skipIf(!binaryPath)('Codex device-hosted guest with a real app-server',
       await handle.send({ type: 'user', content: 'hello' }, { throwOnStartFailure: true });
       await done;
       if (scheduled) {
+        expect(spawnContexts.some(ctx => ctx.scheduledShellOnly === true && !!ctx.accountHostKey)).toBe(shellOnly);
         const request = JSON.parse(bodies[0]!);
         const descriptions = request.tools.map(({ name, type, description }: { name?: string; type: string; description?: string }) =>
           ({ name: name ?? type, length: description ? Buffer.byteLength(description, 'utf8') : 0 }));

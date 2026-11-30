@@ -10718,3 +10718,30 @@ it.each(['openai-chat', 'anthropic-messages'].flatMap(wireProtocol =>
     await host.disposeCodexProxy();
   }
 });
+
+it('blocks a scheduled tool description on the scoped HTTP and WebSocket egress', async () => {
+  const host = await freshCodexProxyHost();
+  mockState.createAnthropicCompatProxy.mockResolvedValue({
+    url: 'http://127.0.0.1:43210',
+    dispose: vi.fn(async () => undefined),
+  });
+  await host.ensureCodexCustomContextProxyReady('scheduled-shell-test', 'oauth-bearer', [], undefined, undefined, true);
+  const scoped = mockState.createAnthropicCompatProxy.mock.calls[0]![0];
+  const body = { type: 'response.create', model: 'gpt-6.2-sol', tools: [{ name: 'exec', description: 'x'.repeat(1_048_577) }] };
+  const ctx = { method: 'POST', url: '/backend-api/codex/responses', headers: {}, reqId: 1 };
+  expect(scoped.transformRequest.at(-1).errorMode).toBe('reject-request');
+  expect(() => scoped.transformRequest.at(-1)(body, ctx)).toThrow('SCHEDULED_CODEX_TOOL_DESCRIPTION_TOO_LARGE');
+  const payload = Buffer.from(JSON.stringify(body));
+  const header = Buffer.alloc(14);
+  header[0] = 129; header[1] = 128 | 127; header.writeBigUInt64BE(BigInt(payload.length), 2);
+  const { outbound } = scoped.webSocketTransforms(ctx);
+  const onForwarded = vi.fn();
+  outbound.on('data', onForwarded);
+  const error = once(outbound, 'error');
+  outbound.end(Buffer.concat([header, payload]));
+  await expect(error).resolves.toEqual([expect.objectContaining({ message: 'SCHEDULED_CODEX_TOOL_DESCRIPTION_TOO_LARGE' })]);
+  expect(onForwarded).not.toHaveBeenCalled();
+  expect(mockState.logger.warn).toHaveBeenCalledWith(
+    'Scheduled Codex tool description rejected', { index: 0, name: 'exec', bytes: 1_048_577 },
+  );
+});

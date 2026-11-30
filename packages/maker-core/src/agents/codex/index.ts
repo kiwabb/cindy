@@ -2558,6 +2558,7 @@ export class CodexAgent extends BaseAgent {
       /** 受邀者任务的 app-server：值是分享给它的供应商(见 prepareCodexExtraSpawnConfig)。 */
       deviceHostedGuestProviderId?: string;
       deviceHostedGuestSessionId?: string;
+      scheduledShellOnly?: boolean;
       deviceHostedGuestModelIds?: readonly string[];
     } = {},
   ): Promise<AppServerHost> {
@@ -2793,6 +2794,7 @@ assertRouteCurrent();
         opts.localToolCatalog,
         opts.customContextProviderId,
         opts.nativeSubscriptionAccount,
+        opts.scheduledShellOnly,
       ).finally(() => {
         // 成功: this.hosts 已赋值, 后续走快路径; 失败: 清掉 promise 让下次调用能重试
         const current = this.hostPromises.get(key);
@@ -3056,6 +3058,7 @@ assertRouteCurrent();
     localToolCatalog?: string,
     customContextProviderId?: string | null,
     nativeSubscriptionAccount?: NativeSubscriptionAccount,
+    scheduledShellOnly?: boolean,
   ): Promise<AppServerHost> {
     const seq = (this.createHostSeqByKey.get(key) ?? 0) + 1;
     this.createHostSeqByKey.set(key, seq);
@@ -3188,6 +3191,7 @@ assertRouteCurrent();
               // 不改写本机用户任务共用的 proxy 状态。
               ...(key.startsWith('local-account:') || nativeSubscriptionAccount || key.startsWith(LOCAL_GUEST_HOST_PREFIX) || deviceHostedGuestProviderId || localToolCatalog
                 ? { accountHostKey: `${key}:${generation}` } : {}),
+              ...(scheduledShellOnly ? { accountHostKey: `${key}:${generation}`, scheduledShellOnly } : {}),
               credentialMode: spawnCredentialMode,
               ...(localAuthPolicy === 'isolated'
                 ? { localAuthPolicy, hostScopeKey: `${key}:${generation}` }
@@ -5365,7 +5369,8 @@ assertRouteCurrent();
       environmentIdentity: companionEnvironment?.identity,
       ...(guestCodexHome ? { guestSession: true } : {}),
     }) + (nativeSubscriptionAccount ? `:subscription:${nativeSubscriptionAccount.id}` : '')
-      + (localToolCatalog ? `:host-tools-only:${opts.model ?? ''}` : '');
+      + (localToolCatalog ? `:host-tools-only:${opts.model ?? ''}` : '')
+      + (scheduledShellOnly ? `:scheduled-shell:${sid}` : '');
     let currentHostKey = resolveSessionHostKey();
     let releaseHostBindingLease: (() => void) | null = null;
     const acquireHostBindingLeaseIfNeeded = (): void => {
@@ -5388,6 +5393,7 @@ assertRouteCurrent();
       return await this.getHost(opts.remoteHostId, credentialMode, {
         nativeSubscriptionAccount,
         ...(localToolCatalog ? {keyOverride:currentHostKey,localToolCatalog} : {}),
+        ...(scheduledShellOnly ? { keyOverride: currentHostKey, scheduledShellOnly } : {}),
         ...(companionEnvironment ? { keyOverride: currentHostKey } : {}),
         ...(accountProviderId ? { providerId: accountProviderId } : {}),
         ...(sessionSqliteHome ? { sqliteHome: sessionSqliteHome } : {}),
