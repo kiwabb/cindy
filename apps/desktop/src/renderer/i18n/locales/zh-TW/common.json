@@ -4106,6 +4106,7 @@
         "paymentUnlock": "付費解鎖",
         "enableModel": "啟用此模型",
         "capabilityGroupHint": "不會出現在對話模型選擇中；開關控制對應功能是否列出",
+        "subscriptionImageHint": "ChatGPT 訂閱登入只提供一個生圖入口，無法指定特定型號。要選 GPT Image 2.5、2.6 等特定型號，請在內建 OpenAI 連線中填入圖像 API 金鑰（依 API 用量計費）。",
         "accessWriteFailed": "停用設定未能儲存，請重試",
         "visibilityWriteFailed": "模型顯示設定未能儲存，請重試；如果仍然失敗，請重新啟動 Cindy。",
         "disabledGroup": "已停用",
@@ -10677,6 +10678,10 @@
       "confirmTitle": "仍有任務在執行中",
       "confirmBusyHint": "重啟會中斷執行中的任務",
       "confirmBusyActivities": "重啟會中斷{{activities}}。",
+      "relaunchBlocked": "沒有重啟：重啟會中斷{{activities}}。結束後再點「立即重啟」。",
+      "relaunchWhenIdle": "任務結束後自動重啟",
+      "relaunchWhenIdleWaiting": "任務結束後會自動重啟",
+      "relaunchWhenIdleCancel": "取消自動重啟",
       "activityJoiner": "、",
       "activityJoinerPair": "、",
       "activityJoinerLast": "、",
@@ -10691,7 +10696,9 @@
         "backgroundCommand": "背景命令",
         "scheduledTask": "定時任務",
         "generation": "生成任務",
-        "subtask": "子任務"
+        "subtask": "子任務",
+        "remoteOperation": "其他裝置發來的操作",
+        "unknown": "狀態無法確認的任務"
       },
       "confirmButton": "仍要重啟應用程式",
       "cancel": "取消",
@@ -10705,7 +10712,9 @@
       "manualButton": "下載安裝包",
       "manualAria": "下載 {{version}} 安裝包",
       "manualReasonSigning": "目前安裝的版本不是開發團隊簽署，無法自動更新。可以下載安裝檔手動安裝。",
-      "manualReasonFailed": "自動安裝準備失敗，已略過這個版本。可以下載安裝檔手動安裝。"
+      "manualReasonFailed": "自動安裝準備失敗，已略過這個版本。可以下載安裝檔手動安裝。",
+      "manualReasonExitTimeout": "舊版本沒能及時完全結束，自動安裝重試後仍未完成，已略過這個版本。可以下載安裝檔手動安裝。",
+      "manualReasonInstallFailed": "自動安裝在替換時沒有完成，已保留目前版本並略過這個版本。可以下載安裝檔手動安裝。"
     },
     "notice": {
       "title": "更新公告",

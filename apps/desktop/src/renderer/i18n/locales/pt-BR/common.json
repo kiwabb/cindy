@@ -4202,6 +4202,7 @@
         "paymentUnlock": "Pague para desbloquear",
         "enableModel": "Ativar este modelo",
         "capabilityGroupHint": "Não exibido no seletor de modelos da conversa. A opção controla a visibilidade no recurso correspondente.",
+        "subscriptionImageHint": "O login com assinatura do ChatGPT oferece uma única entrada de geração de imagens e não permite escolher um modelo específico. Para escolher modelos como GPT Image 2.5 ou 2.6, adicione uma chave de API de imagens à conexão integrada da OpenAI (cobrada pelo uso da API).",
         "accessWriteFailed": "Não foi possível salvar a alteração. Tente novamente.",
         "visibilityWriteFailed": "Não foi possível salvar a configuração de visibilidade do modelo. Tente novamente ou reinicie a Cindy se o problema persistir.",
         "disabledGroup": "Desativado",
@@ -10802,6 +10803,10 @@
       "confirmTitle": "Uma tarefa ainda está em execução",
       "confirmBusyHint": "Reiniciar irá interrompê-la",
       "confirmBusyActivities": "Reiniciar irá interromper {{activities}}.",
+      "relaunchBlocked": "Não reiniciou: isso interromperia {{activities}}. Escolha “Reiniciar” de novo quando terminar.",
+      "relaunchWhenIdle": "Reiniciar quando terminar",
+      "relaunchWhenIdleWaiting": "Vai reiniciar quando o trabalho em andamento terminar",
+      "relaunchWhenIdleCancel": "Não reiniciar automaticamente",
       "activityJoiner": ", ",
       "activityJoinerPair": " e ",
       "activityJoinerLast": " e ",
@@ -10816,7 +10821,9 @@
         "backgroundCommand": "um comando em segundo plano",
         "scheduledTask": "uma tarefa agendada",
         "generation": "uma geração",
-        "subtask": "uma subtarefa"
+        "subtask": "uma subtarefa",
+        "remoteOperation": "uma operação de outro dispositivo",
+        "unknown": "uma tarefa cujo estado não pôde ser confirmado"
       },
       "confirmButton": "Reiniciar app mesmo assim",
       "cancel": "Cancelar",
@@ -10830,7 +10837,9 @@
       "manualButton": "Baixar instalador",
       "manualAria": "Baixar o instalador da versão {{version}}",
       "manualReasonSigning": "Esta instalação não foi assinada pela sua equipe de desenvolvimento, então não pode ser atualizada automaticamente. Você pode baixar o instalador e instalar manualmente.",
-      "manualReasonFailed": "Não foi possível preparar a instalação automática, então esta versão foi ignorada. Você pode baixar o instalador e instalar manualmente."
+      "manualReasonFailed": "Não foi possível preparar a instalação automática, então esta versão foi ignorada. Você pode baixar o instalador e instalar manualmente.",
+      "manualReasonExitTimeout": "A versão anterior não terminou de fechar a tempo, mesmo após uma nova tentativa, então esta versão foi ignorada. Você pode baixar o instalador e instalar manualmente.",
+      "manualReasonInstallFailed": "A instalação automática não conseguiu concluir a substituição, então a versão atual foi mantida e esta versão foi ignorada. Você pode baixar o instalador e instalar manualmente."
     },
     "notice": {
       "title": "Novidades",

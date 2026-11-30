@@ -44,7 +44,9 @@ const updateStatus = vi.hoisted(() => ({
     displayVersion?: string;
     errorCode: string | null;
     downloadUrl?: string;
-    manualReason?: 'storage' | 'signing' | 'failed';
+    manualReason?: 'storage' | 'signing' | 'failed' | 'exit' | 'install';
+    relaunchBlock?: { id: number; categories: Array<'conversation' | 'remote-operation' | 'unknown'> } | null;
+    relaunchWhenIdle?: boolean;
   },
 }));
 
@@ -56,9 +58,10 @@ vi.mock('@/components/ui/tooltip', () => ({
   Tip: ({ children }: { children: React.ReactNode }) => children,
 }));
 
-const { anyActivityBlockingRelaunch, relaunchToUpdate, openExternal } = vi.hoisted(() => ({
+const { anyActivityBlockingRelaunch, relaunchToUpdate, relaunchToUpdateWhenIdle, openExternal } = vi.hoisted(() => ({
   anyActivityBlockingRelaunch: vi.fn<() => Promise<boolean>>(),
   relaunchToUpdate: vi.fn(),
+  relaunchToUpdateWhenIdle: vi.fn<(request: unknown) => Promise<{ waiting: boolean }>>(),
   openExternal: vi.fn(),
 }));
 
@@ -77,6 +80,8 @@ beforeEach(() => {
   resetUpdateBannerDismissStoreForTests();
   anyActivityBlockingRelaunch.mockReset();
   relaunchToUpdate.mockReset();
+  relaunchToUpdateWhenIdle.mockReset();
+  relaunchToUpdateWhenIdle.mockResolvedValue({ waiting: true });
   openExternal.mockReset();
   updateStatus.current = { status: 'ready', version: '1.2.3', errorCode: null };
   Object.defineProperty(window, 'electronAPI', {
@@ -84,6 +89,7 @@ beforeEach(() => {
     value: {
       anyActivityBlockingRelaunch,
       relaunchToUpdate,
+      relaunchToUpdateWhenIdle,
       openExternal,
       clientEndpoints: { websiteUrl: 'https://cindy.ai' },
     } as unknown as Window['electronAPI'],
@@ -158,6 +164,46 @@ describe('UpdateBanner busy defer', () => {
 
     expect(await screen.findByRole('button', { name: EXPANDED })).toBeTruthy();
     expect(getUpdateBannerDismissState().reason).toBeNull();
+  });
+
+  // 2026-11-26 (personal Mac): a refused restart used to leave the banner unchanged, so the click looked dead.
+  it('says why main refused the restart, and hides that notice once the user clicks again', async () => {
+    anyActivityBlockingRelaunch.mockResolvedValue(false);
+    updateStatus.current = { status: 'ready', version: '1.2.3', errorCode: null,
+      relaunchBlock: { id: 1, categories: ['remote-operation'] } };
+    render(<UpdateBanner isCollapsed={false} />);
+
+    const notice = await screen.findByRole('status');
+    expect(notice.textContent).toBe('update.banner.relaunchBlocked');
+    fireEvent.click(screen.getByRole('button', { name: EXPANDED }));
+    await waitFor(() => expect(screen.queryByRole('status')).toBeNull());
+    await waitFor(() => expect(relaunchToUpdate).toHaveBeenCalledOnce());
+  });
+
+  // 2026-11-17 (personal build): the only answer to a refusal was clicking "restart" again until the work ended.
+  it('offers to restart once the work ends after a refusal, then shows the wait and lets the user cancel it', async () => {
+    updateStatus.current = { status: 'ready', version: '1.2.3', errorCode: null,
+      relaunchBlock: { id: 1, categories: ['conversation'] } };
+    const { rerender } = render(<UpdateBanner isCollapsed={false} />);
+
+    fireEvent.click(await screen.findByRole('button', { name: 'update.banner.relaunchWhenIdle' }));
+    await waitFor(() => expect(relaunchToUpdateWhenIdle).toHaveBeenCalledWith({ theme: expect.stringMatching(/^(light|dark)$/) }));
+
+    // Main answers with a ready push that carries the wait (and no refusal).
+    updateStatus.current = { status: 'ready', version: '1.2.3', errorCode: null, relaunchWhenIdle: true };
+    rerender(<UpdateBanner isCollapsed={false} />);
+    expect((await screen.findByRole('status')).textContent).toBe('update.banner.relaunchWhenIdleWaiting');
+    expect(screen.queryByRole('button', { name: 'update.banner.relaunchWhenIdle' })).toBeNull();
+
+    fireEvent.click(screen.getByRole('button', { name: 'update.banner.relaunchWhenIdleCancel' }));
+    await waitFor(() => expect(relaunchToUpdateWhenIdle).toHaveBeenLastCalledWith({ cancel: true }));
+    expect(relaunchToUpdate).not.toHaveBeenCalled();
+  });
+
+  it('does not offer the wait when nothing refused the restart', async () => {
+    render(<UpdateBanner isCollapsed={false} />);
+    await screen.findByRole('button', { name: EXPANDED });
+    expect(screen.queryByRole('button', { name: 'update.banner.relaunchWhenIdle' })).toBeNull();
   });
 
   it('hides the expanded banner when main reports live activity', async () => {
@@ -389,12 +435,16 @@ describe('update banner for a release that needs a manual install', () => {
   it.each([
     ['signing', 'update.banner.manualReasonSigning'],
     ['failed', 'update.banner.manualReasonFailed'],
+    // 2026-11-25: an old app that did not quit in time before the exchange was shown as "preparation failed".
+    ['exit', 'update.banner.manualReasonExitTimeout'],
+    ['install', 'update.banner.manualReasonInstallFailed'],
     ['storage', null],
   ] as const)('explains a %s manual install', (manualReason, key) => {
     updateStatus.current = { ...manual('personal-r1'), manualReason };
     render(<UpdateBanner isCollapsed={false} />);
     expect(screen.getByText('update.banner.manualTitle')).toBeTruthy();
-    for (const reason of ['update.banner.manualReasonSigning', 'update.banner.manualReasonFailed']) {
+    for (const reason of ['update.banner.manualReasonSigning', 'update.banner.manualReasonFailed',
+      'update.banner.manualReasonExitTimeout', 'update.banner.manualReasonInstallFailed']) {
       expect(Boolean(screen.queryByText(reason))).toBe(reason === key);
     }
   });
