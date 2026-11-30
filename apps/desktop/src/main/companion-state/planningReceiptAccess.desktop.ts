@@ -157,12 +157,17 @@ export async function bindPlanningResult(owner: ReceiptOwner, input: {
   const [result] = await db.select().from(messages).where(and(eq(messages.sessionId, input.sessionId),
     eq(messages.clientId, input.resultClientId), eq(messages.toolUseId, input.toolUseId),
     eq(messages.role, 'tool_result'), isNull(messages.rewindAt))).limit(1);
-  if (!result || readPlanningOperationId(messageToCamel(result).content) !== input.operationId) return;
+  if (!result) return;
+  const stored = messageToCamel(result);
+  if (readPlanningOperationId(stored.content) !== input.operationId) return;
   const uses = await db.select().from(messages).where(and(eq(messages.sessionId, input.sessionId),
     eq(messages.toolUseId, input.toolUseId), eq(messages.role, 'tool_use'), isNull(messages.rewindAt))).limit(2);
   if (uses.length !== 1) return;
   const tool = messageToCamel(uses[0]);
   if (!isPlanningUse(tool) || (parseMessageToolUse(tool).input as { action?: unknown } | null)?.action !== 'write') return;
+  const operation = await store.get(input.operationId);
+  if (!operation || stored.agentMeta?.replyToClientId !== operation.userMessageId
+    || tool.agentMeta?.replyToClientId !== operation.userMessageId) return;
   owner.current();
   const clientId = uses[0].clientId;
   return await store.bind(input.operationId, input, clientId) ? clientId : undefined;

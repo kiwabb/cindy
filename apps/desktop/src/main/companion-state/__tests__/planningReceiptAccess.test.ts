@@ -6,7 +6,7 @@ import { createPlanningReceiptStore } from '../privatePlanning.js';
 import { bindPlanningResult, capturePlanningReceiptOwner, isPlanningReceiptEvidence, noteLivePlanningReceipt, projectPlanningReceipts, readPlanningOperationId } from '../planningReceiptAccess.desktop.js';
 import { messageToCamel } from '../../localDb/mapper.js';
 
-const fixture = vi.hoisted(() => ({ root: '', owner: 'owner', canonical: true, result: null as unknown, use: null as unknown }));
+const fixture = vi.hoisted(() => ({ root: '', owner: 'owner', canonical: true, result: null as unknown, extraResult: null as unknown, use: null as unknown, extraUse: null as unknown }));
 vi.mock('../../appSessionState.js', () => ({
   activeOwnerScopeKey: () => fixture.owner,
   getActiveAppSession: () => ({ dataOwnerId: fixture.owner }),
@@ -18,7 +18,7 @@ vi.mock('../../localDb/client/current.js', () => {
     const chain = {
       from: () => chain, innerJoin: () => chain, where: () => chain,
       limit: async (n: number) => fields ? fixture.canonical ? [{ botId: 'bot' }] : []
-        : n === 2 ? (fixture.use ? [fixture.use] : []) : (fixture.result ? [fixture.result] : []),
+        : n === 2 ? [fixture.use, fixture.extraUse].filter(Boolean) : [fixture.result, n === 201 && fixture.extraResult].filter(Boolean),
     };
     return chain;
   } } };
@@ -29,6 +29,8 @@ it.each(['legacy string', 'structured JSON'] as const)('recovers the issued owne
   fixture.owner = 'owner';
   fixture.result = null;
   fixture.use = null;
+  fixture.extraResult = null;
+  fixture.extraUse = null;
   fixture.root = await realpath(await mkdtemp(path.join(tmpdir(), 'companion-planning-receipt-fixture-')));
   const owner = capturePlanningReceiptOwner();
   const store = createPlanningReceiptStore(fixture.root, { ownerId: 'owner', botId: 'bot' }, owner.current);
@@ -70,6 +72,23 @@ it.each(['legacy string', 'structured JSON'] as const)('recovers the issued owne
     expect(await bindPlanningResult(owner, link)).toBeUndefined();
     fixture.use = use;
     expect(await bindPlanningResult(owner, { ...link, generation: 2 })).toBeUndefined();
+    const anotherId = 'eda788fe-365a-4df7-8a9d-ab6615f930c0';
+    fixture.result = { ...result, content: storedValue.replace(receipt, anotherId) };
+    expect(await bindPlanningResult(owner, link)).toBeUndefined();
+    expect(await displayClaim()).not.toHaveProperty('companionPlanningReceipt');
+    fixture.result = { ...result, agentMeta: JSON.stringify({ replyToClientId: 'another-user-message' }) };
+    expect(await bindPlanningResult(owner, link)).toBeUndefined();
+    expect(await displayClaim()).not.toHaveProperty('companionPlanningReceipt');
+    fixture.result = result;
+    fixture.use = { ...use, agentMeta: JSON.stringify({ replyToClientId: 'another-user-message' }) };
+    expect(await bindPlanningResult(owner, link)).toBeUndefined();
+    fixture.use = use;
+    fixture.extraUse = { ...use, clientId: 'duplicate-tool' };
+    expect(await bindPlanningResult(owner, link)).toBeUndefined();
+    fixture.extraUse = null;
+    fixture.extraResult = { ...result, clientId: 'duplicate-result' };
+    expect(await displayClaim()).not.toHaveProperty('companionPlanningReceipt');
+    fixture.extraResult = null;
     // Reload in the gap between committed outcome and any live binding/broadcast.
     expect((await display())[0].agentMeta).toMatchObject({ companionPlanningReceipt: 'conflict', companionMedia });
     expect(await bindPlanningResult(owner, link)).toBe('use-client');
