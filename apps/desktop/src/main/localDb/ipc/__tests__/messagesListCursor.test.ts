@@ -95,10 +95,15 @@ vi.mock('../../../cindy-media/ledger', () => ({
 vi.mock('../../../cindy-media/chatAttachments', () => ({
   commitMessageMediaRefs: vi.fn(async () => undefined),
 }));
-vi.mock('../../client/current', () => ({
-  getDbClient: () => ({ drizzle: h.db, query: h.query, tx: h.tx }),
-  getCurrentDbClientSnapshot: () => ({ client: { drizzle: h.db, query: h.query, tx: h.tx }, clientEpoch: 1 }),
-}));
+vi.mock('../../client/current', () => {
+  let client: { drizzle: typeof h.db; query: typeof h.query; tx: typeof h.tx } | undefined;
+  const getDbClient = () => {
+    // A native client keeps its identity until the backing database changes.
+    if (!client || client.drizzle !== h.db) client = { drizzle: h.db, query: h.query, tx: h.tx };
+    return client;
+  };
+  return { getDbClient, getCurrentDbClientSnapshot: () => ({ client: getDbClient(), clientEpoch: 1 }) };
+});
 
 import {
   findParkedEngineSession,
