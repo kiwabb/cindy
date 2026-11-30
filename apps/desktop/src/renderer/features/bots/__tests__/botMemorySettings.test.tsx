@@ -341,7 +341,7 @@ function installPrivateFixture() {
   update:vi.fn(async(input:any)=>{value={...value!,title:input.title,body:input.body,updatedAt:'private-v2'};return wrap(value)}),
   delete:vi.fn(async(_input?:unknown)=>{value=null;return {source:'bot-private' as const,botId:'bot-1',deleted:true as const}}),
  };
- Object.assign(window.electronAPI.localDb.bots,{privateFacts:privateApi,memoryPreview:{get:vi.fn(async()=>({botId:'bot-1',enabled:false,revision:'none',model:'fixture',available:true,reason:null})),set:vi.fn()}});return privateApi;
+ Object.assign(window.electronAPI.localDb.bots,{privateFacts:privateApi,companionDocuments:{list:vi.fn(async()=>[])},memoryPreview:{get:vi.fn(async()=>({botId:'bot-1',enabled:false,revision:'none',model:'fixture',available:true,reason:null})),set:vi.fn()}});return privateApi;
 }
 async function showPrivate(){fireEvent.click(screen.getByRole('button',{name:'bots.memory.sourcePrivate'}));await screen.findByRole('button',{name:/Private fixture/});}
 describe('explicit private memory source UI fixtures',()=>{
@@ -411,4 +411,35 @@ it('private detail reports isolation failure without exposing raw server text',a
  privateApi.read.mockRejectedValueOnce(new Error('COMPANION_PRIVATE_STORE_REQUIRED'));
  fireEvent.click(screen.getByRole('button',{name:/Private fixture/}));
  expect((await screen.findByRole('alert')).textContent).toContain('bots.memory.privateIsolationFailed');
+});
+
+it('shows documents only in the local private memory view and clears them while the preference changes', async () => {
+  installPrivateFixture();
+  const list = vi.mocked(window.electronAPI.localDb.bots.companionDocuments.list);
+  list.mockResolvedValueOnce([{ documentId: 'managed', filename: 'private-note.md', version: 1 }]);
+  list.mockRejectedValueOnce(createIpcError('PERMISSION_DENIED', 'no active connection'));
+  const preview = window.electronAPI.localDb.bots.memoryPreview;
+  vi.mocked(preview.get).mockResolvedValueOnce({
+    botId: 'bot-1', enabled: true, revision: 'v1', model: 'fixture', available: true, reason: null,
+  });
+  let settle!: (result: Awaited<ReturnType<typeof preview.set>>) => void;
+  vi.mocked(preview.set).mockImplementationOnce(() => new Promise(resolve => { settle = resolve; }));
+
+  renderMemory();
+  await screen.findByRole('button', { name: /说结论前核实/ });
+  expect(list).not.toHaveBeenCalled();
+  await showPrivate();
+  await screen.findByText('private-note.md');
+  expect(preview.set).not.toHaveBeenCalled();
+  fireEvent.click(screen.getByRole('switch', { name: 'bots.memory.previewLabel' }));
+  await waitFor(() => expect(preview.set).toHaveBeenCalledOnce());
+  expect(screen.queryByText('private-note.md')).toBeNull();
+  await act(async () => settle({
+    botId: 'bot-1', enabled: false, revision: 'v2', model: 'fixture', available: true, reason: null,
+  }));
+  await screen.findByText('bots.documents.unavailable');
+  expect(screen.queryByText('bots.documents.empty')).toBeNull();
+  fireEvent.click(screen.getByRole('button', { name: 'bots.memory.sourceDefault' }));
+  await screen.findByRole('button', { name: /说结论前核实/ });
+  expect(screen.queryByRole('region', { name: 'bots.documents.title' })).toBeNull();
 });

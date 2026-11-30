@@ -1,3 +1,4 @@
+import { BotDocumentSettings } from './BotDocumentSettings';
 import { MemoryPreviewControl } from './MemoryPreviewControl';
 import { getDataOwnerGeneration, isDataOwnerGenerationCurrent, subscribeDataOwnerGeneration } from '@/contexts/dataOwnerGeneration';
 import type { BotSettingsTarget } from './botSettingsTarget';
@@ -117,6 +118,7 @@ function ScopedBotMemorySettings({
   const target = useBotSettingsTarget();
   const [source, setSource] = useState<'default' | 'private'>('default');
   const [switching, setSwitching] = useState(false);
+  const [previewChanging, setPreviewChanging] = useState(false);
   const mounted = useRef(true);
   useEffect(() => { mounted.current = true; return () => { mounted.current = false; }; }, []);
   const scopeRef = useRef<object | null>(null);
@@ -215,7 +217,7 @@ function ScopedBotMemorySettings({
     try {
       if (!(await (editorRef.current?.flush() ?? Promise.resolve(true)))) return;
       scope.assertCurrent();
-      setDetail(null); setView({kind:'list'}); setSource(next);
+      setDetail(null); setView({kind:'list'}); setPreviewChanging(false); setSource(next);
     } catch { /* A changed owner or closed view cannot navigate or save another scope. */ }
     finally { if (mounted.current) setSwitching(false); }
   };
@@ -225,7 +227,11 @@ function ScopedBotMemorySettings({
         <Button variant="secondary" size="sm" aria-pressed={source === 'default'} disabled={switching} onClick={() => void changeSource('default')}>{t('bots.memory.sourceDefault')}</Button>
         <Button variant="secondary" size="sm" aria-pressed={source === 'private'} disabled={switching} onClick={() => void changeSource('private')}>{t('bots.memory.sourcePrivate')}</Button>
       </div> : null}
-      {source === 'private' ? <><p className="text-12 text-[var(--text-secondary)]">{t('bots.memory.privateHint')}</p><MemoryPreviewControl botId={botId} assertCurrent={scope.assertCurrent} /></> : null}
+      {source === 'private' ? <>
+        <p className="text-12 text-[var(--text-secondary)]">{t('bots.memory.privateHint')}</p>
+        <MemoryPreviewControl botId={botId} assertCurrent={scope.assertCurrent} onChanging={setPreviewChanging} />
+        {!previewChanging && <BotDocumentSettings botId={botId} assertCurrent={scope.assertCurrent} />}
+      </> : null}
       <div key={source}>{renderView()}</div>
     </div>
   </MemoryScopeContext.Provider>;

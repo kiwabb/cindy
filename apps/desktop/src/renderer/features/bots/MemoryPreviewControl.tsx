@@ -6,9 +6,11 @@ import { useBotTranslation } from './botPronounContext';
 export function MemoryPreviewControl({
   botId,
   assertCurrent,
+  onChanging,
 }: {
   botId: string;
   assertCurrent(): void;
+  onChanging?(changing: boolean): void;
 }) {
   const { t } = useBotTranslation();
   const [value, setValue] = useState<
@@ -39,6 +41,7 @@ export function MemoryPreviewControl({
     setFailed(false);
     try {
       assertCurrent();
+      onChanging?.(true);
       const result = await window.electronAPI.localDb.bots.memoryPreview.set({
         botId,
         enabled,
@@ -58,6 +61,7 @@ export function MemoryPreviewControl({
       try {
         assertCurrent();
         setBusy(false);
+        onChanging?.(false);
       } catch {
         /* Closed view. */
       }
