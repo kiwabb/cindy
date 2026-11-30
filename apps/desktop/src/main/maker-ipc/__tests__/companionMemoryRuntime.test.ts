@@ -101,6 +101,7 @@ it('keeps the selected local analysis and private store when the chat switches t
   await f.runtime.activate({ ...f.selection, route });
   f.moveToPi();
   await f.runtime.ensure(f.selection.sessionId);
+  expect(f.runtime.captureDocumentAuthorization(f.selection.ownerId, f.selection.botId, f.selection.sessionId)).toBeDefined();
   expect(f.store.mock.calls).toEqual([['bot-fixture'], ['bot-fixture']]);
   expect(f.queues[0].dispose).toHaveBeenCalledOnce();
   expect(f.createFactMemory).toHaveBeenLastCalledWith(expect.objectContaining({

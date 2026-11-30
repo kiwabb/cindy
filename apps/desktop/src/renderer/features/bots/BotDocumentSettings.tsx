@@ -126,10 +126,13 @@ function ScopedDocuments({ botId, assertCurrent }: Props) {
       const review = await action.api.import(replace ? { botId, replace } : { botId });
       if (review.status === 'canceled') return;
 
-      let approved = false;
+      const decision = { botId, reviewId: review.reviewId };
+      const cancel = () => { void action.api.finishImport({ ...decision, approved: false }).catch(() => {}); };
+      if (action.signal.aborted) { cancel(); return; }
+      action.signal.addEventListener('abort', cancel, { once: true });
       try {
         action.check();
-        approved = await confirm({
+        const approved = await confirm({
           title: review.filename,
           description: t('bots.documents.review'),
           content: <pre className="max-h-72 overflow-auto whitespace-pre-wrap break-words text-start text-12">{review.text}</pre>,
@@ -137,18 +140,20 @@ function ScopedDocuments({ botId, assertCurrent }: Props) {
           contentSelectable: true,
         }, action.signal);
         action.check();
+        const result = await action.api.finishImport({ ...decision, approved });
+        action.check();
+        if (!approved || result.status === 'canceled') return;
+        if (result.status === 'review-expired') {
+          setFeedback({ key: 'reviewExpired', error: true });
+          return;
+        }
+        await refreshAfterChange(action, { key: result.status === 'stale' ? 'stale' : previous ? 'replaced' : 'imported' });
       } catch (error) {
-        await action.api.finishImport({ botId, reviewId: review.reviewId, approved: false }).catch(() => {});
+        if (!action.signal.aborted) cancel();
         throw error;
+      } finally {
+        action.signal.removeEventListener('abort', cancel);
       }
-      const result = await action.api.finishImport({ botId, reviewId: review.reviewId, approved });
-      action.check();
-      if (!approved || result.status === 'canceled') return;
-      if (result.status === 'review-expired') {
-        setFeedback({ key: 'reviewExpired', error: true });
-        return;
-      }
-      await refreshAfterChange(action, { key: result.status === 'stale' ? 'stale' : previous ? 'replaced' : 'imported' });
     });
   }
 

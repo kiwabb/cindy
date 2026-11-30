@@ -23,7 +23,7 @@ import { startCompanionCloud } from '../../../companion-cloud/runtime';
 import { fakeApi, memoryState } from '../../../companion-cloud/__tests__/fakes';
 import { clearSessionPersistState, noteSessionAgentKind, getAssistantSamplingRuntimeId } from '../../../messagePersistBroadcaster.desktop';
 import { join, resolve } from 'node:path';
-import { existsSync, mkdirSync, promises as fsPromises, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, promises as fsPromises, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 
 import { drizzle } from 'drizzle-orm/better-sqlite3';
 import { afterAll, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -5795,7 +5795,7 @@ it('rejects a roster read before DbClient publication instead of reporting no bu
 
 /** Real SQLite fixture and production registered document handlers. The window and grant are controlled. */
 describe('registered companion document review', () => {
-  it.each(['hidden', 'unlinked', 'unchanged'] as const)('fences publication after confirmation when canonical state is %s', async state => {
+  it.each(['hidden', 'unlinked', 'unchanged', 'expired', 'expire-in-flight', 'cancel-in-flight'] as const)('fences publication after confirmation when canonical state is %s', async state => {
     const before = appSessionState.getActiveAppSession();
     const session = vi.spyOn(appSessionState, 'getActiveAppSession').mockReturnValue({ ...before, dataOwnerId: 'owner-a' });
     const frame = {};
@@ -5814,7 +5814,8 @@ describe('registered companion document review', () => {
       botId: 'bot-1', expectedCanonicalSessionId: null, expectedProfileVersion: 1,
     });
     setCompanionDocumentAuthorization((owner, bot, id) => owner === 'owner-a' && bot === 'bot-1' && id === canonical.canonicalSessionId
-      ? { authorizationEpoch: 'test-epoch', assertCurrent() {} } : undefined);
+      ? { authorizationEpoch: 'test-epoch', assertCurrent: () => onGrantCheck() } : undefined);
+    let onGrantCheck = () => {};
     const request = { botId: 'bot-1' };
     const importChannel = 'local-db:bots:documents:import';
     const finishChannel = 'local-db:bots:documents:finish-import';
@@ -5834,6 +5835,39 @@ describe('registered companion document review', () => {
       if (state === 'unchanged') {
         await expect(invoke(finishChannel, approved, event)).resolves.toMatchObject({ status: 'imported' });
         await expect(invoke('local-db:bots:documents:list', request, event)).resolves.toMatchObject([{ filename: 'test-doc.txt' }]);
+      } else if (state === 'expired') {
+        const now = vi.spyOn(Date, 'now').mockReturnValue(Date.now() + 301_000);
+        try {
+          await expect(invoke(finishChannel, approved, event)).resolves.toEqual({ status: 'review-expired' });
+          expect(existsSync(join(root, 'companion-state'))).toBe(false);
+        } finally { now.mockRestore(); }
+      } else if (state === 'expire-in-flight') {
+        const directory = join(root, 'companion-state');
+        const deadline = Date.now() + 301_000;
+        let restoreClock: (() => void) | undefined;
+        let checksWhileStaged = 0;
+        onGrantCheck = () => {
+          if (!existsSync(directory) || !readdirSync(directory).some(file => file.endsWith('.tmp'))) return;
+          // The first two checks bracket canonical SQL. The next is the synchronous publish guard.
+          if (++checksWhileStaged !== 3) return;
+          const clock = vi.spyOn(Date, 'now').mockReturnValueOnce(deadline);
+          restoreClock = () => clock.mockRestore();
+        };
+        try {
+          await expect(invoke(finishChannel, approved, event)).resolves.toEqual({ status: 'review-expired' });
+          expect(restoreClock).toBeDefined();
+          expect(readdirSync(directory)).toEqual([]);
+        } finally { restoreClock?.(); }
+      } else if (state === 'cancel-in-flight') {
+        const directory = join(root, 'companion-state');
+        let cancel: Promise<unknown> | undefined;
+        onGrantCheck = () => {
+          if (!cancel && existsSync(directory) && readdirSync(directory).some(file => file.endsWith('.tmp')))
+            cancel = invoke(finishChannel, { ...approved, approved: false }, event);
+        };
+        await expect(invoke(finishChannel, approved, event)).resolves.toEqual({ status: 'canceled' });
+        await expect(cancel).resolves.toEqual({ status: 'canceled' });
+        expect(readdirSync(directory)).toEqual([]);
       } else {
         await expect(invoke(finishChannel, approved, event)).rejects.toMatchObject({ code: 'PERMISSION_DENIED' });
         expect(existsSync(join(root, 'companion-state'))).toBe(false);

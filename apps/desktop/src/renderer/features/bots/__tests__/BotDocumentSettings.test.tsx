@@ -206,3 +206,22 @@ it('does not approve a selected snapshot until the owner confirms the displayed 
   expect(ports.finishImport).toHaveBeenCalledWith({ botId: 'one', reviewId: 'preview-id', approved: false });
   expect(ports.list).toHaveBeenCalledTimes(1);
 });
+
+it('revokes a confirmed preview still being saved when the partner changes', async () => {
+  const ports = api();
+  ports.import.mockResolvedValue({ status: 'review', reviewId: 'old-review', filename: 'fixture.txt', text: 'old material' });
+  let settle!: (value: Awaited<ReturnType<CompanionDocumentBridge['finishImport']>>) => void;
+  ports.finishImport.mockImplementation(({ approved }) => approved
+    ? new Promise(resolve => { settle = resolve; })
+    : Promise.resolve({ status: 'canceled' }));
+  const view = render(<BotDocumentSettings botId="one" assertCurrent={current} />);
+  await screen.findByText(label('empty'));
+  fireEvent.click(button('import'));
+  await waitFor(() => expect(ports.finishImport).toHaveBeenCalledWith({ botId: 'one', reviewId: 'old-review', approved: true }));
+  view.rerender(<BotDocumentSettings botId="two" assertCurrent={current} />);
+  await waitFor(() => expect(ports.finishImport).toHaveBeenCalledWith({ botId: 'one', reviewId: 'old-review', approved: false }));
+  await act(async () => settle({ status: 'canceled' }));
+  await screen.findByText(label('empty'));
+  expect(ports.finishImport).toHaveBeenCalledTimes(2);
+  expect(screen.queryByText('old material')).toBeNull();
+});

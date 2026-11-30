@@ -13,6 +13,12 @@ import { createCompanionDocumentHost, parseDocumentReview, readSelectedDocument,
 
 const DOCUMENT_REVIEW_TTL_MS = 5 * 60 * 1000;
 
+class DocumentReviewEnded extends Error {
+  constructor(readonly status: 'canceled' | 'review-expired') {
+    super(status);
+  }
+}
+
 type Authorization = { authorizationEpoch: string; assertCurrent(): void };
 type CapturePrivateAuthorization = (ownerId: string, botId: string, sessionId: string) => Authorization | undefined;
 let capturePrivateAuthorization: CapturePrivateAuthorization = () => undefined;
@@ -26,7 +32,7 @@ export function registerCompanionDocumentIpc(captureOwner: () => { userDataDir: 
   const picking = new Set<number>();
   const reviews = new Map<number, {
     id: string; frame: IpcMainInvokeEvent['senderFrame']; prepared: PreparedDocumentImport;
-    timer: NodeJS.Timeout; expiresAt: number; detach(): void;
+    timer: NodeJS.Timeout; expiresAt: number; publishing: boolean; detach(): void;
   }>();
   function clearReview(senderId: number) {
     const review = reviews.get(senderId);
@@ -122,7 +128,7 @@ export function registerCompanionDocumentIpc(captureOwner: () => { userDataDir: 
       const timer = setTimeout(remove, DOCUMENT_REVIEW_TTL_MS);
       timer.unref();
       event.sender.once('destroyed', remove);
-      reviews.set(senderId, { id: reviewId, frame: event.senderFrame, prepared, timer, expiresAt,
+      reviews.set(senderId, { id: reviewId, frame: event.senderFrame, prepared, timer, expiresAt, publishing: false,
         detach: () => event.sender.removeListener('destroyed', remove) });
       return { status: 'review' as const, reviewId, ...prepared.preview };
     } finally {
@@ -137,9 +143,24 @@ export function registerCompanionDocumentIpc(captureOwner: () => { userDataDir: 
     const review = reviews.get(senderId);
     if (!review || review.id !== request.reviewId || review.frame !== event.senderFrame
       || review.prepared.botId !== request.botId) return { status: 'review-expired' as const };
-    clearReview(senderId);
-    if (Date.now() >= review.expiresAt) return { status: 'review-expired' as const };
-    return request.approved ? review.prepared.publish() : { status: 'canceled' as const };
+    if (Date.now() >= review.expiresAt || !request.approved) {
+      clearReview(senderId);
+      return { status: request.approved ? 'review-expired' as const : 'canceled' as const };
+    }
+    if (review.publishing) return { status: 'review-expired' as const };
+    review.publishing = true;
+    const assertReviewCurrent = () => {
+      if (Date.now() >= review.expiresAt) throw new DocumentReviewEnded('review-expired');
+      if (reviews.get(senderId) !== review) throw new DocumentReviewEnded('canceled');
+    };
+    try {
+      return await review.prepared.publish(assertReviewCurrent);
+    } catch (error) {
+      if (error instanceof DocumentReviewEnded) return { status: error.status };
+      throw error;
+    } finally {
+      if (reviews.get(senderId) === review) clearReview(senderId);
+    }
   }
 
   for (const key of Object.keys(COMPANION_DOCUMENT_CHANNELS) as (keyof typeof COMPANION_DOCUMENT_CHANNELS)[]) {

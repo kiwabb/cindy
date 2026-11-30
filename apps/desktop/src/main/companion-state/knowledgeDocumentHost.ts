@@ -1,8 +1,8 @@
-import { realpath } from 'node:fs/promises';
+import { lstat, realpath } from 'node:fs/promises';
 import path from 'node:path';
 import { z } from 'zod';
 import type { CompanionDocumentBridge, CompanionDocumentCitation, CompanionDocumentImport } from '../../shared/companionDocuments.js';
-import { readBoundedFileNoFollow } from '../utils/readBoundedFile.js';
+import { readBoundedFileNoFollowWithStat } from '../utils/readBoundedFile.js';
 import { throwIpcError } from '../utils/ipcValidate.js';
 import { isSupportedDocumentText } from './knowledgeDocuments.js';
 import { createCompanionDocumentStore } from './knowledgeDocumentStore.js';
@@ -13,17 +13,22 @@ export async function readSelectedDocument(selectedPath: string) {
   const selected = path.normalize(selectedPath);
   const canonical = await realpath(selected);
   if (path.relative(selected, canonical) !== '') return null;
-  const bytes = await readBoundedFileNoFollow(selected, MAX_COMPANION_DOCUMENT_BYTES, {
+  const opened = await readBoundedFileNoFollowWithStat(selected, MAX_COMPANION_DOCUMENT_BYTES, {
     containWithin: path.dirname(canonical), nonBlocking: true, rejectHardLinks: true, verifyContentStability: true,
   });
-  return path.relative(selected, await realpath(selected)) === '' ? bytes : null;
+  if (!opened || path.relative(selected, await realpath(selected)) !== '') return null;
+  const current = await lstat(selected, { bigint: true });
+  // The stable open handle can outlive a same-name replacement on disk.
+  if (!current.isFile() || current.nlink !== 1n || current.dev !== opened.stat.dev || current.ino !== opened.stat.ino)
+    return null;
+  return opened.bytes;
 }
 
 export interface PreparedDocumentImport {
   botId: string;
   preview: Readonly<{ filename: string; text: string }>;
   assertCurrent(): void;
-  publish(): Promise<CompanionDocumentImport>;
+  publish(assertReviewCurrent?: () => void): Promise<CompanionDocumentImport>;
 }
 
 const target = { botId: z.string().regex(/^[a-zA-Z0-9_-]{1,128}$/) };
@@ -72,7 +77,7 @@ export function createCompanionDocumentHost(deps: {
   return {
     async prepareImport(raw, choose) {
       const request = parse(schemas.import, raw);
-      const { owner, scope, store } = await access(request.botId);
+      const { owner, scope } = await access(request.botId);
       const selected = await choose();
       owner.assertCurrent();
       if (selected === null) return;
@@ -92,9 +97,16 @@ export function createCompanionDocumentHost(deps: {
       await owner.assertAuthorized();
       owner.assertCurrent();
       const preview = Object.freeze({ filename, text });
-      return { botId: scope.botId, preview, assertCurrent: owner.assertCurrent, async publish() {
+      return { botId: scope.botId, preview, assertCurrent: owner.assertCurrent, async publish(assertReviewCurrent) {
+        const assertCurrent = () => {
+          owner.assertCurrent();
+          assertReviewCurrent?.();
+        };
+        assertCurrent();
         await owner.assertAuthorized();
-        owner.assertCurrent();
+        assertCurrent();
+        // The store repeats this guard immediately before the synchronous rename.
+        const store = createCompanionDocumentStore({ ...owner, assertCurrent });
         // Publish the approved in-memory snapshot, never reopen its former path.
         const document = await store.importApproved(scope, preview, request.replace);
         owner.assertCurrent();

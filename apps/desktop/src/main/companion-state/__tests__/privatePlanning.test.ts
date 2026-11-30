@@ -1,7 +1,7 @@
 import { execFile } from 'node:child_process';
 import { once } from 'node:events';
 import { createInterface } from 'node:readline';
-import { readdirSync } from 'node:fs';
+import fs, { readdirSync } from 'node:fs';
 import { mkdtemp, readdir, readFile, realpath, rename, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
@@ -15,6 +15,7 @@ import { bindCompanionStateTurns, finishCompanionStateTurn, withCompanionStateTu
 import type { Binding, CompletedTurn } from '../types.js';
 import { createScopedStateFile } from '../store.js';
 import { createCompanionDocumentHost, MAX_COMPANION_DOCUMENT_BYTES, readSelectedDocument } from '../knowledgeDocumentHost.js';
+import { BoundedFileReadChangedError } from '../../utils/readBoundedFile.js';
 import { createCompanionDocumentStore } from '../knowledgeDocumentStore.js';
 import type { Deleted, LateResult, Reserved, Updated } from './fixtures/knowledgeDocumentProcess.js';
 import { prepareOriginalCompanionDraft, type OriginalOutreachReceipt } from '../../scheduler-host/companionOriginalDraft.js';
@@ -823,5 +824,42 @@ describe('companion document host', () => {
     await prepared.publish();
     expect((await host.search({ botId: 'bot', query: 'approved' })).hits).toHaveLength(1);
     expect((await host.search({ botId: 'bot', query: 'after' })).hits).toHaveLength(0);
+  }));
+
+  it('discards a real selected file replaced during a bounded read', () => fixture(async root => {
+    const { resolve } = documentHost(root);
+    const host = createCompanionDocumentHost({ resolve, read: readSelectedDocument });
+    const chosen = path.join(root, 'note.md');
+    const incoming = path.join(root, 'incoming.md');
+    const aside = path.join(root, 'moved.md');
+    await writeFile(chosen, 'first text');
+    await writeFile(incoming, 'other text');
+    const open = fs.promises.open;
+    let replaced = false;
+    const spy = vi.spyOn(fs.promises, 'open').mockImplementation(async (...args) => {
+      const handle = await open(...args);
+      if (args[0] !== chosen) return handle;
+      const read = handle.read.bind(handle);
+      return new Proxy(handle, {
+        get(target, key) {
+          if (key === 'read') return async (buffer: Buffer, offset: number, length: number, position: number) => {
+            const result = await read(buffer, offset, length, position);
+            if (!replaced) {
+              await rename(chosen, aside);
+              await rename(incoming, chosen);
+              replaced = true;
+            }
+            return result;
+          };
+          const value = Reflect.get(target, key);
+          return typeof value === 'function' ? value.bind(target) : value;
+        },
+      });
+    });
+    try {
+      await expect(host.prepareImport({ botId: 'bot' }, async () => chosen)).rejects.toBeInstanceOf(BoundedFileReadChangedError);
+      expect(replaced).toBe(true);
+      expect((await readdir(root)).sort()).toEqual(['moved.md', 'note.md']);
+    } finally { spy.mockRestore(); }
   }));
 });
