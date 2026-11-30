@@ -93,6 +93,32 @@ describe('private companion objects', () => {
     ]));
   }));
 
+  it('persists a durable completed turn once across retry attempts and ignores a failed terminal', () => fixture(async root => {
+    const h = host(root);
+    const session = { id: binding.sessionId, instanceId: binding.instanceId, remoteHostId: null };
+    const expected = { logicalTurnId: 'fixture-root', userMessageId: 'fixture-user', userText: 'fixture', origin: 'user' } as const;
+    let writing: ReturnType<typeof h.api.commitCompleted> | undefined;
+    const off = bindCompanionStateTurns(session, {
+      binding, assertCurrent: h.assertCurrent, reportFailure: () => {},
+      completed(proof) { writing = h.api.commitCompleted(proof, 0, 0, add); return writing.then(() => {}); },
+    });
+    async function reserve(generation: number) {
+      await withCompanionStateTurn(session, expected, async (onReserved) => { onReserved?.(generation); return { accepted: true }; });
+    }
+    try {
+      await reserve(1);
+      finishCompanionStateTurn(session, 1, 'failed');
+      expect(writing).toBeUndefined();
+      await reserve(2);
+      finishCompanionStateTurn(session, 2, 'completed', 'fixture-reply');
+      expect(await writing).toMatchObject({ revision: 1, changed: true });
+      await reserve(3);
+      finishCompanionStateTurn(session, 3, 'completed', 'fixture-retry-reply');
+      expect(await writing).toMatchObject({ revision: 1, changed: false });
+      expect((await h.api.read()).items).toHaveLength(1);
+    } finally { off(); }
+  }));
+
   it('requires a live native completion proof and rejects a late durable check after revocation', () => fixture(async root => {
     const h = host(root);
     const session = { id: binding.sessionId, instanceId: binding.instanceId, remoteHostId: null };
