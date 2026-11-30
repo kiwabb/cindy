@@ -371,6 +371,9 @@ describe("Pi provider-aware model routing", () => {
       },
     });
     writeFileSync(file, stale);
+    // Local Pi can supply mixed path separators on Windows.
+    const isModeFile = (candidate: unknown): boolean =>
+      typeof candidate === 'string' && path.normalize(candidate) === file;
     const writes = fs.writeFile;
     const remove = fs.rm;
     const eio = Object.assign(new Error('fixture mode IO failure'), { code: 'EIO' });
@@ -380,14 +383,14 @@ describe("Pi provider-aware model routing", () => {
     const stalledWrite = new Promise<void>(resolve => { finishWrite = resolve; });
     let lateWrite: Promise<void> | undefined;
     const writeSpy = vi.spyOn(fs, 'writeFile').mockImplementation(async (...args) => {
-      if (args[0] !== file || fault === 'schedule timeout') return writes(...args);
+      if (!isModeFile(args[0]) || fault === 'schedule timeout') return writes(...args);
       if (fault !== 'write timeout') throw eio;
       lateWrite = stalledWrite.then(() => writes(...args));
       entered();
       return lateWrite;
     });
     const rmSpy = vi.spyOn(fs, 'rm').mockImplementation(async (...args) => {
-      if (fault === 'blocked' && args[0] === file) throw eio;
+      if (fault === 'blocked' && isModeFile(args[0])) throw eio;
       return remove(...args);
     });
     const prompts = () => captured.requests.filter(req => req.type === 'prompt' && req.message === input.content);
