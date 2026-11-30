@@ -5619,6 +5619,7 @@ interface ElectronAPI {
       resetCollaborationSettings: () => Promise<unknown>;
     };
     messages: {
+      companionVoice?: (sessionId: string, clientId: string) => Promise<string | undefined>;
       historyView: (
         sessionId: string,
         opts?: { before?: string | null; lazyDetails?: boolean },

@@ -1,4 +1,5 @@
 import { createHash } from 'node:crypto';
+import { Readable } from 'node:stream';
 /**
  * messagesWriteReadback.test.ts
  * ---------------------------------------------------------------------------
@@ -24,6 +25,9 @@ const h = vi.hoisted(() => ({
   queries: [] as string[],
   mediaRefCalls: [] as Array<{ sessionId: string; role: string; content: unknown }>,
   nextIds: [] as string[],
+  voiceEpoch: 0,
+  voiceSnapshot: null as import('../../client/current').CurrentDbClientSnapshot | null,
+  openVoice: vi.fn(),
 }));
 
 vi.mock('@paralleldrive/cuid2', async importOriginal => {
@@ -73,14 +77,31 @@ vi.mock('../../../device-link/broadcast-tap', () => ({
 vi.mock('../../client/current', () => ({
   getDbClient: () => h.client,
   tryGetDbClient: () => h.client,
+  getCurrentDbClientSnapshot: () => h.voiceSnapshot,
 }));
 
-import { broadcastMessageRow, createMessage, registerMessageIpc, updateMessageContent } from '../messages';
+vi.mock('../../../cindy-media/blobStore.desktop.js', async importOriginal => ({
+  ...await importOriginal<typeof import('../../../cindy-media/blobStore.desktop.js')>(),
+  openBlobFile: h.openVoice,
+}));
+vi.mock('../../../appSessionState.js', async importOriginal => {
+  const original = await importOriginal<typeof import('../../../appSessionState.js')>();
+  return {
+    ...original,
+    getActiveAppSession: () => h.voiceSnapshot
+      ? { mode: 'local', dataOwnerId: h.voiceSnapshot.userId, generation: h.voiceEpoch } : original.getActiveAppSession(),
+    activeOwnerScopeKey: () => h.voiceSnapshot ? 'fixture:' + h.voiceEpoch : original.activeOwnerScopeKey(),
+    isAppSessionBoundaryPending: () => h.voiceSnapshot ? false : original.isAppSessionBoundaryPending(),
+  };
+});
+
+import { broadcastMessageAgentMetaUpdate, broadcastMessageRow, createMessage, registerMessageIpc, updateMessageContent } from '../messages';
 import { createNativeCompanionMedia } from '../../../companion-media/nativeHost';
 import { createCompanionPhotoRows } from '../../../companion-media/photoRows.js';
 import { readMirrorRowsAfter } from '../../../companion-cloud/mirrorRowsAfter.js';
 import { createReadMessagesList } from '../localHistoryViewReader.js';
 import { messageToCamel } from '../../mapper';
+import { readCompanionVoicePlayback, serveCompanionVoicePlayback } from '../../../companion-media/voicePlayback.desktop.js';
 import { getMessagesForHistory } from '../../chatHistoryReader';
 import { setTaskChangeListener } from '../../taskEvents';
 import { GhostTaskEventIndex } from '../../../cindy-brain/taskEventIndex';
@@ -152,6 +173,9 @@ afterEach(() => {
   setTaskChangeListener(undefined);
   vi.mocked(getSafeDataOwnerPushStamp).mockReset();
   h.nextIds.length = 0;
+  h.voiceSnapshot = null;
+  h.voiceEpoch = 0;
+  h.openVoice.mockReset();
   h.sqlite?.close();
 });
 
@@ -393,6 +417,73 @@ describe('message write paths avoid large-content readback', () => {
     await updateMessageContent('s1', row.clientId, 'manual edit');
     expect(JSON.parse(current().agent_meta!)).not.toHaveProperty('companionVoice');
     expect(sqlite.prepare('SELECT id FROM media_refs').pluck().all()).toEqual(['other']);
+  });
+
+  it('projects the original row and serves only its current authorized voice Range', async () => {
+    const sqlite = h.sqlite!;
+    createPhotoLedger(sqlite);
+    sqlite.exec("ALTER TABLE media_blobs ADD COLUMN mime_type TEXT; ALTER TABLE media_blobs ADD COLUMN ext TEXT; ALTER TABLE media_blobs ADD COLUMN bytes INTEGER; ALTER TABLE media_refs ADD COLUMN label TEXT");
+    h.voiceSnapshot = { client: h.client, userId: 'voice-owner', clientEpoch: 1 };
+    const assetId = 'a'.repeat(64);
+    sqlite.prepare("INSERT INTO media_blobs VALUES (?, 0, 'audio/mpeg', '.mp3', 4)").run(assetId);
+    const row = await createMessage('s1', { clientId: 'voice-row', role: 'assistant', content: 'original', createdAt: 1 });
+    const reply = () => readCompanionVoicePlayback('s1', row.clientId);
+    expect(await reply()).toBeUndefined();
+    expect(await h.client.tx('companionVoice.attach', {
+      sessionId: 's1', botId: 'bot', messageId: row.id, clientId: row.clientId,
+      bodyDigest: createHash('sha256').update('original').digest('hex'), clearBoundary: null,
+      assetId, jobId: 'fixture-private-job', now: 2,
+    })).toBe('committed');
+    const list = createReadMessagesList({ importBeforeList: async () => {}, restoreTaskImages: async (_client, rows) => rows });
+    const [history] = await list('s1', { limit: 5 });
+    expect(history).toMatchObject({ id: row.id, clientId: row.clientId, content: 'original',
+      companionVoiceRevision: expect.stringMatching(/^[0-9a-f]{64}$/) });
+    expect(JSON.stringify(history)).not.toContain(assetId);
+    expect(JSON.stringify(history)).not.toContain('fixture-private-job');
+    const { tapWindowBroadcast } = await import('../../../device-link/broadcast-tap');
+    vi.mocked(tapWindowBroadcast).mockClear();
+    expect(await broadcastMessageAgentMetaUpdate('s1', row.clientId)).toBe(true);
+    expect(tapWindowBroadcast).toHaveBeenCalledWith('local-db:messages:created',
+      expect.objectContaining({ message: expect.objectContaining({
+        clientId: row.clientId, content: 'original', companionVoiceRevision: history.companionVoiceRevision,
+      }) }));
+    const grant = await reply();
+    expect(grant).toMatch(/^cindy-media:\/\/companion-voice\/v1\//);
+    expect(grant).not.toContain(assetId);
+    const fetchRange = (url = grant!, range = 'bytes=1-2') =>
+      serveCompanionVoicePlayback(new Request(url, { headers: { range } }));
+    const file = {
+      close: vi.fn(async () => {}),
+      createReadStream: ({ start, end }: { start: number; end: number }) =>
+        Readable.from([Buffer.from('abcd').subarray(start, end + 1)]),
+    };
+    h.openVoice.mockResolvedValue({ file, totalSize: 4, mimeType: 'audio/mpeg' });
+    expect((await fetchRange(grant!.replace('/voice-row/', '/forged/'))).status).toBe(403);
+    const last = grant!.at(-1);
+    expect((await fetchRange(grant!.slice(0, -1) + (last === '0' ? '1' : '0'))).status).toBe(403);
+    expect(h.openVoice).not.toHaveBeenCalled();
+    const partial = await fetchRange();
+    expect(partial.status).toBe(206);
+    expect(partial.headers.get('content-range')).toBe('bytes 1-2/4');
+    expect(partial.headers.get('cache-control')).toBe('private, no-store');
+    expect(await partial.text()).toBe('bc');
+    expect((await fetchRange(grant!, 'bytes=9-12')).status).toBe(416);
+    h.voiceEpoch++;
+    expect((await fetchRange()).status).toBe(403);
+    const afterSwitch = await reply();
+    expect(afterSwitch).not.toBe(grant);
+    sqlite.prepare("UPDATE sessions SET cleared_at = 3 WHERE id = 's1'").run();
+    expect((await fetchRange(afterSwitch!)).status).toBe(403);
+    expect(await reply()).toBeUndefined();
+    sqlite.prepare("UPDATE sessions SET cleared_at = NULL WHERE id = 's1'").run();
+    h.openVoice.mockImplementationOnce(async () => {
+      await updateMessageContent('s1', row.clientId, 'changed before Range');
+      return { file, totalSize: 4, mimeType: 'audio/mpeg' };
+    });
+    expect((await fetchRange(afterSwitch!)).status).toBe(403);
+    expect(file.close).toHaveBeenCalled();
+    expect((await list('s1', { limit: 5 }))[0].companionVoiceRevision).toBeUndefined();
+    expect(await reply()).toBeUndefined();
   });
 
   // Unit, #9801 performance contract: the existing tests only checked the index,

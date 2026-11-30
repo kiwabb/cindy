@@ -3173,6 +3173,19 @@ export function MessageStream({
     () => new HistoryViewHandoff<HistoryChatMessage>((row) => row.isStreaming === true),
     [historyView],
   );
+  const allowLocalCompanionVoice = !ownerDeviceId && !remoteHostId &&
+    (sessionSource === 'bot' || simplifiedBotConversation);
+  const liveVoiceRevisions = useMemo(() => {
+    const revisions = new Map<string, string | null>();
+    if (allowLocalCompanionVoice) {
+      for (const row of messages) {
+        if (row.role === 'assistant' && row.companionVoiceRevision !== undefined) {
+          revisions.set(row.clientId, row.companionVoiceRevision);
+        }
+      }
+    }
+    return revisions;
+  }, [allowLocalCompanionVoice, messages]);
   // Observe live rows before the first history page too: a stream can finish
   // while that page is in flight. Local tasks retain their existing path.
   const historyLiveMessages = useMemo(
@@ -6967,6 +6980,8 @@ export function MessageStream({
                     }
 
                     const msg = item.message;
+                    const liveVoiceRevision = liveVoiceRevisions.get(msg.clientId);
+                    const voiceRevision = liveVoiceRevision === undefined ? msg.companionVoiceRevision : liveVoiceRevision;
 
                     // v2: ThinkingCard manages its own expand state via
                     // useExpandedBlockMemory; no need to thread isTurnActive.
@@ -7002,6 +7017,7 @@ export function MessageStream({
                         sessionTitle={sessionTitle}
                         agentKind={agentKind}
                         remoteHostId={remoteHostId}
+                        companionVoiceRevision={allowLocalCompanionVoice ? voiceRevision ?? undefined : undefined}
                         sessionRunning={isSessionStreaming}
                         assistantForkBlocked={shouldBlockAssistantFork(
                           isSessionStreaming,
@@ -7198,6 +7214,7 @@ const MessageItem = memo(function MessageItem({
   sessionTitle,
   agentKind,
   remoteHostId,
+  companionVoiceRevision,
   sessionRunning,
   assistantForkBlocked,
   assistantIsTurnFinal,
@@ -7227,6 +7244,7 @@ const MessageItem = memo(function MessageItem({
   /** Owning session's remote SSH host id; forwarded to User/AssistantMessage
    *  to gate Fork/Rewind (unsupported on remote cc daemon sessions). */
   remoteHostId?: string | null;
+  companionVoiceRevision?: string;
   /** Forwarded to User/AssistantMessage so they can read this agent's
    *  capabilities (gates Fork/Rewind icon visibility). */
   agentKind?: 'cc' | 'codex' | 'pi';
@@ -7388,6 +7406,7 @@ const MessageItem = memo(function MessageItem({
             isStreaming={message.isStreaming}
             createdAt={message.createdAt}
             messageClientId={message.clientId}
+            companionVoiceRevision={companionVoiceRevision}
             replyToClientId={message.replyToClientId}
             agentKind={agentKind}
             remoteHostId={remoteHostId}

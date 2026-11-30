@@ -461,6 +461,7 @@ import {
   getCindyVersionLockScope,
   isCindyPersonalRuntime,
 } from './cindy-make/versionRuntimeIdentity.js';
+import { registerCompanionVoicePlayback } from './companion-media/voicePlayback.desktop.js';
 import { createStorageIpcHandlers } from './cindy-media/storageIpc';
 import { registerLocalAgentConfirmationIpc, cancelLocalAgentConfirmations } from './local-agent/confirmation.js';
 import { disposeLocalAgentHost, localAgentConnections, localAgentDeveloperConnection, revokeLocalAgentConnections, setLocalAgentCreateVisibleSessions } from './local-agent/service.js';
@@ -10205,6 +10206,7 @@ app.on('ready', async () => {
   registerAudioFileProtocolHandler();
   registerModelProtocolHandler();
   registerRemoteMediaProtocolHandler();
+  registerCompanionVoicePlayback();
   registerCindyMediaProtocolHandler();
   registerMcpAppProtocol();
 

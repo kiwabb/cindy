@@ -6667,6 +6667,8 @@ contextBridge.exposeInMainWorld('electronAPI', {
         ipcRenderer.invoke('maker:collaboration-settings:reset'),
     },
     messages: {
+      companionVoice: (sessionId: string, clientId: string): Promise<string | undefined> =>
+        ipcRenderer.invoke('local-db:messages:companion-voice', sessionId, clientId),
       historyView: (
         sessionId: string,
         opts?: { before?: string | null; lazyDetails?: boolean },

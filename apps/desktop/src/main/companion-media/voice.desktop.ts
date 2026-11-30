@@ -96,24 +96,25 @@ export async function bindCompletedCompanionVoice(
 /** For authorized history/sync callers. A metadata field alone cannot grant playback. */
 export async function readCompanionVoiceProjection(input: {
   sessionId: string;
-  messageId: string;
+  clientId: string;
   isCurrent(): boolean;
   authorizeAttachment(): boolean;
-}): Promise<{ messageId: string; url: string; mimeType: string } | undefined> {
+}): Promise<{ messageId: string; url: string; mimeType: string; size: number; receipt: string } | undefined> {
   const snapshot = getCurrentDbClientSnapshot();
   const current = () => snapshot && getCurrentDbClientSnapshot() === snapshot &&
     !isAppSessionBoundaryPending() && input.isCurrent() && input.authorizeAttachment();
   if (!snapshot || !current()) return;
   const [row] = await snapshot.client.drizzle.select({
-    content: messages.content, metadata: messages.agentMeta,
+    id: messages.id, content: messages.content, metadata: messages.agentMeta,
     hash: mediaRefs.hash, jobId: mediaRefs.originId, digest: mediaRefs.label,
-    ext: mediaBlobs.ext, mimeType: mediaBlobs.mimeType,
+    ext: mediaBlobs.ext, mimeType: mediaBlobs.mimeType, size: mediaBlobs.bytes,
   }).from(messages).innerJoin(sessions, eq(sessions.id, messages.sessionId))
-    .innerJoin(mediaRefs, and(eq(mediaRefs.id, 'companion-voice:' + input.messageId),
+    .innerJoin(botProfiles, and(eq(botProfiles.canonicalSessionId, sessions.id), eq(botProfiles.status, 'active')))
+    .innerJoin(mediaRefs, and(sql`${mediaRefs.id} = 'companion-voice:' || ${messages.id}`,
       eq(mediaRefs.refKind, 'message'), eq(mediaRefs.refId, messages.id), eq(mediaRefs.originSessionId, sessions.id),
       eq(mediaRefs.originKind, 'tool')))
     .innerJoin(mediaBlobs, eq(mediaBlobs.hash, mediaRefs.hash))
-    .where(and(eq(messages.id, input.messageId), eq(sessions.id, input.sessionId), eq(messages.role, 'assistant'),
+    .where(and(eq(messages.clientId, input.clientId), eq(sessions.id, input.sessionId), eq(messages.role, 'assistant'),
       isNull(messages.rewindAt), sql`(${sessions.clearedAt} IS NULL OR ${messages.createdAt} > ${sessions.clearedAt})`,
       eq(sessions.source, 'bot'), eq(sessions.status, 'active'), eq(mediaBlobs.isCache, false))).limit(1);
   if (!row || !current()) return;
@@ -122,5 +123,7 @@ export async function readCompanionVoiceProjection(input: {
   if (!/^[0-9a-f]{64}$/.test(row.hash) || voice?.version !== 1 || voice.assetId !== row.hash || voice.jobId !== row.jobId ||
       createHash('sha256').update(row.content).digest('hex') !== row.digest ||
       !['audio/mpeg', 'audio/ogg', 'audio/mp4', 'audio/wav'].includes(row.mimeType)) return;
-  return { messageId: input.messageId, url: blobUrl(row.hash, row.ext), mimeType: row.mimeType };
+  if (row.size <= 0 || !Number.isSafeInteger(row.size)) return;
+  const receipt = JSON.stringify([row.id, row.jobId, row.hash, row.digest]);
+  return { messageId: row.id, url: blobUrl(row.hash, row.ext), mimeType: row.mimeType, size: row.size, receipt };
 }
