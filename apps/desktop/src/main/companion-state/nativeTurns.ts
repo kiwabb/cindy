@@ -62,7 +62,7 @@ export function captureCompanionOwnerTurn(session: NativeSession, generation: nu
     assertCurrent();
     if (turn.staged) throw Error('COMPANION_PLANNING_STAGE_INVALID');
   };
-  return { assertCurrent, assertCanStage, stage(observer: StagedPlanningObserver) {
+  return { userMessageId: turn.source.userMessageId, assertCurrent, assertCanStage, stage(observer: StagedPlanningObserver) {
     assertCanStage();
     if (session.id !== observer.binding.sessionId || turn.instanceId !== observer.binding.instanceId)
       throw Error('COMPANION_PLANNING_STAGE_INVALID');

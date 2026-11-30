@@ -497,6 +497,27 @@ describe('AgentActionRow — 行主文案', () => {
     expect(screen.queryByText(/^# /)).toBeNull();
   });
 
+  it('projects planning settlement on the same tool row without replacing the output', () => {
+    const output = '{"ok":true,"result":{"status":"staged"}}';
+    const message = mkTool('planning', 'mcp:cindy_helper:companion_planning', { action: 'write' });
+    const view = (status: NonNullable<typeof message.companionPlanningReceipt>) =>
+      createElement(AgentActionRow, { pluginUi: EMPTY_PLUGIN_UI_MESSAGE_CANDIDATES,
+        message: { ...message, companionPlanningReceipt: status }, toolResult: output,
+      });
+    const { rerender } = render(view('pending'));
+    expect(screen.getByRole('status').textContent).toBe('chat.companionPlanningReceipt.pending');
+    fireEvent.click(screen.getByRole('button'));
+    const details = screen.getByText(value => value.includes('"staged"'));
+    const renderedOutput = details.textContent;
+    for (const [status, label] of [
+      ['saved', 'saved'], ['not_saved', 'notSaved'], ['conflict', 'conflict'], ['unknown', 'unknown'],
+    ] as const) {
+      rerender(view(status));
+      expect(screen.getByRole('status').textContent).toBe('chat.companionPlanningReceipt.' + label);
+      expect(screen.getByText(value => value.includes('"staged"')).textContent).toBe(renderedOutput);
+    }
+  });
+
   it('已精简的工具结果显示释放提示与原始大小', () => {
     render(
       createElement(AgentActionRow, { pluginUi: EMPTY_PLUGIN_UI_MESSAGE_CANDIDATES,

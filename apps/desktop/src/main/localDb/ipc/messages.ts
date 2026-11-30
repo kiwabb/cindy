@@ -32,6 +32,7 @@ import { createId } from '@paralleldrive/cuid2';
 import { historyViewLeaves, isHistoryViewUnavailable } from '@cindy/maker-shared/message-window';
 import { projectMcpAppHistory } from '../../mcp-apps/history.js';
 
+import { projectPlanningReceipts, readPlanningReceiptRow } from '../../companion-state/planningReceiptAccess.desktop.js';
 import { getDbClient } from '../client/current';
 import type { DbClient } from '../client/DbClient';
 import type { ContextRebuildArgs } from '../client/tx/types';
@@ -173,15 +174,18 @@ function broadcastOwnedPayload(
   channel: string,
   payload: unknown,
   ownerScope?: DataOwnerBroadcastScope | null,
+  localOnly = false,
 ): void {
   const ownerStamp = ownerStampForBroadcast(ownerScope);
   if (ownerStamp === null) return;
-  if (ownerScope !== undefined && ownerScope !== null) {
-    broadcastTap.tapWindowBroadcast(channel, payload, ownerStamp);
-  } else if (ownerStamp === undefined) {
-    broadcastTap.tapWindowBroadcast(channel, payload);
-  } else {
-    broadcastTap.tapWindowBroadcast(channel, payload, ownerStamp);
+  if (!localOnly) {
+    if (ownerScope !== undefined && ownerScope !== null) {
+      broadcastTap.tapWindowBroadcast(channel, payload, ownerStamp);
+    } else if (ownerStamp === undefined) {
+      broadcastTap.tapWindowBroadcast(channel, payload);
+    } else {
+      broadcastTap.tapWindowBroadcast(channel, payload, ownerStamp);
+    }
   }
   const hasCapturedScope = ownerScope !== undefined && ownerScope !== null;
   for (const win of BrowserWindow.getAllWindows()) {
@@ -281,6 +285,8 @@ const VALID_ROLES: ReadonlySet<MessageRole> = new Set([
 export const readMessagesList = createReadMessagesList({
   importBeforeList: (sessionId, opts) => runMessagesListImportSideEffects(sessionId, {}, opts),
   restoreTaskImages: (client, rows) => restoreTaskImageRows(client, rows),
+  projectLocalMessages: projectPlanningReceipts,
+  isDeviceLinkCaller: isDeviceLinkInvoke,
 });
 
 export function registerMessageIpc(
@@ -296,6 +302,7 @@ export function registerMessageIpc(
     isDeviceLinkCaller: () => isDeviceLinkInvoke(),
     importBeforeList: (sessionId, opts) => runMessagesListImportSideEffects(sessionId, {}, opts),
     restoreTaskImages: (client, rows) => restoreTaskImageRows(client, rows),
+    projectLocalMessages: projectPlanningReceipts,
   });
   ipcMain.handle('local-db:messages:view', async (event, sessionId: unknown, opts: unknown) => {
     if (!isDeviceLinkInvoke()) assertTrustedAppRendererEvent(event);
@@ -742,6 +749,16 @@ export function broadcastMessageRow(
     if (hasTaskChangeListener('message')) publishTaskChange({ kind: 'message', sessionId, message }, ownerStampForBroadcast(ownerScope));
     scheduleBotRemoteResourceChangedForSession(sessionId, ownerScope?.ownerScopeKey);
   }
+}
+
+export async function broadcastLocalPlanningReceipt(
+  owner: Parameters<typeof readPlanningReceiptRow>[0], sessionId: string, clientId: string,
+) {
+  owner.current();
+  const scope = captureOwnerBroadcastScope();
+  const message = await readPlanningReceiptRow(owner, sessionId, clientId);
+  owner.current();
+  if (message) broadcastOwnedPayload('local-db:messages:created', { sessionId, message }, scope, true);
 }
 
 export interface MessageDeletedPayload {

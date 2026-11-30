@@ -15544,6 +15544,13 @@
       "promptSend": "Envoyer",
       "promptCancel": "Annuler"
     },
+    "companionPlanningReceipt": {
+      "pending": "En attente d’enregistrement",
+      "saved": "Enregistré",
+      "notSaved": "Non enregistré",
+      "conflict": "La fiche a changé et n’a pas été enregistrée",
+      "unknown": "Impossible de confirmer l’enregistrement"
+    },
     "toolResultCompacted": "La sortie complète de l'outil a été libérée (taille d'origine {{size}})",
     "agentActionRow": {
       "noContent": "Rien à afficher",
