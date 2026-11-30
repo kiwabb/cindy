@@ -44,7 +44,8 @@ export function createDesktopCompanionAdapters(binding: Binding, host: {
       .innerJoin(sessions, eq(sessions.id, botSessionLinks.sessionId))
       .innerJoin(botProfiles, eq(botProfiles.id, botSessionLinks.botId))
       .where(and(eq(botSessionLinks.botId, binding.botId), eq(botSessionLinks.role, 'canonical'),
-        isNull(botSessionLinks.archivedAt), eq(sessions.id, binding.sessionId), eq(sessions.source, 'bot'),
+        isNull(botSessionLinks.archivedAt), eq(botProfiles.canonicalSessionId, binding.sessionId),
+        eq(sessions.id, binding.sessionId), eq(sessions.source, 'bot'),
         eq(sessions.status, 'active'), eq(botProfiles.status, 'active'), isNull(botProfiles.hiddenAt))).limit(1);
     current(); if (!row) throw new Error('COMPANION_CANONICAL_CHANGED');
   }

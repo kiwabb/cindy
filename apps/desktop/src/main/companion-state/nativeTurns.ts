@@ -6,7 +6,7 @@ export interface CompanionTurnSource { logicalTurnId: string; userMessageId: str
 export interface CompanionTurnObserver {
   binding: Binding; assertCurrent(): void;
   /** Must verify durable user/assistant rows before any analysis or state mutation. */
-  completed(turn: CompletedTurn, source: CompanionTurnSource): Promise<void>;
+  completed(turn: CompletedTurn, source: CompanionTurnSource, assistantText: string | undefined): Promise<void>;
   reportFailure(): void;
 }
 const completions = new WeakMap<CompletedTurn, () => void>();
@@ -17,13 +17,16 @@ export function assertCompanionCompletion(proof: CompletedTurn, candidate: Compl
     throw new Error('COMPANION_TERMINAL_PROOF_REQUIRED');
   current();
 }
-const bindings = new WeakMap<NativeSession, { observer: CompanionTurnObserver; turns: Map<number, CompanionTurnSource> }>();
+type TurnBinding = { observer: CompanionTurnObserver; turns: Map<number, CompanionTurnSource> };
+const bindings = new WeakMap<NativeSession, TurnBinding>();
+const affectBindings = new WeakMap<NativeSession, TurnBinding>();
 interface OwnerTurn {
   source: CompanionTurnSource;
   generation: number;
   instanceId: string;
   terminal: boolean;
   staged?: CompanionTurnObserver;
+  affect?: TurnBinding;
 }
 const ownerTurns = new WeakMap<NativeSession, OwnerTurn>();
 
@@ -48,19 +51,21 @@ export function captureCompanionOwnerTurn(session: NativeSession, generation: nu
   } };
 }
 
-export function bindCompanionStateTurns(session: NativeSession, observer: CompanionTurnObserver): () => void {
+export function bindCompanionStateTurns(session: NativeSession, observer: CompanionTurnObserver, lane: 'state' | 'affect' = 'state'): () => void {
+  const registry = lane === 'affect' ? affectBindings : bindings;
   observer.assertCurrent();
-  if (session.remoteHostId || session.id !== observer.binding.sessionId || session.instanceId !== observer.binding.instanceId || bindings.has(session))
+  if (session.remoteHostId || session.id !== observer.binding.sessionId || session.instanceId !== observer.binding.instanceId || registry.has(session))
     throw new Error('COMPANION_SESSION_BINDING_INVALID');
   const binding = { observer: { ...observer, binding: Object.freeze({ ...observer.binding }) }, turns: new Map<number, CompanionTurnSource>() };
-  bindings.set(session, binding);
-  return () => { if (bindings.get(session) === binding) bindings.delete(session); binding.turns.clear(); };
+  registry.set(session, binding);
+  return () => { if (registry.get(session) === binding) registry.delete(session); binding.turns.clear(); };
 }
 /** Uses the existing trusted source classifier; no new channel/text-based authority inference. */
 export async function withCompanionStateTurn(session: NativeSession, source: CompanionTurnSource | undefined,
   dispatch: (reserved?: (generation: number) => void) => Promise<SessionSendResult>): Promise<SessionSendResult> {
   if (!source || session.remoteHostId) return dispatch();
   const binding = bindings.get(session);
+  const affect = affectBindings.get(session);
   const frozenSource = Object.freeze(structuredClone(source));
   const instanceId = session.instanceId;
   let ownerTurn: OwnerTurn | undefined;
@@ -68,7 +73,7 @@ export async function withCompanionStateTurn(session: NativeSession, source: Com
   try {
     const result = await dispatch(value => {
       if (Number.isSafeInteger(value) && value >= 0 && generation === undefined && session.instanceId === instanceId) {
-        ownerTurn = { source: frozenSource, generation: value, instanceId, terminal: false };
+        ownerTurn = { source: frozenSource, generation: value, instanceId, terminal: false, affect };
         ownerTurns.set(session, ownerTurn);
       }
       if (!binding) { generation = value; return; }
@@ -93,7 +98,7 @@ export async function withCompanionStateTurn(session: NativeSession, source: Com
 }
 
 function complete(session: NativeSession, observer: CompanionTurnObserver, stillBound: () => boolean,
-  generation: number, source: CompanionTurnSource, assistantMessageId: string, completedAt: number, cleanup?: () => void) {
+  generation: number, source: CompanionTurnSource, assistantMessageId: string, completedAt: number, assistantText?: string, cleanup?: () => void) {
   try {
     const current = () => {
       if (!stillBound() || session.instanceId !== observer.binding.instanceId)
@@ -105,7 +110,7 @@ function complete(session: NativeSession, observer: CompanionTurnObserver, still
       userMessageId: source.userMessageId, assistantMessageId, status: 'completed', source: 'owner-private', completedAt });
     completions.set(turn, current);
     try {
-      void observer.completed(turn, source).catch(() => observer.reportFailure()).finally(() => {
+      void observer.completed(turn, source, assistantText).catch(() => observer.reportFailure()).finally(() => {
         completions.delete(turn);
         cleanup?.();
       });
@@ -115,7 +120,7 @@ function complete(session: NativeSession, observer: CompanionTurnObserver, still
 
 /** Only the existing product-terminal classifier calls this, never raw vendor done. */
 export function finishCompanionStateTurn(session: NativeSession, generation: number,
-  outcome: 'completed' | 'failed', assistantMessageId?: string): void {
+  outcome: 'completed' | 'failed', assistantMessageId?: string, assistantText?: string): void {
   const bound = bindings.get(session), source = bound?.turns.get(generation);
   bound?.turns.delete(generation);
   const owner = ownerTurns.get(session);
@@ -127,10 +132,15 @@ export function finishCompanionStateTurn(session: NativeSession, generation: num
   if (outcome !== 'completed' || !assistantMessageId) return;
   const at = Date.now();
   if (bound && source) complete(session, bound.observer, () => bindings.get(session) === bound, generation, source, assistantMessageId, at);
+  if (staged?.affect && assistantText?.trim()) {
+    const affect = staged.affect;
+    complete(session, affect.observer, () => affectBindings.get(session) === affect, generation,
+      staged.source, assistantMessageId, at, assistantText);
+  }
   if (staged?.staged) {
     const observer = staged.staged;
     staged.staged = undefined;
-    complete(session, observer, () => ownerTurns.get(session) === staged, generation, staged.source, assistantMessageId, at,
+    complete(session, observer, () => ownerTurns.get(session) === staged, generation, staged.source, assistantMessageId, at, undefined,
       () => { if (ownerTurns.get(session) === staged) ownerTurns.delete(session); });
   }
 }

@@ -111,6 +111,8 @@ export type UtilityTextRequestOptions = {
   validateResponse?: (text: string) => boolean;
   /** Final ownership/config guard immediately before an explicit HTTP dispatch. */
   beforeDispatch?: (route: UtilityTextDispatchRoute) => Promise<boolean>;
+  /** For explicit OpenAI subscription requests, disable parameter and budget retries. */
+  singleSubscriptionAttempt?: boolean;
   /** 显式任务来源；存在时禁止跨来源 fallback。 */
   providerId?: string;
   agentKind?: AgentKind;
@@ -1077,6 +1079,7 @@ async function requestExplicitProviderText(
       responseInstructions: opts.responseInstructions,
       validateResponse: opts.validateResponse,
       beforeDispatch: opts.beforeDispatch,
+      singleSubscriptionAttempt: opts.singleSubscriptionAttempt,
       routeStillCurrent,
     });
   }
@@ -1275,6 +1278,7 @@ async function requestBuiltinProviderText(
     responseInstructions?: string;
     validateResponse?: (text: string) => boolean;
     beforeDispatch?: (route: UtilityTextDispatchRoute) => Promise<boolean>;
+    singleSubscriptionAttempt?: boolean;
     routeStillCurrent?: () => boolean;
   },
 ): Promise<UtilityTextResult> {
@@ -1470,6 +1474,7 @@ async function requestBuiltinProviderText(
             // parameter with HTTP 400. The Auto reviewer enforces its own compact
             // output ceiling after the response instead.
             supportsMaxOutputTokens: false,
+            singleAttempt: input.singleSubscriptionAttempt,
             signal,
             systemPrompt: requestOpts?.systemPrompt,
             onText: requestOpts?.onText,
@@ -1923,6 +1928,7 @@ async function requestProviderHttpText(input: {
   isOllama?: boolean;
   /** Some private Responses-compatible endpoints reject max_output_tokens. */
   supportsMaxOutputTokens?: boolean;
+  singleAttempt?: boolean;
   /** Owning workflow cancellation; linked with the candidate timeout below. */
   signal?: AbortSignal;
   /** Provider-native system text, never concatenated with untrusted reference data. */
@@ -2079,7 +2085,7 @@ async function requestProviderHttpText(input: {
       // in this call, and bodies identical to the rejected one (for example a
       // minimal body with nothing to strip), would only be rejected again.
       let next: number | null = null;
-      if (requests < MAX_REASONING_REQUESTS && isUtilityParameterRejection(step, response.status)) {
+      if (!input.singleAttempt && requests < MAX_REASONING_REQUESTS && isUtilityParameterRejection(step, response.status)) {
         if (restartFromFirst) {
           forgetUtilityStep(memoryKey);
           // Restart at the first step of the rejected step's wire: a remembered
@@ -2133,7 +2139,7 @@ async function requestProviderHttpText(input: {
     // thinking:disabled 只是请求侧建议,BYOM 网关可以无视;max_tokens 是含思考的
     // 总预算,思考吃光就只剩空正文。放大预算重发一次,而不是直接丢掉这个候选。
     const budgetIsSent = step.wire !== 'responses' || input.supportsMaxOutputTokens !== false;
-    const retryBudget = !text
+    const retryBudget = !input.singleAttempt && !text
       && input.maxTokens !== undefined
       && budgetIsSent
       && outputBudgetExhausted(step.wire, parsed)
