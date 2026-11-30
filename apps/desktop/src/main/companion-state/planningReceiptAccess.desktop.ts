@@ -25,12 +25,16 @@ function isPendingLive(operationId: string) {
 }
 
 export function readPlanningOperationId(raw: unknown): string | undefined {
-  if (typeof raw !== 'string' || raw.length > 4096) return;
+  const limit = 4096;
+  const serialized = typeof raw === 'string';
+  if (serialized && raw.length > limit) return;
   try {
-    const payload = JSON.parse(raw) as { ok?: unknown; result?: { status?: unknown; operationId?: unknown } };
-    const id = payload?.result?.operationId;
-    if (payload?.ok === true && payload.result?.status === 'staged'
-      && typeof id === 'string' && /^[\da-f]{8}-[\da-f]{4}-4[\da-f]{3}-[89ab][\da-f]{3}-[\da-f]{12}$/.test(id)) return id;
+    const payload = (serialized ? JSON.parse(raw) : raw) as { ok?: unknown; result?: { status?: unknown; operationId?: unknown } };
+    if (!payload || typeof payload !== 'object' || Array.isArray(payload)) return;
+    const id = payload.result?.operationId;
+    if (payload.ok === true && payload.result?.status === 'staged'
+      && typeof id === 'string' && /^[\da-f]{8}-[\da-f]{4}-4[\da-f]{3}-[89ab][\da-f]{3}-[\da-f]{12}$/.test(id)
+      && (serialized || JSON.stringify(payload).length <= limit)) return id;
   } catch { /* Ordinary tool output has no receipt. */ }
 }
 
@@ -153,12 +157,17 @@ export async function bindPlanningResult(owner: ReceiptOwner, input: {
   const [result] = await db.select().from(messages).where(and(eq(messages.sessionId, input.sessionId),
     eq(messages.clientId, input.resultClientId), eq(messages.toolUseId, input.toolUseId),
     eq(messages.role, 'tool_result'), isNull(messages.rewindAt))).limit(1);
-  if (!result || readPlanningOperationId(messageToCamel(result).content) !== input.operationId) return;
+  if (!result) return;
+  const stored = messageToCamel(result);
+  if (readPlanningOperationId(stored.content) !== input.operationId) return;
   const uses = await db.select().from(messages).where(and(eq(messages.sessionId, input.sessionId),
     eq(messages.toolUseId, input.toolUseId), eq(messages.role, 'tool_use'), isNull(messages.rewindAt))).limit(2);
   if (uses.length !== 1) return;
   const tool = messageToCamel(uses[0]);
   if (!isPlanningUse(tool) || (parseMessageToolUse(tool).input as { action?: unknown } | null)?.action !== 'write') return;
+  const operation = await store.get(input.operationId);
+  if (!operation || stored.agentMeta?.replyToClientId !== operation.userMessageId
+    || tool.agentMeta?.replyToClientId !== operation.userMessageId) return;
   owner.current();
   const clientId = uses[0].clientId;
   return await store.bind(input.operationId, input, clientId) ? clientId : undefined;
