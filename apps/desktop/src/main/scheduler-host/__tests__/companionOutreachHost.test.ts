@@ -201,6 +201,31 @@ it.skipIf(process.platform !== 'darwin' && process.platform !== 'win32')('uses t
       await engine.tick();
       expect(h.publish).toHaveBeenCalledTimes(4);
       expect(await readCompanionOutreachNote(sessionId)).toContain('我待会儿打算整理一下插画草图。');
+
+      const previousSlot = {
+        date: '2026-11-23', timezone: 'Asia/Shanghai', start: '19:00', end: '19:36',
+        activity: '整理插画草图',
+      };
+      vi.setSystemTime(evening + 7 * fiveMinutes);
+      h.plan.mockResolvedValue(previousSlot);
+      const generatedBeforeGuards = h.generate.mock.calls.length;
+      h.generate.mockImplementationOnce(async () => {
+        vi.setSystemTime(evening + 36 * 60_000);
+        h.plan.mockResolvedValue({ ...previousSlot, start: '19:36', end: '20:00', activity: '准备晚饭' });
+        return { ok: true, providerId: 'fixture-provider', model: 'fixture-model', text: '我打算整理插画草图。' };
+      });
+      await engine.tick();
+      expect(h.generate).toHaveBeenCalledTimes(generatedBeforeGuards + 1);
+      expect(h.publish).toHaveBeenCalledTimes(4);
+
+      vi.setSystemTime(evening + 8 * fiveMinutes);
+      h.generate.mockImplementationOnce(async () => {
+        vi.setSystemTime(evening + 9 * fiveMinutes);
+        return { ok: true, providerId: 'fixture-provider', model: 'fixture-model', text: '我打算准备晚饭。' };
+      });
+      await engine.tick();
+      expect(h.generate).toHaveBeenCalledTimes(generatedBeforeGuards + 2);
+      expect(h.publish).toHaveBeenCalledTimes(4);
     } finally {
       engine.stop();
     }
