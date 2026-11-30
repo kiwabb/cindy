@@ -87,3 +87,15 @@ it('does not broadcast unconfirmed recovery', async () => {
   await expect(voice?.commit(assetId, 'job')).resolves.toBe('unknown');
   expect(fixture.broadcast).not.toHaveBeenCalled();
 });
+
+it('does not notify a cancelled attachment after its receipt is recovered', async () => {
+  const abort = new AbortController();
+  fixture.tx.mockImplementationOnce(async () => {
+    abort.abort();
+    return 'existing';
+  });
+  const voice = await bind();
+
+  await expect(voice?.commit(assetId, 'job', abort.signal)).resolves.toBe('existing');
+  expect(fixture.broadcast).not.toHaveBeenCalled();
+});

@@ -243,14 +243,21 @@ export async function getIntegrationCacheHash(
   cacheKey: string,
   db: LedgerDb = defaultDb(),
 ): Promise<string | null> {
+  return (await getIntegrationCacheEntry(cacheKey, db))?.hash ?? null;
+}
+
+export async function getIntegrationCacheEntry(
+  cacheKey: string,
+  db: LedgerDb = defaultDb(),
+): Promise<{ id: string; hash: string } | null> {
   const rows = await db
-    .select({ hash: mediaRefs.hash })
+    .select({ id: mediaRefs.id, hash: mediaRefs.hash })
     .from(mediaRefs)
     .where(and(eq(mediaRefs.refKind, 'integration-cache'), eq(mediaRefs.refId, cacheKey)))
     .orderBy(desc(mediaRefs.createdAt))
     .limit(1)
     .all();
-  return rows[0]?.hash ?? null;
+  return rows[0] ?? null;
 }
 
 /** 某指纹在某引用方名下是否已有引用(commit 幂等去重用,避免重发消息刷重复行)。 */
