@@ -3499,6 +3499,8 @@ describe('db worker tx handlers', () => {
         companionMedia: { hash, botId: 'photo-bot', profileVersion: 1, clearBoundary: null },
       };
       await expect(client.tx('message.insert', args)).rejects.toThrow('Final admission requires a staged publication');
+      await expect(client.tx('message.insert', { ...args, publication: 'unknown' as never }))
+        .rejects.toThrow('Final admission requires a staged publication');
       await client.tx('message.insert', { ...args, publication: 'stage' });
       await expect(client.tx('message.insert', { ...args, publication: 'publish' })).resolves.toEqual({ changes: 0 });
       await client.tx('message.insert', { ...args, publication: 'seal' });

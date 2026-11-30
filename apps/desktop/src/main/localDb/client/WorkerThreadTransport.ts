@@ -837,7 +837,10 @@ function messageInsert(readyDb, args) {
     if ((payload.companionMedia || clientId.startsWith(COMPANION_MEDIA_CLIENT_PREFIX)) && payload.finalAdmission !== true) {
       throw new Error('Companion media requires final admission');
     }
-    if (payload.finalAdmission === true && (!payload.publication || payload.publication === 'rollback')) {
+    if (payload.finalAdmission === true && !(
+      payload.publication === 'stage' || payload.publication === 'seal' ||
+      payload.publication === 'publish' || payload.publication === 'discard'
+    )) {
       throw new Error('Final admission requires a staged publication');
     }
     if (payload.publication === 'seal') {
