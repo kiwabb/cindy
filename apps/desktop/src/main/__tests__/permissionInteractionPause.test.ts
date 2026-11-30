@@ -5,6 +5,7 @@ import type { InteractionDecision, InteractionRequest, InteractionResolver } fro
 import { createSharedPermission, type SharedPermission } from '../maker-ipc/sharedPermission';
 import { beginInteractionRoute, installDesktopInteractionHandler, type InteractionHandler, type InteractionSession } from '../maker-ipc/interactionRouter';
 import { assertSharedTaskInteractionResolveCurrent, assertSharedTaskInvoke, setSharedTaskInteractionReader, type SharedTaskPeerCapture } from '../device-link/sharedTaskDispatch.js';
+import { dispatcherNoticeInterceptQuestion } from '../dispatcher-notice/hooks.js';
 
 // Execute the production listener and control adapter without booting Electron.
 const source = readFileSync(new URL('../maker-ipc/register.ts', import.meta.url), 'utf8');
@@ -57,6 +58,8 @@ function harness() {
   };
   const listeners = new Map<string, InteractionResolver>();
   const entries = new Map();
+  const registrations = new Map<string, () => void>();
+  const interactionRequestChannel = 'request';
   const dismiss = vi.fn();
   const deps = {
     maker: { getSession: () => ({ submitAsyncQuestionAnswer: vi.fn(async () => true) }) },
@@ -71,11 +74,17 @@ function harness() {
     agentInputCoordinatorHolder: coordinator, inputCoordinator: coordinator,
     PERMISSION_INTERACTION_TIMEOUT_MS: 10 * MINUTE,
     installDesktopInteractionHandler,
+    dispatcherNoticeInterceptQuestion,
     shouldNotifyAgentIslandForSession: () => false,
     flushAssistantBlock: vi.fn(), onInteractionMessage: vi.fn(),
     redactToolInputForUntrustedBoundary: (_tool: string, input: unknown) => input,
-    broadcastToAllWindows: vi.fn(),
-    MAKER_PUSH: { INTERACTION_REQUEST: 'request', INTERACTION_DISMISSED: 'dismissed' },
+    broadcastToAllWindows: (channel: string, payload: { request?: InteractionRequest }) => {
+      if (channel !== interactionRequestChannel || !payload.request) return;
+      const { requestId } = payload.request;
+      registrations.get(requestId)?.();
+      registrations.delete(requestId);
+    },
+    MAKER_PUSH: { INTERACTION_REQUEST: interactionRequestChannel, INTERACTION_DISMISSED: 'dismissed' },
     handleAgentIslandInteractionAfterBroadcast: vi.fn(), handleAgentIslandInteractionDismissed: vi.fn(),
     dismissRendererInteraction: dismiss, persistInteractionDecision: vi.fn(),
     goalAskAnswerObserver: null, ghostSetupInteractionBridge: { cleanupForSession: vi.fn() },
@@ -97,9 +106,15 @@ function harness() {
       onCancel: () => true,
     }) : undefined;
     const settled = vi.fn();
+    // The real listener broadcasts only after registering the pending request.
+    const registered = new Promise<void>(resolve => { registrations.set(id, resolve); });
     const promise = listeners.get(sessionId)!({ kind, requestId: id, ...(delivery ? { delivery } : {}), toolName: 'Shell', input: {}, ...(isBlocking === undefined ? {} : { isBlocking }) } as InteractionRequest, signal);
     void promise.then(settled);
-    return { promise, settled, lease };
+    const waitUntilRegistered = () => Promise.race([
+      registered,
+      promise.then(() => { throw new Error(`Interaction ${id} settled before registration`); }),
+    ]);
+    return { promise, settled, lease, waitUntilRegistered };
   };
   return { ...runtime, request, entries, dismiss, setSharedTask: (peer?: SharedTaskPeerCapture) => { sharedTask = peer; } };
 }
@@ -142,8 +157,8 @@ it.each(['ask_user_question', 'plan_review'] as const)('rejects guest decisions 
   const decision: InteractionDecision = kind === 'ask_user_question'
     ? { kind, answers: { choice: 'yes' } } : { kind, behavior: 'allow' };
   const payload = { channel: 'maker:resolve-interaction', args: [kind, decision] };
+  await p.waitUntilRegistered();
   assertSharedTaskInvoke(peer, payload);
-  await Promise.resolve();
   const [taken] = h.take('task');
   expect(h.entries.get(kind).migrated).toBe(true);
   expect(() => assertSharedTaskInvoke(peer, payload)).toThrow('PERMISSION_DENIED');
@@ -196,6 +211,7 @@ it('times out an untouched optional question but keeps an active editor pending'
   const untouched = h.request('untouched', 'idle-task', 'ask_user_question', undefined, undefined, false);
   const active = h.request('active', 'editing-task', 'ask_user_question', undefined, undefined, false);
   const blocking = h.request('blocking', 'blocking-task', 'ask_user_question');
+  await Promise.all([untouched.waitUntilRegistered(), active.waitUntilRegistered(), blocking.waitUntilRegistered()]);
   await vi.advanceTimersByTimeAsync(MINUTE);
   expect(untouched.settled).not.toHaveBeenCalled();
   expect(h.answer('active', { kind: 'ask_user_question', answers: {}, inProgress: true })).toBe(true);
