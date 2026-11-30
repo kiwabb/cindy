@@ -206,6 +206,33 @@ afterEach(() => {
 });
 
 describe('local history view retires completed bodies', () => {
+  it('merges and clears the companion voice hint on the original assistant reply', async () => {
+    const sessionId = sid();
+    await openSession(sessionId);
+    try {
+      const rows = rowsBySession.get(sessionId)!;
+      const original = rows[1];
+      const revision = 'a'.repeat(64);
+      const withVoice = { ...original, companionVoiceRevision: revision };
+      rows[1] = withVoice;
+      onCreatedCb?.({ sessionId, message: withVoice }, OWNER_STAMP);
+      await flush();
+      expect(makerChatStore.getSnapshot(sessionId).messages.find(row => row.clientId === original.clientId))
+        .toMatchObject({ content: 'old answer', companionVoiceRevision: revision });
+      await getRemoteHistoryView(sessionId)!.refresh();
+      expect(renderedClientIds(sessionId).filter(id => id === original.clientId)).toHaveLength(1);
+      rows[1] = original;
+      onCreatedCb?.({ sessionId, message: original }, OWNER_STAMP);
+      await flush();
+      expect(makerChatStore.getSnapshot(sessionId).messages.find(row => row.clientId === original.clientId))
+        .toMatchObject({ content: 'old answer' });
+      expect(makerChatStore.getSnapshot(sessionId).messages.find(row => row.clientId === original.clientId)?.companionVoiceRevision)
+        .toBeNull();
+    } finally {
+      makerChatStore.purgeSession(sessionId);
+    }
+  });
+
   // Unit regression: review/preview still consume file-edit metadata from the
   // raw store. Exercise foreground, background and borrowed-detail retirement;
   // the existing protected-output cases only cover interactions and media.

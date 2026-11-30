@@ -485,6 +485,7 @@ export interface AskUserQuestionItem {
 }
 
 export interface ChatMessage {
+  companionVoiceRevision?: string | null;
   /** Local durable-push order, retained by the display cache. */
   cacheReceipt?: HistoryCacheReceipt;
   /** Private Bot reply provenance, projected from persisted/live agent metadata. */
@@ -5576,7 +5577,7 @@ function hydratePersistedMessage(
   // even after the host has delivered a source-free row.
   for (const field of [
     'automationOrigin', 'sourceDevice', 'sourcePlugin', 'sourceGroup',
-    'hookSource', 'sharedAuthorName', 'sharedAuthorMemberId',
+    'hookSource', 'sharedAuthorName', 'sharedAuthorMemberId', 'companionVoiceRevision',
   ] as const) {
     if (persisted[field] === undefined) delete hydrated[field];
   }
@@ -5732,7 +5733,7 @@ function shallowEqualChatMessage(a: ChatMessage, b: ChatMessage): boolean {
   const aKeys = Object.keys(a) as Array<keyof ChatMessage>;
   const bKeys = Object.keys(b) as Array<keyof ChatMessage>;
   if (aKeys.length !== bKeys.length) return false;
-  return aKeys.every((key) => Object.is(a[key], b[key]));
+  return aKeys.every((key) => Object.hasOwn(b, key) && Object.is(a[key], b[key]));
 }
 
 function isoFromEpochMs(value: unknown, fallbackMs = Date.now()): string {
@@ -9350,6 +9351,9 @@ function initGlobalListeners(options: GlobalListenerOptions = {}): void {
     clearRemoteOptimisticSend(sessionId, mapped.clientId);
     const current = getOrCreateState(sessionId);
     const existing = current.messages.find((candidate) => candidate.clientId === mapped.clientId);
+    // A durable update without the hint revokes playback in cached history, too.
+    if (mapped.role === 'assistant' && !mapped.companionVoiceRevision &&
+        existing?.companionVoiceRevision !== undefined) mapped.companionVoiceRevision = null;
     if (existing?.cacheHydrated || existing?.cacheReceipt) {
       // This is a live body now; it must not inherit the replaced cache's order or provenance.
       mapped.cacheHydrated = false;
@@ -20615,6 +20619,8 @@ function mapServerMessages(serverMsgs: Message[]): ChatMessage[] {
     return {
       clientId: m.clientId,
       role: m.role,
+      ...(m.role === 'assistant' && m.companionVoiceRevision
+        ? { companionVoiceRevision: m.companionVoiceRevision } : {}),
       content: typeof m.content === 'string' ? m.content : JSON.stringify(m.content),
       ...(m.role === 'assistant' ? { sourceGroup: readMessageSourceGroup(m.agentMeta) } : {}),
       ...(followUpOrigin?.kind === 'scheduler' ? { automationOrigin: followUpOrigin } : {}),

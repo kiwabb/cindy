@@ -534,6 +534,8 @@ contextBridge.exposeInMainWorld('electronAPI', {
         ipcRenderer.invoke('local-db:sessions:ack-interrupted', id),
     },
     messages: {
+      companionVoice: (sessionId: string, clientId: string): Promise<string | undefined> =>
+        ipcRenderer.invoke('local-db:messages:companion-voice', sessionId, clientId),
       list: (
         sessionId: string,
         opts?: { limit?: number; before?: string; beforeTs?: number },

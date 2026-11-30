@@ -21,10 +21,12 @@
  * 删除顺序(防坏账):先条件删账、后删字节。失败方向永远是"账没了文件还在"
  * (孤魂,无害,对账工具可见),绝不产生"账在文件没了"(聊天缺图)。删字节前
  * 再复查一次账——ingest 是"先字节后记账",并发 re-ingest 可能刚把账补回来;
- * 复查后仍存在纳秒级 unlink 竞态窗口,由缓冲期(72h 未动的内容恰在此刻重灌
+ * 伙伴照片首次挂引用从验字节到提交与这里共用 hash 锁。其它导入器的复查后
+ * 仍存在 unlink 竞态窗口,由缓冲期(72h 未动的内容恰在此刻重灌
  * 的概率趋零)+ 对账工具"只报"兜底。
  */
 
+import { withBlobLifecycleLock } from './blobLifecycleLock.js';
 import { createLogger } from '../logger';
 import * as blobStore from './blobStore.desktop';
 import * as ledger from './ledger';
@@ -129,28 +131,30 @@ export async function deleteZeroRefBlobs(
   const result: DeleteResult = { deleted: 0, freedBytes: 0, skipped: 0 };
   for (const hash of params.hashes) {
     try {
-      if (params.live.has(hash)) {
-        result.skipped++;
-        continue;
-      }
-      const info = await ledger.getBlobInfo(hash, db);
-      if (!info) {
-        result.skipped++;
-        continue;
-      }
-      const removed = await ledger.deleteZeroRefBlobRecord(hash, cutoff, db);
-      if (!removed) {
-        result.skipped++;
-        continue;
-      }
-      // 复查:并发 re-ingest(先字节后记账)可能刚把账补回来——那字节归新账管。
-      if (await ledger.getBlobInfo(hash, db)) {
-        result.skipped++;
-        continue;
-      }
-      await blobStore.deleteBlobFile(hash, info.ext);
-      result.deleted++;
-      result.freedBytes += info.bytes;
+      await withBlobLifecycleLock(hash, async () => {
+        if (params.live.has(hash)) {
+          result.skipped++;
+          return;
+        }
+        const info = await ledger.getBlobInfo(hash, db);
+        if (!info) {
+          result.skipped++;
+          return;
+        }
+        const removed = await ledger.deleteZeroRefBlobRecord(hash, cutoff, db);
+        if (!removed) {
+          result.skipped++;
+          return;
+        }
+        // 复查:并发 re-ingest(先字节后记账)可能刚把账补回来——那字节归新账管。
+        if (await ledger.getBlobInfo(hash, db)) {
+          result.skipped++;
+          return;
+        }
+        await blobStore.deleteBlobFile(hash, info.ext);
+        result.deleted++;
+        result.freedBytes += info.bytes;
+      });
     } catch (err) {
       result.skipped++;
       log.warn('zero-ref delete failed for one blob', {
@@ -209,33 +213,35 @@ export async function evictCacheBlobs(
   const result: DeleteResult = { deleted: 0, freedBytes: 0, skipped: 0 };
   for (const hash of params.hashes) {
     try {
-      params.assertStillValid?.();
-      if (params.live.has(hash)) {
-        result.skipped++;
-        continue;
-      }
-      const info = await ledger.getBlobInfo(hash, db);
-      if (!info) {
-        result.skipped++;
-        continue;
-      }
-      const removed = await ledger.deleteCacheBlobRecord(hash, db, params.integration);
-      if (!removed) {
-        if (params.integration === 'remote-media') {
-          params.assertStillValid?.();
-          await ledger.removeIntegrationCacheRefs(hash, params.integration, db);
+      await withBlobLifecycleLock(hash, async () => {
+        params.assertStillValid?.();
+        if (params.live.has(hash)) {
+          result.skipped++;
+          return;
         }
-        result.skipped++;
-        continue;
-      }
-      if (await ledger.getBlobInfo(hash, db)) {
-        result.skipped++;
-        continue;
-      }
-      params.assertStillValid?.();
-      await blobStore.deleteBlobFile(hash, info.ext);
-      result.deleted++;
-      result.freedBytes += info.bytes;
+        const info = await ledger.getBlobInfo(hash, db);
+        if (!info) {
+          result.skipped++;
+          return;
+        }
+        const removed = await ledger.deleteCacheBlobRecord(hash, db, params.integration);
+        if (!removed) {
+          if (params.integration === 'remote-media') {
+            params.assertStillValid?.();
+            await ledger.removeIntegrationCacheRefs(hash, params.integration, db);
+          }
+          result.skipped++;
+          return;
+        }
+        if (await ledger.getBlobInfo(hash, db)) {
+          result.skipped++;
+          return;
+        }
+        params.assertStillValid?.();
+        await blobStore.deleteBlobFile(hash, info.ext);
+        result.deleted++;
+        result.freedBytes += info.bytes;
+      });
     } catch (err) {
       result.skipped++;
       log.warn('cache evict failed for one blob', {

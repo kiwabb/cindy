@@ -1,3 +1,6 @@
+import { runCompanionVoiceTransaction, reconcileCompanionVoiceMutation, invalidateCompanionVoiceOnEdit } from '../worker/opHandlers/companionVoiceTx.js';
+import { COMPANION_MEDIA_CLIENT_PREFIX } from '../../../shared/companionMediaReceipt.js';
+import { applyCompanionPhotoRef } from '../worker/opHandlers/companionMediaRef.js';
 import { PROJECT_ARCHIVE_GUARD_SQL } from '../projectArchiveGuard.js';
 import { deleteDeletedSessionViewStates, saveMcpAppViewState, viewStateCardSql, assertViewStateCard } from '../worker/opHandlers/mcpAppViewState.js';
 import { fastModeToStorage } from '@cindy/maker-shared';
@@ -32,6 +35,11 @@ import { isSqliteCorruption, createCorruptDbUnavailableError } from './sqliteCor
 import { isBackgroundDbRpc } from './rpcAdmission.js';
 
 const WORKER_CODE = `
+const runCompanionVoiceTransaction = ${runCompanionVoiceTransaction.toString()};
+const reconcileCompanionVoiceMutation = ${reconcileCompanionVoiceMutation.toString()};
+const invalidateCompanionVoiceOnEdit = ${invalidateCompanionVoiceOnEdit.toString()};
+const COMPANION_MEDIA_CLIENT_PREFIX = ${JSON.stringify(COMPANION_MEDIA_CLIENT_PREFIX)};
+const applyCompanionPhotoRef = ${applyCompanionPhotoRef.toString()};
 const isSqliteCorruption = ${isSqliteCorruption.toString()};
 const createCorruptDbUnavailableError = ${createCorruptDbUnavailableError.toString()};
 let corruptionError = null;
@@ -508,7 +516,7 @@ function dispatchTransaction(readyDb, payload) {
     case 'recentWorkdirs.removeWindowsIdentity':
       return recentWorkdirsRemoveWindowsIdentity(readyDb, request.args);
     case 'pluginUsage.execute': return runPluginUsageTransaction(readyDb, request.args);
-    case 'sessionImport.execute': return runSessionImportTransaction(readyDb, request.args);
+    case 'sessionImport.execute': return runSessionImportTransaction(readyDb, request.args, reconcileCompanionVoiceMutation);
     case 'taskTags.execute': return runTaskTagsTransaction(readyDb, request.args);
     case 'projectAliases.replaceIdentity':
       return projectAliasesReplaceIdentity(readyDb, request.args);
@@ -520,6 +528,8 @@ function dispatchTransaction(readyDb, payload) {
       return contextRebuild(readyDb, request.args);
     case 'mcpApps.viewState.save':
       return saveMcpAppViewState(readyDb, request.args);
+    case 'companionVoice.attach':
+      return runCompanionVoiceTransaction(readyDb, request.args, value => crypto.createHash('sha256').update(value).digest('hex'));
     case 'message.insert':
       return messageInsert(readyDb, request.args);
     case 'message.updateContent':
@@ -828,12 +838,27 @@ function messageInsert(readyDb, args) {
     // Connection-local stages never enter history, counts or persistent FTS.
     // SQLite discards them automatically when this worker exits.
     if (payload.publication) {
-      readyDb.exec('CREATE TEMP TABLE IF NOT EXISTS cindy_pending_message_publications (id TEXT PRIMARY KEY, client_id TEXT NOT NULL, session_id TEXT NOT NULL, role TEXT NOT NULL, content TEXT NOT NULL, tool_use_id TEXT, agent_meta TEXT, agent_kind TEXT, created_at INTEGER NOT NULL)');
+      readyDb.exec('CREATE TEMP TABLE IF NOT EXISTS cindy_pending_message_publications (id TEXT PRIMARY KEY, client_id TEXT NOT NULL, session_id TEXT NOT NULL, role TEXT NOT NULL, content TEXT NOT NULL, tool_use_id TEXT, agent_meta TEXT, agent_kind TEXT, created_at INTEGER NOT NULL, sealed INTEGER NOT NULL DEFAULT 0)');
     }
-    if (payload.publication === 'publish') {
+    if ((payload.companionMedia || clientId.startsWith(COMPANION_MEDIA_CLIENT_PREFIX)) && payload.finalAdmission !== true) {
+      throw new Error('Companion media requires final admission');
+    }
+    if (payload.finalAdmission === true && !(
+      payload.publication === 'stage' || payload.publication === 'seal' ||
+      payload.publication === 'publish' || payload.publication === 'discard'
+    )) {
+      throw new Error('Final admission requires a staged publication');
+    }
+    if (payload.publication === 'seal') {
+      if (payload.finalAdmission !== true) throw new Error('Final admission is required to seal');
       changes = readyDb.prepare(
-        'INSERT INTO messages (id, client_id, session_id, role, content, tool_use_id, agent_meta, agent_kind, created_at) SELECT id, client_id, session_id, role, content, tool_use_id, agent_meta, agent_kind, created_at FROM temp.cindy_pending_message_publications WHERE id = ? AND session_id = ? AND client_id = ?',
+        'UPDATE temp.cindy_pending_message_publications SET sealed = 1 WHERE id = ? AND session_id = ? AND client_id = ? AND sealed = 0',
       ).run(id, sessionId, clientId).changes;
+    } else if (payload.publication === 'publish') {
+      changes = readyDb.prepare(
+        'INSERT INTO messages (id, client_id, session_id, role, content, tool_use_id, agent_meta, agent_kind, created_at) SELECT id, client_id, session_id, role, content, tool_use_id, agent_meta, agent_kind, created_at FROM temp.cindy_pending_message_publications WHERE id = ? AND session_id = ? AND client_id = ? AND sealed = ? AND role = ? AND content = ? AND tool_use_id IS ? AND agent_meta IS ? AND agent_kind IS ? AND created_at = ?',
+      ).run(id, sessionId, clientId, payload.finalAdmission === true ? 1 : 0,
+        role, content, toolUseId, agentMeta, agentKind, createdAt).changes;
       if (changes > 0) readyDb.prepare('DELETE FROM temp.cindy_pending_message_publications WHERE id = ? AND session_id = ?').run(id, sessionId);
     } else if (payload.publication === 'rollback') {
       // CAS the complete published row; never remove a replacement or edited row.
@@ -855,6 +880,16 @@ function messageInsert(readyDb, args) {
         'INSERT INTO messages (id, client_id, session_id, role, content, tool_use_id, agent_meta, agent_kind, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)',
       ).run(id, clientId, sessionId, role, content, toolUseId, agentMeta, agentKind, createdAt).changes;
     }
+    if (changes > 0 && payload.publication === 'rollback' && agentMeta &&
+        readyDb.prepare("SELECT json_type(CASE WHEN json_valid(?) THEN ? END, '$.companionVoice') AS kind")
+          .get(agentMeta, agentMeta).kind === 'object') {
+      readyDb.prepare("DELETE FROM media_refs WHERE id = ? AND ref_kind = 'message' AND ref_id = ? AND origin_session_id = ?")
+        .run('companion-voice:' + id, id, sessionId);
+    }
+    if (changes > 0 && payload.companionMedia && payload.publication === 'publish') {
+      applyCompanionPhotoRef(readyDb,
+        { id, sessionId, clientId, role, content, agentMeta, createdAt }, payload.companionMedia);
+    }
     if (changes > 0 && (!payload.publication || payload.publication === 'publish' || payload.publication === 'rollback')) {
       if (role === 'user' || role === 'assistant') {
         readyDb.prepare(
@@ -874,6 +909,7 @@ function messageUpdateContent(readyDb, args) {
   const clientId = expectString(payload.clientId, 'clientId');
   const content = expectString(payload.content, 'content');
   return readyDb.transaction(() => {
+    invalidateCompanionVoiceOnEdit(readyDb, sessionId, clientId, content);
     const changes = readyDb.prepare(
       'UPDATE messages SET content = ? WHERE session_id = ? AND client_id = ?',
     ).run(content, sessionId, clientId).changes;
@@ -1989,6 +2025,7 @@ function sessionTreeRehydrate(readyDb, args) {
         content = mergeTreeUserAttachments(row.content, source);
         agentMeta = mergeTreeUserAgentMeta(row.agentMeta, source);
       }
+      agentMeta = reconcileCompanionVoiceMutation(readyDb, sessionId, row.clientId, content, row.role, agentMeta);
       upsert.run(row.id, row.clientId, sessionId, row.role, content, row.toolUseId, agentMeta, row.agentKind, row.createdAt);
     }
     readyDb.prepare('UPDATE sessions SET cleared_at = NULL, context_tokens = ?, context_window = ?, updated_at = ?, list_preview = NULL, list_preview_role = NULL, list_message_count = NULL WHERE id = ?').run(contextTokens, contextWindow, now, sessionId);

@@ -1,3 +1,5 @@
+import { preserveCompanionVoiceMeta } from '../companionVoiceMeta.js';
+import { COMPANION_MEDIA_CLIENT_PREFIX } from '../../../shared/companionMediaReceipt.js';
 import { projectHandoffPreview, type HandoffCoverage } from '../../maker-ipc/agentHandoff.js';
 import { commitContextRebuildWithPorts } from '../contextRebuildPersistence.js';
 import { rebroadcastAgentSwitchBoundaryWith } from '../agentSwitchRows.js';
@@ -5,6 +7,7 @@ import { parseAgentMetaRecord, patchMessageAgentMetaWithResultRow, findVisibleTo
   writeMessageContentRow, rollbackAssistantMessageRow, readVisiblePiUserEntry } from '../messageMutations.js';
 import type { MessageAgentMetaPatchResult, VisibleToolUseMessageLink } from '../messageMutations.js';
 export type { MessageAgentMetaPatchResult, VisibleToolUseMessageLink } from '../messageMutations.js';
+import type { CompanionPhotoPublication } from '../client/tx/types.js';
 import { writeMessageRow } from '../messageWrite.js';
 import { scheduleNativeHistoryBackupCleanup } from '../../remote-agent/controller/nativeHistoryBackup.js';
 /**
@@ -289,15 +292,30 @@ export const readMessagesList = createReadMessagesList({
   isDeviceLinkCaller: isDeviceLinkInvoke,
 });
 
-function stripPlanningProjectionFromIpc(meta: unknown): Record<string, unknown> | null {
+function stripHostMetadataFromIpc(meta: unknown): Record<string, unknown> | null {
   if (!meta) return null;
   const value = { ...(meta as Record<string, unknown>) };
   delete value.companionPlanningReceipt;
+  delete value.companionMedia;
+  delete value.companionVoice;
+  delete value.autoReviewUserText;
   return value;
 }
 
-async function assertPlanningEvidenceNotEdited(sessionId: string, clientId: string, content?: unknown) {
-  const [row] = await getDbClient().drizzle.select({ role: messages.role, content: messages.content })
+function captureMessageIpcOwner() {
+  const ownerScope = captureOwnerBroadcastScope();
+  const dbClient = getDbClient();
+  const isCurrent = () => isOwnerBroadcastScopeCurrent(ownerScope) && dbClient === getDbClient();
+  const assertCurrent = () => {
+    if (!isCurrent()) throwIpcError('INVALID_PARAMS', 'Owner scope changed');
+  };
+  return { dbClient, ownerScope, isCurrent, assertCurrent };
+}
+
+async function assertPlanningEvidenceNotEdited(
+  db: ReturnType<typeof getDbClient>['drizzle'], sessionId: string, clientId: string, content?: unknown,
+) {
+  const [row] = await db.select({ role: messages.role, content: messages.content })
     .from(messages).where(and(eq(messages.sessionId, sessionId), eq(messages.clientId, clientId),
       or(eq(messages.role, 'tool_use'), eq(messages.role, 'tool_result')))).limit(1);
   if (!row) return;
@@ -608,6 +626,7 @@ export function registerMessageIpc(
       createdAt?: unknown;
     };
     const cid = requireString(b.clientId, 'clientId');
+    if (cid.startsWith(COMPANION_MEDIA_CLIENT_PREFIX)) throwIpcError('INVALID_PARAMS', 'clientId is reserved');
     if (typeof b.role !== 'string' || !VALID_ROLES.has(b.role as MessageRole)) {
       throwIpcError('INVALID_PARAMS', 'role 不合法');
     }
@@ -633,16 +652,18 @@ export function registerMessageIpc(
     }
 
     if (isPlanningReceiptEvidence(b.role, b.content)) throwIpcError('INVALID_PARAMS', 'Planning tool evidence is host-owned');
-    const ipcMeta = stripPlanningProjectionFromIpc(b.agentMeta);
-    if (ipcMeta) delete ipcMeta.autoReviewUserText;
-    return createMessage(sid, {
+    const ipcMeta = stripHostMetadataFromIpc(b.agentMeta);
+    const owner = captureMessageIpcOwner();
+    const message = await createMessage(sid, {
       clientId: cid,
       role: b.role as MessageRole,
       content: b.content,
       toolUseId: typeof b.toolUseId === 'string' ? b.toolUseId : undefined,
       agentMeta: ipcMeta as AgentMeta | null,
       createdAt,
-    });
+    }, { broadcastOwnerScope: owner.ownerScope, shouldBroadcast: owner.isCurrent });
+    owner.assertCurrent();
+    return message;
   });
 
   // rewind-session：把 SDK echo 出的 user 消息 cc 元信息（uuid / sdkSessionId）
@@ -652,21 +673,25 @@ export function registerMessageIpc(
     async (_e, sessionId: unknown, clientId: unknown, agentMeta: unknown) => {
       const sid = requireString(sessionId, 'sessionId');
       const cid = requireString(clientId, 'clientId');
+      if (cid.startsWith(COMPANION_MEDIA_CLIENT_PREFIX)) throwIpcError('INVALID_PARAMS', 'clientId is reserved');
       if (agentMeta !== null && (typeof agentMeta !== 'object' || Array.isArray(agentMeta))) {
         throwIpcError('INVALID_PARAMS', 'agentMeta 必须是对象或 null');
       }
-      const ownerScope = captureOwnerBroadcastScope();
-      const db = getDbClient().drizzle;
-      await assertPlanningEvidenceNotEdited(sid, cid);
-      if (!isOwnerBroadcastScopeCurrent(ownerScope)) throwIpcError('INVALID_PARAMS', 'Owner scope changed');
-      const ipcMeta = stripPlanningProjectionFromIpc(agentMeta);
-      if (ipcMeta) delete ipcMeta.autoReviewUserText;
+      const owner = captureMessageIpcOwner();
+      const db = owner.dbClient.drizzle;
+      await assertPlanningEvidenceNotEdited(db, sid, cid);
+      owner.assertCurrent();
+      const ipcMeta = stripHostMetadataFromIpc(agentMeta);
       const serialized = ipcMeta ? JSON.stringify(ipcMeta) : null;
-      // Preserve Host-authored evidence atomically; the renderer may neither mint nor replace it.
-      await db.update(messages).set({ agentMeta: sql`CASE
+      // Preserve both host receipts in the same replacement.
+      const ownerEvidence = sql`CASE
         WHEN json_valid(${messages.agentMeta}) AND json_type(${messages.agentMeta}, '$.autoReviewUserText') IN ('text', 'object')
         THEN json_set(${serialized ?? '{}'}, '$.autoReviewUserText', json_extract(${messages.agentMeta}, '$.autoReviewUserText'))
-        ELSE ${serialized} END` }).where(and(eq(messages.sessionId, sid), eq(messages.clientId, cid)));
+        ELSE ${serialized} END`;
+      await db.update(messages).set({
+        agentMeta: preserveCompanionVoiceMeta(ownerEvidence),
+      }).where(and(eq(messages.sessionId, sid), eq(messages.clientId, cid)));
+      owner.assertCurrent();
     },
   );
 
@@ -675,17 +700,19 @@ export function registerMessageIpc(
     async (_e, sessionId: unknown, clientId: unknown, content: unknown) => {
       const sid = requireString(sessionId, 'sessionId');
       const cid = requireString(clientId, 'clientId');
-      const ownerScope = captureOwnerBroadcastScope();
-      await assertPlanningEvidenceNotEdited(sid, cid, content);
-      if (!isOwnerBroadcastScopeCurrent(ownerScope)) throwIpcError('INVALID_PARAMS', 'Owner scope changed');
+      if (cid.startsWith(COMPANION_MEDIA_CLIENT_PREFIX)) throwIpcError('INVALID_PARAMS', 'clientId is reserved');
+      const owner = captureMessageIpcOwner();
+      await assertPlanningEvidenceNotEdited(owner.dbClient.drizzle, sid, cid, content);
+      owner.assertCurrent();
       // User edits invalidate authored text. Card display PATCHes cannot alter the
       // independent Host-accepted answer (older renderers still send those PATCHes).
-      await getDbClient().drizzle.update(messages).set({
+      await owner.dbClient.drizzle.update(messages).set({
         agentMeta: sql`CASE WHEN json_valid(${messages.agentMeta})
           THEN json_remove(${messages.agentMeta}, '$.autoReviewUserText') ELSE ${messages.agentMeta} END`,
       }).where(and(eq(messages.sessionId, sid), eq(messages.clientId, cid), eq(messages.role, 'user')));
-      if (!isOwnerBroadcastScopeCurrent(ownerScope)) throwIpcError('INVALID_PARAMS', 'Owner scope changed');
-      const msg = await updateMessageContent(sid, cid, content);
+      owner.assertCurrent();
+      const msg = await updateMessageContent(sid, cid, content, undefined, undefined, owner);
+      owner.assertCurrent();
       if (!msg) throwIpcError('NOT_FOUND', 'Message 不存在');
       return msg;
     },
@@ -1294,19 +1321,24 @@ export async function updateMessageContent(
   content: unknown,
   autoReviewAnswer?: { text: string; acceptedAt: number },
   finalSnapshot?: { isCurrent: () => boolean },
+  ipcOwner?: ReturnType<typeof captureMessageIpcOwner>,
 ): Promise<Message | null> {
-  const ownerScope = captureOwnerBroadcastScope();
-  const dbClient = getDbClient();
+  const ownerScope = ipcOwner ? ipcOwner.ownerScope : captureOwnerBroadcastScope();
+  const dbClient = ipcOwner?.dbClient ?? getDbClient();
   const db = dbClient.drizzle;
-  const isCurrent = () => isOwnerBroadcastScopeCurrent(ownerScope) && finalSnapshot?.isCurrent() !== false;
+  const isCurrent = () => isOwnerBroadcastScopeCurrent(ownerScope) && ipcOwner?.isCurrent() !== false
+    && finalSnapshot?.isCurrent() !== false;
+  ipcOwner?.assertCurrent();
   const [original] = finalSnapshot
     ? await db.select().from(messages).where(and(eq(messages.sessionId, sessionId),
       eq(messages.clientId, clientId), eq(messages.role, 'assistant'), isNull(messages.rewindAt))).limit(1)
     : [];
   if (finalSnapshot && (!original || !isCurrent())) return null;
   const updated = await writeMessageContentRow(dbClient, sessionId, clientId, content, autoReviewAnswer);
+  ipcOwner?.assertCurrent();
   const row: MessageRow | undefined = updated
     ? (await restoreTaskImageRows(dbClient, [updated]))[0] : undefined;
+  ipcOwner?.assertCurrent();
   if (row && (!finalSnapshot || isCurrent())) {
     // 挂账钩子同样覆盖"先摘要 create、后全文 update"的 tool_result 顺序
     // (review P2:vendor 事件顺序一变,首现于 update 的 blob URL 若不在这里
@@ -1396,6 +1428,8 @@ export async function createMessage(
     requireNewPublication?: true;
     /** Host delivery owns its guarded attachment commit and compensation. */
     deferMediaRefs?: boolean;
+    /** Host-only: publish a generated photo with its native message reference in one transaction. */
+    companionMedia?: CompanionPhotoPublication;
     /**
      * Optional clear-boundary compare-and-set for optimistic user sends.  The
      * insert is accepted only while the session still has this exact
@@ -1450,7 +1484,7 @@ export async function createMessage(
     body.role === 'user' &&
     opts !== undefined &&
     Object.prototype.hasOwnProperty.call(opts, 'expectedClearBoundaryMs');
-  if (!opts?.deferMediaRefs) {
+  if (!opts?.deferMediaRefs && !opts?.companionMedia) {
     const mediaWrite = trackMessageMediaWrite(dbClient, row.id, commitMediaRefs());
     if (shouldAwaitMediaRefs) await mediaWrite;
   }
@@ -1490,7 +1524,7 @@ export async function updateAgentMeta(
   const db = getDbClient().drizzle;
   await db
     .update(messages)
-    .set({ agentMeta: agentMetaJson })
+    .set({ agentMeta: preserveCompanionVoiceMeta(sql`${agentMetaJson}`) })
     .where(and(eq(messages.sessionId, sessionId), eq(messages.clientId, clientId)));
 }
 

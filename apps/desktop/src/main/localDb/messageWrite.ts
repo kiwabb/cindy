@@ -1,5 +1,8 @@
+import { COMPANION_MEDIA_CLIENT_PREFIX } from '../../shared/companionMediaReceipt.js';
 import { createId } from '@paralleldrive/cuid2';
 import { and, eq } from 'drizzle-orm';
+import type { CompanionPhotoPublication } from './client/tx/types.js';
+import { isDbTransportOutcomeUnknown } from './client/DbTransport.js';
 import type { DbClient } from './client/DbClient.js';
 import { messages, sessions } from './schema.js';
 import { messageCreateToRow } from './mapper.js';
@@ -18,6 +21,7 @@ export interface MessageWriteBody {
 export interface MessageWriteOptions {
   expectedClearBoundaryMs?: number | null;
   beforePublish?: () => Promise<void>;
+  companionMedia?: CompanionPhotoPublication;
   requireNoUserMessage?: boolean;
 }
 
@@ -31,6 +35,9 @@ export async function writeMessageRow(
   opts?: MessageWriteOptions,
 ): Promise<{ row: MessageRow; created: boolean }> {
   const db = dbClient.drizzle;
+  // Host media jobs stage and seal only TEMP state. Readers see them after final admission.
+  const finalAdmission = body.clientId.startsWith(COMPANION_MEDIA_CLIENT_PREFIX) || opts?.companionMedia !== undefined;
+  if (finalAdmission && !opts?.beforePublish) throw new Error('Final admission requires guarded publication');
   const guarded =
     opts !== undefined && Object.prototype.hasOwnProperty.call(opts, 'expectedClearBoundaryMs');
   const expected = guarded ? opts?.expectedClearBoundaryMs : undefined;
@@ -62,7 +69,9 @@ export async function writeMessageRow(
     guarded && expected !== null && expected !== undefined
       ? Math.max(body.createdAt ?? now, expected + 1)
       : (body.createdAt ?? now);
-  const insertRow = messageCreateToRow(id, sessionId, body, visibleCreatedAt);
+  const agentMeta = body.agentMeta ? { ...body.agentMeta } : body.agentMeta;
+  if (agentMeta) delete (agentMeta as AgentMeta & { companionVoice?: unknown }).companionVoice;
+  const insertRow = messageCreateToRow(id, sessionId, { ...body, agentMeta }, visibleCreatedAt);
   const insertArgs = {
     id: insertRow.id,
     clientId: insertRow.clientId,
@@ -75,6 +84,8 @@ export async function writeMessageRow(
     createdAt: insertRow.createdAt,
     guarded,
     expectedClearBoundaryMs: guarded ? (expected ?? null) : undefined,
+    ...(finalAdmission ? { finalAdmission: true } : {}),
+    ...(opts?.companionMedia ? { companionMedia: opts.companionMedia } : {}),
     ...(opts?.requireNoUserMessage ? { requireNoUserMessage: true } : {}),
   };
   try {
@@ -84,6 +95,11 @@ export async function writeMessageRow(
     });
     if (opts?.beforePublish) {
       await opts.beforePublish();
+      if (finalAdmission) {
+        const sealed = await dbClient.tx('message.insert', { ...insertArgs, publication: 'seal' });
+        if (sealed.changes !== 1) throw new Error('Message publication lost its pending row');
+        await opts.beforePublish();
+      }
       try {
         const published = await dbClient.tx('message.insert', {
           ...insertArgs,
@@ -103,7 +119,11 @@ export async function writeMessageRow(
               eq(messages.clientId, body.clientId),
             ),
           )
-          .limit(1);
+          .limit(1)
+          .catch(readError => {
+            if (finalAdmission && isDbTransportOutcomeUnknown(error)) throw error;
+            throw readError;
+          });
         if (
           !committed ||
           committed.role !== insertArgs.role ||
@@ -116,13 +136,15 @@ export async function writeMessageRow(
         )
           throw error;
       }
-      // Keep this outside the lost-receipt recovery: a failed authorization
-      // check must never be mistaken for a successful committed publication.
-      try {
-        await opts.beforePublish();
-      } catch (error) {
-        await dbClient.tx('message.insert', { ...insertArgs, publication: 'rollback' });
-        throw error;
+      // Legacy guarded callers retain their existing post-commit compensation.
+      // With final admission, publish itself is the visibility point.
+      if (!finalAdmission) {
+        try {
+          await opts.beforePublish();
+        } catch (error) {
+          await dbClient.tx('message.insert', { ...insertArgs, publication: 'rollback' });
+          throw error;
+        }
       }
     }
     if (guarded && inserted.changes === 0) {
@@ -157,6 +179,7 @@ export async function writeMessageRow(
     }
   } catch (err) {
     if (opts?.beforePublish) {
+      if (finalAdmission && isDbTransportOutcomeUnknown(err)) throw err;
       await dbClient.tx('message.insert', { ...insertArgs, publication: 'discard' });
       throw err;
     }

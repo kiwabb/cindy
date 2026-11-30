@@ -865,19 +865,23 @@ function stripPrivilegedMarkdownTarget(target: MarkdownTarget): MarkdownTarget {
  * 抽成组件是为了能持 ref 并接入 `mediaPlaybackBus`,保证一次只播一个媒体
  * (新播放会自动 pause 其它 audio/video,切 session 时也会被显式停掉)。
  */
-function InlineXdtAudioPlayer({ src }: { src: string }) {
+export function InlineXdtAudioPlayer({ src, preload = 'metadata' }: { src: string; preload?: 'none' | 'metadata' }) {
   const audioRef = useRef<HTMLAudioElement | null>(null);
   useEffect(() => {
     const el = audioRef.current;
     if (!el) return;
-    return registerMedia(el);
-  }, []);
+    const unregister = registerMedia(el);
+    return () => {
+      if (preload === 'none' && !el.paused) el.pause();
+      unregister();
+    };
+  }, [preload]);
   return (
     // biome-ignore lint/a11y/useMediaCaption: Markdown 链接里的任意音频没有可用字幕源，不能伪造空 track。
     <audio
       ref={audioRef}
       controls
-      preload="metadata"
+      preload={preload}
       controlsList="nodownload"
       src={src}
     />

@@ -26,7 +26,7 @@ vi.mock('electron', () => ({
 const schema = await import('../../localDb/schema');
 const ledger = await import('../ledger');
 const blobStore = await import('../blobStore.desktop');
-const { scanCache, evictCacheBlobs } = await import('../recycler');
+const { scanCache, evictCacheBlobs, deleteZeroRefBlobs } = await import('../recycler');
 const { createStorageIpcHandlers } = await import('../storageIpc');
 
 const MIGRATION_0070 = path.resolve(__dirname, '../../../../drizzle/0070_woozy_harpoon.sql');
@@ -160,6 +160,7 @@ function makeHandlers(overrides?: {
     loadSnapshotPayloads: async () => overrides?.snapshotPayloads ?? [],
     getRegisteredDraftUrls: () => overrides?.registeredDraftUrls ?? [],
     db,
+    sharedCleanup: { removeZeroRefs: deleteZeroRefBlobs, evictCache: evictCacheBlobs, cleanTmp: blobStore.cleanupTmpFiles },
     legacyRootDir: legacyRoot,
     openLegacyImagesDir: overrides?.openLegacyImagesDir ?? (async () => false),
     clearLegacyImagesDir: overrides?.clearLegacyImagesDir ?? (async () => undefined),
@@ -277,6 +278,21 @@ describe('cleanup(执行:全类别 + 执行时重新取证)', () => {
     });
     expect(result.zeroRef).toEqual({ deleted: 0, freedBytes: 0, skipped: 1 });
     expect(await ledger.getBlobInfo(b.hash, db)).not.toBeNull();
+  });
+
+  it('keeps production shared rows and bytes without a compatible inventory provider', async () => {
+    const blob = await seedBlob('disabled-cleanup', { aged: true, isCache: true });
+    const handlers = createStorageIpcHandlers({
+      db, legacyRootDir: legacyRoot, getQueueScanTexts: () => [], loadSnapshotPayloads: async () => [],
+    });
+    const result = await handlers.cleanup({
+      draftUrls: [], zeroRefHashes: [blob.hash], evictCacheHashes: [blob.hash],
+      deadDirNames: [], cleanTmpFiles: true,
+    });
+    expect(result.zeroRef).toEqual({ deleted: 0, freedBytes: 0, skipped: 1 });
+    expect(result.cacheEvicted).toEqual({ deleted: 0, freedBytes: 0, skipped: 1 });
+    expect(await ledger.getBlobInfo(blob.hash, db)).not.toBeNull();
+    expect(fs.existsSync(blobStore.resolveHashRef(blob.hash, blob.ext).absPath)).toBe(true);
   });
 
   it('params 缺失抛 INVALID_PARAMS(规则 13)', async () => {

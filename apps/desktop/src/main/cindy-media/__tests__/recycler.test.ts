@@ -14,6 +14,7 @@ import { drizzle } from 'drizzle-orm/better-sqlite3';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { withBlobLifecycleLock } from '../blobLifecycleLock.js';
 import type { LedgerDb } from '../ledger';
 
 let tmpUserData = '';
@@ -142,6 +143,48 @@ describe('scanZeroRef(零引用候选)', () => {
 });
 
 describe('deleteZeroRefBlobs(安全删除顺序)', () => {
+  it('waits for same-hash companion publication and retains the new message reference', async () => {
+    const blob = await seedBlob('pending companion attachment', { ageMs: OLD });
+    let collection: ReturnType<typeof recycler.deleteZeroRefBlobs> | undefined;
+    await withBlobLifecycleLock(blob.hash, async () => {
+      collection = recycler.deleteZeroRefBlobs({ hashes: [blob.hash], live: new Set() }, db);
+      await ledger.addRef({ hash: blob.hash, refKind: 'message', refId: 'companion-message',
+        originSessionId: 'companion-session', originKind: 'tool' }, db);
+    });
+    expect(await collection).toEqual({ deleted: 0, freedBytes: 0, skipped: 1 });
+    expect(fs.existsSync(blobPath(blob.hash, blob.ext))).toBe(true);
+  });
+
+  it('holds the hash fence until byte unlink finishes if the recycler wins', async () => {
+    const blob = await seedBlob('recycler wins', { ageMs: OLD });
+    const remove = blobStore.deleteBlobFile;
+    const entered = Promise.withResolvers<void>();
+    const proceed = Promise.withResolvers<void>();
+    const unlink = vi.spyOn(blobStore, 'deleteBlobFile').mockImplementationOnce(async (...args) => {
+      entered.resolve();
+      await proceed.promise;
+      return remove(...args);
+    });
+    const collection = recycler.deleteZeroRefBlobs({ hashes: [blob.hash], live: new Set() }, db);
+    await entered.promise;
+    let passed = false;
+    const publisher = withBlobLifecycleLock(blob.hash, async () => {
+      passed = true;
+      return ledger.getBlobInfo(blob.hash, db);
+    });
+    await Promise.resolve();
+    try {
+      expect(passed).toBe(false);
+    } finally {
+      proceed.resolve();
+      await collection;
+      await publisher;
+      unlink.mockRestore();
+    }
+    expect(await publisher).toBeNull();
+    expect(fs.existsSync(blobPath(blob.hash, blob.ext))).toBe(false);
+  });
+
   it('删账成功后删字节,统计释放量', async () => {
     const b = await seedBlob('doomed', { ageMs: OLD });
     expect(fs.existsSync(blobPath(b.hash, b.ext))).toBe(true);

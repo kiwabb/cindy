@@ -1,3 +1,5 @@
+import { createHash } from 'node:crypto';
+import { Readable } from 'node:stream';
 /**
  * messagesWriteReadback.test.ts
  * ---------------------------------------------------------------------------
@@ -9,6 +11,7 @@
  *      createMessage happy path 在 INSERT 之后没有任何 SELECT。
  */
 import Database from 'better-sqlite3';
+import { ipcMain } from 'electron';
 import { drizzle } from 'drizzle-orm/better-sqlite3';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
@@ -22,6 +25,9 @@ const h = vi.hoisted(() => ({
   queries: [] as string[],
   mediaRefCalls: [] as Array<{ sessionId: string; role: string; content: unknown }>,
   nextIds: [] as string[],
+  voiceEpoch: 0,
+  voiceSnapshot: null as import('../../client/current').CurrentDbClientSnapshot | null,
+  openVoice: vi.fn(),
 }));
 
 vi.mock('@paralleldrive/cuid2', async importOriginal => {
@@ -71,10 +77,31 @@ vi.mock('../../../device-link/broadcast-tap', () => ({
 vi.mock('../../client/current', () => ({
   getDbClient: () => h.client,
   tryGetDbClient: () => h.client,
+  getCurrentDbClientSnapshot: () => h.voiceSnapshot,
 }));
 
-import { broadcastMessageRow, createMessage, updateMessageContent } from '../messages';
+vi.mock('../../../cindy-media/blobStore.desktop.js', async importOriginal => ({
+  ...await importOriginal<typeof import('../../../cindy-media/blobStore.desktop.js')>(),
+  openBlobFile: h.openVoice,
+}));
+vi.mock('../../../appSessionState.js', async importOriginal => {
+  const original = await importOriginal<typeof import('../../../appSessionState.js')>();
+  return {
+    ...original,
+    getActiveAppSession: () => h.voiceSnapshot
+      ? { mode: 'local', dataOwnerId: h.voiceSnapshot.userId, generation: h.voiceEpoch } : original.getActiveAppSession(),
+    activeOwnerScopeKey: () => h.voiceSnapshot ? 'fixture:' + h.voiceEpoch : original.activeOwnerScopeKey(),
+    isAppSessionBoundaryPending: () => h.voiceSnapshot ? false : original.isAppSessionBoundaryPending(),
+  };
+});
+
+import { broadcastMessageAgentMetaUpdate, broadcastMessageRow, createMessage, registerMessageIpc, updateMessageContent } from '../messages';
+import { createNativeCompanionMedia } from '../../../companion-media/nativeHost';
+import { createCompanionPhotoRows } from '../../../companion-media/photoRows.js';
+import { readMirrorRowsAfter } from '../../../companion-cloud/mirrorRowsAfter.js';
+import { createReadMessagesList } from '../localHistoryViewReader.js';
 import { messageToCamel } from '../../mapper';
+import { readCompanionVoicePlayback, serveCompanionVoicePlayback } from '../../../companion-media/voicePlayback.desktop.js';
 import { getMessagesForHistory } from '../../chatHistoryReader';
 import { setTaskChangeListener } from '../../taskEvents';
 import { GhostTaskEventIndex } from '../../../cindy-brain/taskEventIndex';
@@ -128,10 +155,27 @@ function setupDb(): void {
   };
 }
 
+function createPhotoLedger(sqlite: Database.Database): void {
+  sqlite.exec(`
+    ALTER TABLE sessions ADD COLUMN source TEXT;
+    UPDATE sessions SET source = 'bot';
+    CREATE TABLE bot_profiles(id TEXT, canonical_session_id TEXT, status TEXT);
+    CREATE TABLE bot_session_links(bot_id TEXT, session_id TEXT, role TEXT, archived_at INTEGER, profile_version INTEGER);
+    INSERT INTO bot_profiles VALUES ('bot', 's1', 'active');
+    INSERT INTO bot_session_links VALUES ('bot', 's1', 'canonical', NULL, 1);
+    CREATE TABLE media_blobs(hash TEXT PRIMARY KEY, is_cache INTEGER);
+    CREATE TABLE media_refs(id TEXT PRIMARY KEY, hash TEXT, ref_kind TEXT, ref_id TEXT, origin_session_id TEXT,
+      origin_kind TEXT, origin_id TEXT, created_at INTEGER);
+  `);
+}
+
 afterEach(() => {
   setTaskChangeListener(undefined);
   vi.mocked(getSafeDataOwnerPushStamp).mockReset();
   h.nextIds.length = 0;
+  h.voiceSnapshot = null;
+  h.voiceEpoch = 0;
+  h.openVoice.mockReset();
   h.sqlite?.close();
 });
 
@@ -140,6 +184,306 @@ describe('message write paths avoid large-content readback', () => {
     h.queries.length = 0;
     h.mediaRefCalls.length = 0;
     setupDb();
+  });
+
+  it('keeps the companion media receipt namespace and updates host-only', async () => {
+    vi.mocked(ipcMain.handle).mockClear();
+    registerMessageIpc();
+    const handler = (name: string) => vi.mocked(ipcMain.handle).mock.calls.find(([channel]) => channel === name)![1];
+    const clientId = 'host-companion-media-job-a';
+    const receipt = { version: 1 as const, kind: 'candid' as const, assetId: 'a'.repeat(64) };
+    await expect(handler('local-db:messages:create')({} as never, 's1', {
+      clientId, role: 'assistant', content: 'forged', agentMeta: { companionMedia: receipt },
+    })).rejects.toThrow();
+    await createMessage('s1', { clientId, role: 'assistant', content: 'host', agentMeta: { companionMedia: receipt } }, { beforePublish: async () => {} });
+    await expect(handler('local-db:messages:updateAgentMeta')({} as never, 's1', clientId, null)).rejects.toThrow();
+    expect(messageToCamel((await h.db!.select().from(messages))[0]!).agentMeta?.companionMedia).toEqual(receipt);
+  });
+
+  it.each([false, true])(
+    'hides pending companion rows from readers during cancellation and owner or bot switches (generated=%s)',
+    async generated => {
+      const asset = { id: 'a'.repeat(64), mime: 'image/png', url: `cindy-media://blobs/${'a'.repeat(64)}.png` };
+      if (generated) {
+        createPhotoLedger(h.sqlite!);
+        h.sqlite!.prepare('INSERT INTO media_blobs VALUES (?, 0)').run(asset.id);
+      }
+      const { tapWindowBroadcast } = await import('../../../device-link/broadcast-tap');
+      const broadcasts = vi.mocked(tapWindowBroadcast);
+      const target = {
+        ownerId: 'owner', botId: 'bot', sessionId: 's1', soul: 'profile', generation: 1,
+        clearBoundary: null, rewindGeneration: 0, agentKind: 'pi' as const,
+      };
+      let activeTarget = target;
+      const photoRows = createCompanionPhotoRows(h.client!.drizzle, 's1');
+      const readDeviceHistory = createReadMessagesList({});
+      const history = () => getMessagesForHistory({ sessionIds: ['s1'], workdir: null, fromMs: null, toMs: null,
+        agentKind: null, roles: ['assistant'], includeRewound: false, limit: 10, cursor: null, order: 'asc' });
+      const build = () => createNativeCompanionMedia({
+        isCurrent: () => true,
+        readTarget: async () => activeTarget,
+        readLifeSchedule: async () => undefined,
+        readAsset: async (_target, _id, purpose, jobId, messageId) => {
+          if (purpose === 'committed' && !h.sqlite!.prepare(
+            "SELECT 1 FROM media_refs WHERE hash = ? AND ref_kind = 'message' AND ref_id = ? AND origin_id = ?",
+          ).get(asset.id, messageId, `host-companion-media-${jobId}`)) return;
+          return asset;
+        },
+        now: () => new Date(),
+        lock: async action => action(),
+        ...photoRows,
+        write: async (body, check, _target, _signal, newAssetId) => {
+          await createMessage('s1', body, { beforePublish: check, deferMediaRefs: true,
+            ...(newAssetId ? { companionMedia: { hash: newAssetId, botId: 'bot', profileVersion: 1, clearBoundary: null } } : {}),
+          });
+          return (await photoRows.readRow(body.clientId))!;
+        },
+      });
+      const host = build();
+      const request = { id: 'one-photo', kind: 'candid', useLifeState: false } as const;
+      const prepared = (await host.prepare(request))!;
+      const saved = await host.publish(prepared, asset.id, '窗边', undefined, generated);
+      const reopened = build();
+      expect(await reopened.publish((await reopened.prepare(request))!, asset.id, '重复', undefined, generated)).toEqual(saved);
+      expect(await reopened.readAlbum({ limit: 10 })).toMatchObject([{ messageId: saved.id }]);
+      for (const interruption of ['cancel', 'owner', 'bot'] as const) {
+        activeTarget = target;
+        broadcasts.mockClear();
+        const abort = new AbortController();
+        let reachedPublish!: () => void;
+        let acknowledgePublish!: () => void;
+        const publishing = new Promise<void>(resolve => { reachedPublish = resolve; });
+        const acknowledge = new Promise<void>(resolve => { acknowledgePublish = resolve; });
+        h.client.tx.mockImplementation(async (name: string, args: { publication?: string; finalAdmission?: boolean }) => {
+          const result = runInprocTx(h.sqlite!, { name, args });
+          if (args.publication === 'seal' || (args.publication === 'publish' && !args.finalAdmission)) {
+            reachedPublish();
+            await acknowledge;
+          }
+          return result;
+        });
+        const jobId = `late-${interruption}`;
+        const late = (await reopened.prepare({ ...request, id: jobId }, abort.signal))!;
+        const pending = expect(reopened.publish(late, asset.id, '过期', abort.signal, generated))
+          .rejects.toThrow('COMPANION_MEDIA_STALE');
+        await publishing;
+        const assertVisible = async () => {
+          const [local, device, mirror, album] = await Promise.all([
+            history(), readDeviceHistory('s1', { beforeTs: Date.now() + 1000 }, true),
+            readMirrorRowsAfter('s1', { createdAt: 0, id: '' }, 10),
+            reopened.readAlbum({ limit: 10 }),
+          ]);
+          expect({
+            local: local.items.map(row => row.id),
+            device: device.map(row => row.id),
+            mirror: mirror.map(row => row.id),
+            album: album.map(row => row.messageId),
+          }).toEqual({ local: [saved.id], device: [saved.id], mirror: [saved.id], album: [saved.id] });
+          if (generated) {
+            expect(h.sqlite!.prepare('SELECT ref_id FROM media_refs').pluck().all()).toEqual([saved.id]);
+          }
+        };
+        try {
+          await assertVisible();
+        } finally {
+          if (interruption === 'cancel') abort.abort();
+          if (interruption === 'owner') activeTarget = { ...target, ownerId: 'other-owner' };
+          if (interruption === 'bot') activeTarget = { ...target, botId: 'other-bot', sessionId: 'other-chat' };
+          acknowledgePublish();
+          await pending;
+        }
+        activeTarget = target;
+        await assertVisible();
+        expect(broadcasts).not.toHaveBeenCalled();
+      }
+      expect(h.mediaRefCalls).toEqual([]);
+    },
+  );
+
+
+  it('publishes a companion photo and its exact message reference atomically', async () => {
+    const hash = 'a'.repeat(64);
+    const sqlite = h.sqlite!;
+    createPhotoLedger(sqlite);
+    sqlite.prepare("INSERT INTO media_refs VALUES ('other-ref', ?, 'message', 'other-row', 's1', 'tool', NULL, 1)").run(hash);
+    const asset = { hash, botId: 'bot', profileVersion: 1, clearBoundary: null };
+    const { tapWindowBroadcast } = await import('../../../device-link/broadcast-tap');
+    vi.mocked(tapWindowBroadcast).mockClear();
+    const write = (job: string, guard = async () => {}, shouldBroadcast?: () => boolean, linkedHash = hash) =>
+      createMessage('s1', {
+        clientId: `host-companion-media-${job}`, role: 'assistant',
+        content: `![照片](cindy-media://blobs/${linkedHash}.png)`,
+        agentMeta: { companionMedia: { version: 1, kind: 'candid', assetId: hash, storage: 'message' } },
+      }, { beforePublish: guard, deferMediaRefs: true, companionMedia: asset, shouldBroadcast });
+    const refs = () => sqlite.prepare('SELECT ref_id FROM media_refs ORDER BY ref_id').pluck().all();
+    const messageCount = () => sqlite.prepare('SELECT count(*) FROM messages').pluck().get();
+
+    // The recycler won before the transaction. Never publish without a blob ledger row.
+    await expect(write('missing')).rejects.toThrow('COMPANION_MEDIA_BLOB_UNAVAILABLE');
+    expect(messageCount()).toBe(0);
+
+    sqlite.prepare('INSERT INTO media_blobs VALUES (?, 0)').run(hash);
+    await expect(write('wrong-link', undefined, undefined, 'c'.repeat(64)))
+      .rejects.toThrow('COMPANION_MEDIA_INVALID_RECEIPT');
+    await expect(write('cancel-before', async () => { throw new Error('cancelled before publish'); }))
+      .rejects.toThrow('cancelled before publish');
+    await expect(write('moved', async () => {
+      sqlite.prepare('UPDATE bot_session_links SET profile_version = 2').run();
+    })).rejects.toThrow('COMPANION_MEDIA_STALE');
+    sqlite.prepare('UPDATE bot_session_links SET profile_version = 1').run();
+    expect(messageCount()).toBe(0);
+
+    // Simulate a durable commit whose broadcast never occurred. Retry reads its receipt,
+    // with no additional message transaction or broadcast.
+    const saved = await write('committed', undefined, () => false);
+    expect(await write('committed')).toEqual(saved);
+    expect(tapWindowBroadcast).not.toHaveBeenCalled();
+    expect(messageCount()).toBe(1);
+    expect(refs()).toEqual([saved.id, 'other-row'].sort());
+
+    let calls = 0;
+    await expect(write('cancelled', async () => {
+      if (++calls === 2) throw new Error('cancelled at publish receipt');
+    })).rejects.toThrow('cancelled at publish receipt');
+    expect(messageCount()).toBe(1);
+    expect(refs()).toEqual([saved.id, 'other-row'].sort());
+
+    const phases: Array<string | undefined> = [];
+    h.client.tx.mockImplementation(async (name: string, args: { publication?: string }) => {
+      phases.push(args.publication);
+      if (args.publication === 'publish') {
+        throw Object.assign(new Error('lost reply'), { code: 'DB_TRANSPORT_OUTCOME_UNKNOWN' });
+      }
+      return runInprocTx(sqlite, { name, args });
+    });
+    await expect(write('unknown')).rejects.toMatchObject({ code: 'DB_TRANSPORT_OUTCOME_UNKNOWN' });
+    expect(phases).toEqual(['stage', 'seal', 'publish']);
+    expect(messageCount()).toBe(1);
+    expect(refs()).toEqual([saved.id, 'other-row'].sort());
+  });
+
+  it('attaches voice to the original completed row and protects its reference across metadata writers', async () => {
+    const sqlite = h.sqlite!;
+    createPhotoLedger(sqlite);
+    sqlite.exec("ALTER TABLE media_blobs ADD COLUMN mime_type TEXT; ALTER TABLE media_refs ADD COLUMN label TEXT");
+    const assetId = 'a'.repeat(64);
+    sqlite.prepare("INSERT INTO media_blobs VALUES (?, 0, 'audio/mpeg')").run(assetId);
+    const row = await createMessage('s1', { clientId: 'import:voice', role: 'assistant', content: 'original', createdAt: 1 });
+    const args = { sessionId: 's1', botId: 'bot', messageId: row.id, clientId: row.clientId,
+      bodyDigest: createHash('sha256').update('original').digest('hex'), clearBoundary: null,
+      assetId, jobId: 'voice-job', now: 2 };
+    const attach = (overrides = {}) => h.client.tx('companionVoice.attach', { ...args, ...overrides });
+    expect(await attach({ readOnly: true })).toBe('unknown');
+    expect(await attach({ bodyDigest: 'b'.repeat(64) })).toBe('stale');
+    expect(await attach({ clearBoundary: 99 })).toBe('stale');
+    expect(await attach()).toBe('committed');
+    expect(await attach()).toBe('existing');
+    expect(await attach({ readOnly: true })).toBe('existing');
+    const voice = { version: 1, assetId, jobId: 'voice-job' };
+    const rows = () => sqlite.prepare("SELECT id, client_id, content, created_at, agent_meta FROM messages ORDER BY id").all() as
+      Array<{ id: string; client_id: string; content: string; created_at: number; agent_meta: string | null }>;
+    const current = () => rows().find(entry => entry.id === row.id)!;
+    expect(rows()).toHaveLength(1);
+    expect(current()).toMatchObject({ id: row.id, client_id: row.clientId, content: 'original', created_at: 1 });
+    sqlite.prepare("INSERT INTO media_refs (id, hash, ref_kind, ref_id, origin_session_id, origin_kind, origin_id, created_at) VALUES ('other', ?, 'message', 'other-row', 's1', 'tool', NULL, 1)").run(assetId);
+    vi.mocked(ipcMain.handle).mockClear();
+    registerMessageIpc();
+    const handler = (name: string) => vi.mocked(ipcMain.handle).mock.calls.find(([channel]) => channel === name)![1];
+    await handler('local-db:messages:updateAgentMeta')({} as never, 's1', row.clientId,
+      { companionVoice: { jobId: 'forgery' }, estimate: true });
+    expect(JSON.parse(current().agent_meta!)).toEqual({ estimate: true, companionVoice: voice });
+    await handler('local-db:messages:create')({} as never, 's1', {
+      clientId: 'forged', role: 'assistant', content: 'text', agentMeta: { companionVoice: voice },
+    });
+    expect(rows().find(entry => entry.client_id === 'forged')?.agent_meta).toBe('{}');
+    const reimport = (content: string) => h.client.tx('sessionImport.execute', {
+      action: 'messages', sessionId: 's1', clientIdPrefix: 'import:', idPrefix: 'import:',
+      rows: [{ key: 'voice', role: 'assistant', content, agentMeta: JSON.stringify({ companionVoice: { jobId: 'forgery' } }), createdAt: 1 }],
+    });
+    await reimport('original');
+    expect(JSON.parse(current().agent_meta!).companionVoice).toEqual(voice);
+    sqlite.prepare('UPDATE messages SET rewind_at = 3 WHERE id = ?').run(row.id);
+    expect(await attach({ readOnly: true })).toBe('stale');
+    await reimport('ignored while rewound');
+    expect(current().content).toBe('original');
+    expect(JSON.parse(current().agent_meta!).companionVoice).toEqual(voice);
+    expect(sqlite.prepare('SELECT count(*) FROM media_refs').pluck().get()).toBe(2);
+    sqlite.prepare('UPDATE messages SET rewind_at = NULL WHERE id = ?').run(row.id);
+    await reimport('changed');
+    expect(JSON.parse(current().agent_meta!)).not.toHaveProperty('companionVoice');
+    expect(sqlite.prepare('SELECT id FROM media_refs').pluck().all()).toEqual(['other']);
+    expect(await attach({ readOnly: true })).toBe('stale');
+    expect(await attach({ bodyDigest: createHash('sha256').update('changed').digest('hex') })).toBe('committed');
+    await updateMessageContent('s1', row.clientId, 'manual edit');
+    expect(JSON.parse(current().agent_meta!)).not.toHaveProperty('companionVoice');
+    expect(sqlite.prepare('SELECT id FROM media_refs').pluck().all()).toEqual(['other']);
+  });
+
+  it('projects the original row and serves only its current authorized voice Range', async () => {
+    const sqlite = h.sqlite!;
+    createPhotoLedger(sqlite);
+    sqlite.exec("ALTER TABLE media_blobs ADD COLUMN mime_type TEXT; ALTER TABLE media_blobs ADD COLUMN ext TEXT; ALTER TABLE media_blobs ADD COLUMN bytes INTEGER; ALTER TABLE media_refs ADD COLUMN label TEXT");
+    h.voiceSnapshot = { client: h.client, userId: 'voice-owner', clientEpoch: 1 };
+    const assetId = 'a'.repeat(64);
+    sqlite.prepare("INSERT INTO media_blobs VALUES (?, 0, 'audio/mpeg', '.mp3', 4)").run(assetId);
+    const row = await createMessage('s1', { clientId: 'voice-row', role: 'assistant', content: 'original', createdAt: 1 });
+    const reply = () => readCompanionVoicePlayback('s1', row.clientId);
+    expect(await reply()).toBeUndefined();
+    expect(await h.client.tx('companionVoice.attach', {
+      sessionId: 's1', botId: 'bot', messageId: row.id, clientId: row.clientId,
+      bodyDigest: createHash('sha256').update('original').digest('hex'), clearBoundary: null,
+      assetId, jobId: 'fixture-private-job', now: 2,
+    })).toBe('committed');
+    const list = createReadMessagesList({ importBeforeList: async () => {}, restoreTaskImages: async (_client, rows) => rows });
+    const [history] = await list('s1', { limit: 5 });
+    expect(history).toMatchObject({ id: row.id, clientId: row.clientId, content: 'original',
+      companionVoiceRevision: expect.stringMatching(/^[0-9a-f]{64}$/) });
+    expect(JSON.stringify(history)).not.toContain(assetId);
+    expect(JSON.stringify(history)).not.toContain('fixture-private-job');
+    const { tapWindowBroadcast } = await import('../../../device-link/broadcast-tap');
+    vi.mocked(tapWindowBroadcast).mockClear();
+    expect(await broadcastMessageAgentMetaUpdate('s1', row.clientId)).toBe(true);
+    expect(tapWindowBroadcast).toHaveBeenCalledWith('local-db:messages:created',
+      expect.objectContaining({ message: expect.objectContaining({
+        clientId: row.clientId, content: 'original', companionVoiceRevision: history.companionVoiceRevision,
+      }) }));
+    const grant = await reply();
+    expect(grant).toMatch(/^cindy-media:\/\/companion-voice\/v1\//);
+    expect(grant).not.toContain(assetId);
+    const fetchRange = (url = grant!, range = 'bytes=1-2') =>
+      serveCompanionVoicePlayback(new Request(url, { headers: { range } }));
+    const file = {
+      close: vi.fn(async () => {}),
+      createReadStream: ({ start, end }: { start: number; end: number }) =>
+        Readable.from([Buffer.from('abcd').subarray(start, end + 1)]),
+    };
+    h.openVoice.mockResolvedValue({ file, totalSize: 4, mimeType: 'audio/mpeg' });
+    expect((await fetchRange(grant!.replace('/voice-row/', '/forged/'))).status).toBe(403);
+    const last = grant!.at(-1);
+    expect((await fetchRange(grant!.slice(0, -1) + (last === '0' ? '1' : '0'))).status).toBe(403);
+    expect(h.openVoice).not.toHaveBeenCalled();
+    const partial = await fetchRange();
+    expect(partial.status).toBe(206);
+    expect(partial.headers.get('content-range')).toBe('bytes 1-2/4');
+    expect(partial.headers.get('cache-control')).toBe('private, no-store');
+    expect(await partial.text()).toBe('bc');
+    expect((await fetchRange(grant!, 'bytes=9-12')).status).toBe(416);
+    h.voiceEpoch++;
+    expect((await fetchRange()).status).toBe(403);
+    const afterSwitch = await reply();
+    expect(afterSwitch).not.toBe(grant);
+    sqlite.prepare("UPDATE sessions SET cleared_at = 3 WHERE id = 's1'").run();
+    expect((await fetchRange(afterSwitch!)).status).toBe(403);
+    expect(await reply()).toBeUndefined();
+    sqlite.prepare("UPDATE sessions SET cleared_at = NULL WHERE id = 's1'").run();
+    h.openVoice.mockImplementationOnce(async () => {
+      await updateMessageContent('s1', row.clientId, 'changed before Range');
+      return { file, totalSize: 4, mimeType: 'audio/mpeg' };
+    });
+    expect((await fetchRange(afterSwitch!)).status).toBe(403);
+    expect(file.close).toHaveBeenCalled();
+    expect((await list('s1', { limit: 5 }))[0].companionVoiceRevision).toBeUndefined();
+    expect(await reply()).toBeUndefined();
   });
 
   // Unit, #9801 performance contract: the existing tests only checked the index,

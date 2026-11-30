@@ -43,8 +43,9 @@ export interface AttachmentNormalizerIO {
   imageCacheStore: Pick<ReturnType<typeof import('../imageCacheStore.js').createImageCacheStore>,
     'resolveSafe' | 'copyFromPath' | 'removeFile'>;
   cindyMediaBlobStore: Pick<ReturnType<typeof import('../cindy-media/blobStore.js').createBlobStore>,
-    'resolveSafe' | 'deleteBlobFile' | 'mimeForExt' | 'supportedMime'>;
-  cindyMediaLedger: Pick<typeof import('../cindy-media/ledger.js'), 'removeRefById' | 'deleteZeroRefBlobRecord'>;
+    'resolveSafe' | 'mimeForExt' | 'supportedMime'>;
+  cindyMediaLedger: Pick<typeof import('../cindy-media/ledger.js'), 'removeRefById'>;
+  getMediaDb(): import('../cindy-media/ledger.js').LedgerDb;
   ingestMedia: ReturnType<typeof import('../cindy-media/ingestCore.js').createMediaIngest>['ingestMedia'];
   materializeRemoteAttachment: typeof import('../device-link/remoteAttachment.js').materializeRemoteAttachment;
   removeRemote: ReturnType<typeof import('../device-link/mediaTransfer.js').createMediaTransfer>['removeRemote'];
@@ -648,7 +649,7 @@ async function materializeQueuedOssAttachmentsInternal(
         queuedFileMaterializeRef(f as SerializedFileLike) !== null,
     ) ?? false;
   if (!filesNeedMaterialize && !(pcStr && persistedContentNeedsMaterialize(pcStr))) return { item }; // 无需物化 → 原样
-  const { imageCacheStore, cindyMediaBlobStore, cindyMediaLedger, ingestMedia,
+  const { imageCacheStore, cindyMediaBlobStore, cindyMediaLedger, getMediaDb, ingestMedia,
     materializeRemoteAttachment, removeRemote } = ports.captureIO?.(sessionId) ?? legacyIO;
 
   const byRef = new Map<string, MaterializedRef>(); // 引用串 → 物化结果(同串只下载/拷贝+入库一次)
@@ -694,6 +695,7 @@ async function materializeQueuedOssAttachmentsInternal(
     source: { buffer: Buffer } | { filePath: string },
     mimeType: string,
   ): Promise<MaterializedRef> => {
+    const db = getMediaDb();
     const written = await ingestMedia({
       ...source,
       mimeType,
@@ -705,17 +707,13 @@ async function materializeQueuedOssAttachmentsInternal(
           originKind: 'user',
         },
       ],
-    });
+    }, db);
     const entry = { url: written.url, absPath: cindyMediaBlobStore.resolveSafe(written.url).absPath };
     const refId = written.refIds[0];
     if (refId) {
       addLocalPart(entry, async () => {
-        await cindyMediaLedger.removeRefById(refId);
-        const removed = await cindyMediaLedger.deleteZeroRefBlobRecord(
-          written.hash,
-          Date.now() + 1,
-        );
-        if (removed) await cindyMediaBlobStore.deleteBlobFile(written.hash, written.ext);
+        // The shared blob stays in the ledger for the normal zero-reference recycler.
+        await cindyMediaLedger.removeRefById(refId, db);
       });
     }
     return entry;

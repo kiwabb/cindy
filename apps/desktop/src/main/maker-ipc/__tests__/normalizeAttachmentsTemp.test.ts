@@ -14,6 +14,7 @@ vi.mock('../../imageCacheStore.desktop.js', () => ({
 }));
 vi.mock('../../cindy-media/blobStore.desktop.js', () => ({
   resolveSafe: vi.fn(),
+  deleteBlobFile: vi.fn(),
   supportedMime: vi.fn(),
   mimeForExt: vi.fn(),
 }));
@@ -21,6 +22,7 @@ vi.mock('../../cindy-media/ledger.js', () => ({
   removeRefById: vi.fn(),
   deleteZeroRefBlobRecord: vi.fn(),
 }));
+vi.mock('../../localDb/client/current.js', () => ({ getDbClient: () => ({ drizzle: {} }) }));
 vi.mock('../../cindy-media/ingest.js', () => ({ ingestMedia: vi.fn() }));
 vi.mock('../../device-link/mediaTransfer.desktop.js', () => ({
   downloadToFile: vi.fn(),
@@ -78,6 +80,11 @@ describe('inline attachment temporary files', () => {
     const hash = 'a'.repeat(64);
     const mediaUrl = `cindy-media://blobs/${hash}.png`;
     const refs = { first: new Set<string>(), second: new Set<string>() };
+    type MediaDb = NonNullable<Parameters<AttachmentNormalizerIO['ingestMedia']>[1]>;
+    const dbs = { first: {} as MediaDb, second: {} as MediaDb };
+    let currentDb = dbs.first;
+    const unlink = vi.fn(async () => {});
+    const deleteBlobRecord = vi.fn(async () => true);
     let current: AttachmentNormalizerIO;
     const makeIO = (owner: keyof typeof refs): AttachmentNormalizerIO => ({
       imageCacheStore: {
@@ -87,18 +94,21 @@ describe('inline attachment temporary files', () => {
       },
       cindyMediaBlobStore: {
         resolveSafe: () => ({ hash, absPath: path.join(tempRoot.value, owner, 'blob.png'), mimeType: 'image/png' }),
-        deleteBlobFile: vi.fn(async () => {}),
+        ...{ deleteBlobFile: unlink },
         mimeForExt: () => 'image/png',
         supportedMime: () => true,
       },
       cindyMediaLedger: {
-        removeRefById: vi.fn(async (id) => Number(refs[owner].delete(id))),
-        deleteZeroRefBlobRecord: vi.fn(async () => refs[owner].size === 0),
+        removeRefById: vi.fn(async (id, db = currentDb) => Number(refs[db === dbs.first ? 'first' : 'second'].delete(id))),
+        ...{ deleteZeroRefBlobRecord: deleteBlobRecord },
       },
-      ingestMedia: vi.fn(async () => {
+      getMediaDb: () => dbs[owner],
+      ingestMedia: vi.fn(async (_params, db) => {
+        expect(db).toBe(dbs[owner]);
         const id = `${owner}-${refs[owner].size}`;
         refs[owner].add(id);
         current = second;
+        currentDb = dbs.second;
         return { hash, ext: '.png', mimeType: 'image/png', bytes: 4, url: mediaUrl, deduplicated: false, refIds: [id] };
       }),
       materializeRemoteAttachment: vi.fn(async (_ref, destination) => {
@@ -120,13 +130,18 @@ describe('inline attachment temporary files', () => {
     expect(refs.second.size).toBe(0);
     const next = await normalizer.materializeQueuedOssAttachmentsDeferred('same-task', item);
     expect(refs.second.size).toBe(2);
+    refs.first.add('existing-same-hash');
     await old.cleanupBeforeAcceptance?.();
-    expect(refs.first.size).toBe(0);
+    expect([...refs.first]).toEqual(['existing-same-hash']);
+    expect(first.cindyMediaLedger.removeRefById).toHaveBeenCalledWith('first-0', dbs.first);
     expect(refs.second.size).toBe(2);
     expect(second.cindyMediaLedger.removeRefById).not.toHaveBeenCalled();
-    expect(second.cindyMediaBlobStore.deleteBlobFile).not.toHaveBeenCalled();
+    expect(unlink).not.toHaveBeenCalled();
+    expect(deleteBlobRecord).not.toHaveBeenCalled();
     await next.cleanupBeforeAcceptance?.();
     expect(refs.second.size).toBe(0);
+    expect(unlink).not.toHaveBeenCalled();
+    expect(deleteBlobRecord).not.toHaveBeenCalled();
     expect(captureIO).toHaveBeenCalledTimes(2);
 
     current = first;
