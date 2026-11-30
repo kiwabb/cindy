@@ -57,7 +57,8 @@ describe('MarkdownRenderer — <a> renderer routes xdt-audio:// to <audio>', () 
     const player = playerMatch![0];
     expect(player).toContain('<audio');
     expect(player).toContain('controls');
-    expect(player).toContain('preload="metadata"');
+    expect(player).toContain("preload = 'metadata'");
+    expect(player).toContain('preload={preload}');
     expect(player).toContain('controlsList="nodownload"');
     expect(player).toContain('src={src}');
   });

@@ -41,17 +41,11 @@ export function createHostAttachments(deps: {
     const scope = journal.captureMediaRefCompensationScope(`${owner.userId}:${owner.clientEpoch}`);
     return {
       imageCacheStore: images,
-      cindyMediaBlobStore: {
-        ...blobs,
-        // Byte deletion needs a recycler that accounts for every profile using
-        // this shared root. No queue cleanup is allowed to delete those bytes.
-        deleteBlobFile: async () => { throw new Error('Host media recycling is not connected'); },
-      },
-      cindyMediaLedger: {
-        removeRefById: id => ledger.removeRefById(id, owner.client.drizzle),
-        // Keep the zero-ref record with its bytes for formal recycling. Looking
-        // at only this owner's ledger cannot prove another owner has no refs.
-        deleteZeroRefBlobRecord: async () => false,
+      cindyMediaBlobStore: blobs,
+      cindyMediaLedger: ledger,
+      getMediaDb: () => {
+        check();
+        return owner.client.drizzle;
       },
       ingestMedia: async params => {
         try {
@@ -75,6 +69,7 @@ export function createHostAttachments(deps: {
     imageCacheStore: images,
     cindyMediaBlobStore: blobs,
     cindyMediaLedger: ledger,
+    getMediaDb: () => captureIO().getMediaDb(),
     ingestMedia: ingest.ingestMedia,
     isRemoteAttachmentRef: (value): value is string => isAttachmentOssRef(value) || isPeerAttachmentRef(value),
     parseRemoteAttachmentRef: () => unsupportedRemote(),

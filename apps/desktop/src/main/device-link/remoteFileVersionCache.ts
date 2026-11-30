@@ -6,6 +6,7 @@ import { getDbClient } from '../localDb/client/current';
 import {
   integrationCacheGet,
   integrationCachePut,
+  integrationCacheReuse,
   supportedMime,
 } from '../cindy-media/integrationCache';
 import { sniffMediaMime } from '../cindy-media/sniffMediaMime';
@@ -99,13 +100,13 @@ export function remoteFileVersionCache(
       assertCurrent();
       if (Buffer.isBuffer(file) && file.length !== size) return;
       if (!media) return writeVersionedRemoteFile(source, version, file, size, assertCurrent);
-      // A copy that cannot fit the existing cache budget would evict everything
-      // else and immediately be evicted itself. It remains available to its consumer.
+      let needsReuse = false;
       if (!retained) {
+        if (size > CACHE_LIMIT_BYTES || !db) return;
         const total = await getStorageStats(db);
         const retainedBytes = await getIntegrationCacheBytes(REMOTE_MEDIA_INTEGRATION, db);
         assertCurrent();
-        if (size > CACHE_LIMIT_BYTES - Math.max(0, total.cacheBytes - retainedBytes)) return;
+        needsReuse = size > CACHE_LIMIT_BYTES - Math.max(0, total.cacheBytes - retainedBytes);
       }
       // Bounded sniff; never load a large media file into main-process memory.
       let verified: string | null;
@@ -123,6 +124,30 @@ export function remoteFileVersionCache(
       }
       assertCurrent();
       if (!verified || !supportedMime(verified)) return;
+      if (needsReuse && db) {
+        const digest = createHash('sha256');
+        if (Buffer.isBuffer(file)) digest.update(file);
+        else {
+          const handle = await fs.open(file, constants.O_RDONLY | constants.O_NOFOLLOW);
+          try {
+            const stat = await handle.stat();
+            if (!stat.isFile() || stat.size !== size) return;
+            let bytesRead = 0;
+            for await (const chunk of handle.createReadStream({ autoClose: false })) {
+              assertCurrent();
+              bytesRead += chunk.length;
+              if (bytesRead > size) return;
+              digest.update(chunk);
+            }
+            if (bytesRead !== size) return;
+          } finally {
+            await handle.close();
+          }
+        }
+        await integrationCacheReuse({ hash: digest.digest('hex'), bytes: size, mimeType: verified,
+          cacheKey: key, integration, assertStillValid: assertCurrent }, db);
+        return;
+      }
       const written = await integrationCachePut(
         {
           cacheKey: key,

@@ -137,3 +137,18 @@ it.each(['shared', 'pinned'])('pressure preserves a newly reused %s blob', async
   expect(await fs.readFile(existing.absPath)).toEqual(png);
   expect(await fs.readFile(consumer)).toEqual(png);
 });
+
+it.each(['missing', 'corrupt'])('does not index or rewrite %s managed bytes at the budget limit', async damage => {
+  await seedOtherCache(CACHE_LIMIT_BYTES);
+  const existing = await integrationCachePut({
+    cacheKey: 'other:same', integration: 'other', buffer: png, mimeType: 'image/png',
+  }, state.db);
+  const corrupted = Buffer.alloc(png.length);
+  if (damage === 'missing') await fs.rm(existing.absPath);
+  else await fs.writeFile(existing.absPath, corrupted);
+  const cache = remoteFileVersionCache('device', 'url', metadata)!;
+  await cache.put(png);
+  expect(await cache.get()).toBeNull();
+  if (damage === 'missing') await expect(fs.stat(existing.absPath)).rejects.toMatchObject({ code: 'ENOENT' });
+  else expect(await fs.readFile(existing.absPath)).toEqual(corrupted);
+});

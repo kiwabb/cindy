@@ -7,9 +7,11 @@
  *   - agent_meta 为 null / 损坏 JSON → 以 {} 为底,patch 字段仍写入;
  *   - 行不存在 → 返回 false 且不发 UPDATE(调用方据此跳过广播)。
  *
- * drizzle 链 mock 方式对齐 fork.test.ts(thenable chain + selectQueue)。
+ * 写入回归读真实 SQLite，查询与广播使用轻量 Drizzle 替身。
  */
 
+import Database from 'better-sqlite3';
+import { drizzle } from 'drizzle-orm/better-sqlite3';
 import { describe, it, expect, vi, beforeEach } from 'vitest';
 
 const { mockSend } = vi.hoisted(() => ({ mockSend: vi.fn() }));
@@ -41,7 +43,7 @@ type SelectChain = Record<string, unknown> & {
   then: (resolve: (v: unknown) => unknown) => Promise<unknown>;
 };
 const selectQueue: unknown[][] = [];
-const updateSetCalls: Array<Record<string, unknown>> = [];
+let mutationDb: ReturnType<typeof drizzle> | undefined;
 
 function makeSelectChain(rows: unknown[]): SelectChain {
   const chain = {} as SelectChain;
@@ -54,10 +56,7 @@ function makeSelectChain(rows: unknown[]): SelectChain {
 
 function makeUpdateChain(): SelectChain {
   const chain = {} as SelectChain;
-  chain.set = vi.fn((payload: Record<string, unknown>) => {
-    updateSetCalls.push(payload);
-    return chain;
-  });
+  chain.set = vi.fn(() => chain);
   chain.where = vi.fn(() => chain);
   chain.then = (resolve: (v: unknown) => unknown) => Promise.resolve(undefined).then(resolve);
   return chain;
@@ -69,7 +68,7 @@ const fakeDb = {
 };
 
 vi.mock('../localDb/client/current', () => ({
-  getDbClient: () => ({ drizzle: fakeDb }),
+  getDbClient: () => ({ drizzle: mutationDb ?? fakeDb }),
 }));
 
 import {
@@ -82,7 +81,7 @@ import {
 beforeEach(() => {
   vi.clearAllMocks();
   selectQueue.length = 0;
-  updateSetCalls.length = 0;
+
 });
 
 describe('patchMessageAgentMeta', () => {
@@ -103,34 +102,28 @@ describe('patchMessageAgentMeta', () => {
     expect(fakeDb.select).not.toHaveBeenCalled();
   });
 
-  it('merge:保留已有 meta 字段(uuid 等 fork/rewind 锚点),合并 patch 字段', async () => {
-    selectQueue.push([{ agentMeta: JSON.stringify({ uuid: 'sdk-u1', model: 'claude-fable-5' }) }]);
-    const ok = await patchMessageAgentMeta('s1', 'm1', {
-      turnCostUsd: 0.05,
-      turnCostIsEstimate: false,
-    });
-    expect(ok).toBe(true);
-    expect(updateSetCalls).toHaveLength(1);
-    expect(JSON.parse(updateSetCalls[0].agentMeta as string)).toEqual({
-      uuid: 'sdk-u1',
-      model: 'claude-fable-5',
-      turnCostUsd: 0.05,
-      turnCostIsEstimate: false,
-    });
-  });
-
-  it('agent_meta 为 null → 以 {} 为底写入 patch 字段', async () => {
-    selectQueue.push([{ agentMeta: null }]);
-    const ok = await patchMessageAgentMeta('s1', 'm1', { turnCostUsd: 0.01 });
-    expect(ok).toBe(true);
-    expect(JSON.parse(updateSetCalls[0].agentMeta as string)).toEqual({ turnCostUsd: 0.01 });
-  });
-
-  it('agent_meta 是损坏 JSON → 不抛错,以 {} 为底重建', async () => {
-    selectQueue.push([{ agentMeta: '{broken' }]);
-    const ok = await patchMessageAgentMeta('s1', 'm1', { turnCostUsd: 0.02 });
-    expect(ok).toBe(true);
-    expect(JSON.parse(updateSetCalls[0].agentMeta as string)).toEqual({ turnCostUsd: 0.02 });
+  it.each([
+    { initial: JSON.stringify({ uuid: 'sdk-u1', model: 'claude-fable-5',
+      companionVoice: { version: 1, jobId: 'voice', assetId: 'fixture-asset' } }),
+      preserved: { uuid: 'sdk-u1', model: 'claude-fable-5',
+        companionVoice: { version: 1, jobId: 'voice', assetId: 'fixture-asset' } } },
+    { initial: null, preserved: {} },
+    { initial: '{broken', preserved: {} },
+  ])('merges ordinary fields while preserving a stored voice receipt ($initial)', async ({ initial, preserved }) => {
+    const db = new Database(':memory:');
+    try {
+      db.exec('CREATE TABLE messages (session_id TEXT, client_id TEXT, agent_meta TEXT)');
+      db.prepare("INSERT INTO messages VALUES ('s1', 'm1', ?)").run(initial);
+      mutationDb = drizzle(db);
+      await expect(patchMessageAgentMeta('s1', 'm1', {
+        turnCostUsd: 0.05, turnCostIsEstimate: false, companionVoice: { jobId: 'forged' },
+      })).resolves.toBe(true);
+      const stored = db.prepare('SELECT agent_meta FROM messages').pluck().get() as string;
+      expect(JSON.parse(stored)).toEqual({ ...preserved, turnCostUsd: 0.05, turnCostIsEstimate: false });
+    } finally {
+      mutationDb = undefined;
+      db.close();
+    }
   });
 
   it('行不存在(rewind 已删)→ 返回 false 且不 UPDATE', async () => {
