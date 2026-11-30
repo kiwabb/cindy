@@ -1,0 +1,159 @@
+name: Build private companion candidate
+
+on:
+  workflow_dispatch:
+    inputs:
+      candidate_sha:
+        description: Full approved candidate commit SHA
+        required: true
+        type: string
+  pull_request:
+    types: [labeled]
+    branches: [main]
+    paths: [.github/workflows/companion-private-candidate.yml]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: companion-private-candidate-arm64
+  cancel-in-progress: false
+
+jobs:
+  build:
+    # Actions artifacts inherit repository read access. Never build here in a public repo.
+    if: >-
+      github.repository == 'kiwabb/cindy' &&
+      github.event.repository.private == true &&
+      github.actor == github.repository_owner &&
+      ((github.event_name == 'workflow_dispatch' &&
+        github.ref == 'refs/heads/codex/ci-private-companion-candidate') ||
+       (github.event_name == 'pull_request' &&
+        github.event.pull_request.head.repo.full_name == github.repository &&
+        github.event.pull_request.head.ref == 'codex/ci-private-companion-candidate' &&
+        github.event.label.name == 'build-private-companion-candidate'))
+    runs-on: macos-26
+    timeout-minutes: 45
+    env:
+      CANDIDATE_REF: codex/companion-planning-receipt
+      APPROVED_SHA: ee5b391e721cfa95c9e977b22e8a8684cb34d1f0
+      XDT_SKIP_AGENT_BIN_INSTALL: '1'
+
+    steps:
+      - name: Check the approved commit and repository
+        id: candidate
+        env:
+          GH_TOKEN: ${{ github.token }}
+          DISPATCH_SHA: ${{ inputs.candidate_sha }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(gh api "repos/$GITHUB_REPOSITORY" --jq .private)" = true
+          sha=$APPROVED_SHA
+          if [[ "$GITHUB_EVENT_NAME" == workflow_dispatch ]]; then
+            sha=$DISPATCH_SHA
+          fi
+          [[ "$sha" =~ ^[0-9a-f]{40}$ && "$sha" == "$APPROVED_SHA" ]]
+          head=$(gh api "repos/$GITHUB_REPOSITORY/git/ref/heads/$CANDIDATE_REF" --jq .object.sha)
+          if [[ "$head" != "$sha" ]]; then
+            echo "::error::The approved commit is no longer the head of the allowed candidate branch"
+            exit 1
+          fi
+          printf 'sha=%s\n' "$sha" >> "$GITHUB_OUTPUT"
+
+      - name: Checkout only the approved source
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: kiwabb/cindy
+          ref: ${{ steps.candidate.outputs.sha }}
+          persist-credentials: false
+          lfs: true
+
+      - name: Set up pnpm
+        uses: pnpm/action-setup@0977fd99725f1db4007ccb2928dbb4e90d06cc86 # v6
+        with:
+          run_install: false
+
+      - name: Set up Node.js
+        uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
+        with:
+          node-version: 24
+          package-manager-cache: false
+
+      - name: Check source and runner, then install frozen dependencies
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$APPROVED_SHA"
+          test -z "$(git status --porcelain --untracked-files=no)"
+          test "$(uname -m)" = arm64
+          node -e 'if (process.platform !== "darwin" || process.arch !== "arm64") process.exit(1)'
+          pnpm install --frozen-lockfile
+
+      - name: Build Desktop assets
+        working-directory: apps/desktop
+        env:
+          NODE_OPTIONS: --max-old-space-size=8192
+        run: node scripts/dev-remote-env.mjs node scripts/build-personal-assets.mjs --region=global
+
+      - name: Stage only Desktop assets and provenance
+        working-directory: apps/desktop
+        env:
+          ARTIFACT_DIR: ${{ runner.temp }}/companion-candidate-out
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$APPROVED_SHA"
+          test -z "$(git status --porcelain --untracked-files=no)"
+          for file in build/index.js build/preload.js renderer/main_window/index.html renderer/desktop_capture/index.html; do
+            test -s ".vite/$file"
+          done
+          test -z "$(find .vite/build .vite/renderer ! -type f ! -type d -print -quit)"
+          test ! -e "$ARTIFACT_DIR"
+          mkdir -m 700 "$ARTIFACT_DIR"
+          export ELECTRON_BIN
+          ELECTRON_BIN=$(node -p "require('electron')")
+          test "$(lipo -archs "$ELECTRON_BIN")" = arm64
+          ELECTRON_RUN_AS_NODE=1 "$ELECTRON_BIN" -e '
+            const assert = require("node:assert/strict");
+            const fs = require("node:fs");
+            const path = require("node:path");
+            assert.equal(process.platform, "darwin");
+            assert.equal(process.arch, "arm64");
+            assert.match(process.versions.modules, /^\d+$/);
+            assert.equal(process.versions.electron, require("electron/package.json").version);
+            const manifest = {
+              schemaVersion: 1,
+              sourceRepository: process.env.GITHUB_REPOSITORY,
+              sourceRef: process.env.CANDIDATE_REF,
+              sourceCommit: process.env.APPROVED_SHA,
+              platform: process.platform,
+              arch: process.arch,
+              electronVersion: process.versions.electron,
+              electronAbi: process.versions.modules,
+              runId: process.env.GITHUB_RUN_ID,
+              runAttempt: process.env.GITHUB_RUN_ATTEMPT,
+            };
+            fs.writeFileSync(path.join(process.env.ARTIFACT_DIR, "manifest.json"), JSON.stringify(manifest, null, 2) + "\n");
+          '
+          COPYFILE_DISABLE=1 tar -cf "$ARTIFACT_DIR/desktop-assets.tar" .vite/build .vite/renderer
+          cd "$ARTIFACT_DIR"
+          shasum -a 256 desktop-assets.tar manifest.json > SHA256SUMS
+          shasum -a 256 -c SHA256SUMS
+
+      - name: Recheck artifact access
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: test "$(gh api "repos/$GITHUB_REPOSITORY" --jq .private)" = true
+
+      - name: Upload private candidate artifact
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: companion-candidate-darwin-arm64-${{ steps.candidate.outputs.sha }}
+          path: |
+            ${{ runner.temp }}/companion-candidate-out/desktop-assets.tar
+            ${{ runner.temp }}/companion-candidate-out/manifest.json
+            ${{ runner.temp }}/companion-candidate-out/SHA256SUMS
+          if-no-files-found: error
+          retention-days: 2
+          compression-level: 0
