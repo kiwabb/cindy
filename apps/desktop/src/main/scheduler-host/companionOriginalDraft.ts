@@ -1,0 +1,85 @@
+import { readPrivateAffectEvents } from '../companion-state/affectAnalysis.js';
+import { projectCompanionAffect } from '../companion-state/affectTimeline.js';
+import { selectOriginalOutreach, type OriginalOutreach, type WishAttempt } from '../companion-state/originalOutreach.js';
+import { readPrivatePlanningSnapshot } from '../companion-state/privatePlanning.js';
+import { assertId, assertTime, type Scope } from '../companion-state/types.js';
+
+export type OriginalOutreachReceipt = Scope & { slotId: string } & (
+  | { status: 'open' | 'claimed' }
+  | WishAttempt
+);
+
+type Selection = Omit<Parameters<typeof selectOriginalOutreach>[0], 'items' | 'recentSentiment' | 'wishAttempt'> & {
+  slotId: string;
+};
+
+interface DraftAuthorization {
+  ownerRoot: string;
+  scope: Scope;
+  /** Main captures the owner, bot, canonical lane and permission before calling. */
+  assertCurrent(): void;
+  /** Only an authoritative claim/publication reader may report an open slot
+   * or confirmed non-delivery. A missing or unreadable receipt cannot do so. */
+  readSlotReceipt(slotId: string): Promise<OriginalOutreachReceipt | null>;
+}
+
+interface PreparedDraft {
+  candidate: OriginalOutreach;
+  afterWish?(): Promise<OriginalOutreach | null>;
+}
+
+/** Read-only preparation for the scheduler. Neither an open receipt nor a
+ * prepared draft claims a slot or grants permission to generate or publish. */
+export async function prepareOriginalCompanionDraft(
+  selection: Selection, authorization?: DraftAuthorization,
+): Promise<PreparedDraft | null> {
+  if (!authorization) return null;
+  const { slotId, ...input } = selection;
+  assertId(slotId);
+  if (input.lastActivityAt !== undefined) assertTime(input.lastActivityAt);
+  const authority = authorization;
+  const { ownerRoot, assertCurrent } = authority;
+  const scope = { ...authority.scope };
+  async function readReceipt() {
+    assertCurrent();
+    const receipt = await authority.readSlotReceipt(slotId);
+    assertCurrent();
+    return receipt?.slotId === slotId && receipt.ownerId === scope.ownerId && receipt.botId === scope.botId
+      ? receipt : null;
+  }
+  async function select(wishAttempt?: WishAttempt) {
+    assertCurrent();
+    const [{ items }, events] = await Promise.all([
+      readPrivatePlanningSnapshot(ownerRoot, scope, assertCurrent),
+      readPrivateAffectEvents(ownerRoot, scope, assertCurrent),
+    ]);
+    assertCurrent();
+    const affect = projectCompanionAffect(scope, events, input.now);
+    const latestActivity = Math.max(input.lastActivityAt ?? -1, affect.lastActivityAt ?? -1);
+    return selectOriginalOutreach({
+      ...input, items, wishAttempt, recentSentiment: affect.recentSentiment,
+      lastActivityAt: latestActivity < 0 ? undefined : latestActivity,
+    });
+  }
+  if ((await readReceipt())?.status !== 'open') return null;
+  const candidate = await select();
+  if (!candidate || (await readReceipt())?.status !== 'open') return null;
+  if (candidate.kind !== 'wish') return { candidate };
+
+  const wishId = candidate.id;
+  let checkedWish = false;
+  return {
+    candidate,
+    async afterWish() {
+      if (checkedWish) return null;
+      checkedWish = true;
+      const receipt = await readReceipt();
+      if (receipt?.status !== 'confirmed-unsent' || receipt.wishId !== wishId) return null;
+      // Re-read the private data so a revoked or deleted item cannot become
+      // a fallback draft. Keep the same slot clock and draws.
+      const fallback = await select({ wishId, status: 'confirmed-unsent' });
+      const latest = await readReceipt();
+      return latest?.status === 'confirmed-unsent' && latest.wishId === wishId ? fallback : null;
+    },
+  };
+}

@@ -5,7 +5,7 @@ import { companionAffectEventId, type CompanionAffectEvent } from './affectTimel
 import { assertCompanionCompletion, bindCompanionStateTurns } from './nativeTurns.js';
 import { createScopedStateFile } from './store.js';
 import { assertTurn } from './affect.js';
-import type { Binding, CompletedTurn } from './types.js';
+import type { Binding, CompletedTurn, Scope } from './types.js';
 
 const label = z.string().min(1).max(256);
 const classification = z.strictObject({
@@ -27,6 +27,25 @@ const ledger = z.strictObject({
   attempts: z.record(z.string().regex(/^[a-f0-9]{64}$/), z.union([z.literal('reserved'), eventSchema])),
 });
 type AffectLedger = z.infer<typeof ledger>;
+
+function affectDisk(root: string, scope: Scope, current: () => void) {
+  return createScopedStateFile<AffectLedger>(root, scope, '-affect', current,
+    (file, run) => withCrossProcessLock(file, { label: 'companion-affect', waitMs: 3000 }, async lock => {
+      if (!lock.held) throw Error('COMPANION_AFFECT_BUSY');
+      return run();
+    }), {
+      initial: scope => ({ ...scope, schema: 1, attempts: {} }),
+      validate: value => { ledger.parse(value); },
+    });
+}
+
+async function readAffectEvents(disk: ReturnType<typeof affectDisk>): Promise<CompanionAffectEvent[]> {
+  return Object.values((await disk.read()).attempts).filter(event => event !== 'reserved');
+}
+
+export function readPrivateAffectEvents(root: string, scope: Scope, assertCurrent: () => void) {
+  return readAffectEvents(affectDisk(root, scope, assertCurrent));
+}
 
 function prefix(text: string, length: number) {
   let units = 0;
@@ -51,14 +70,7 @@ export function bindCompanionAffectAnalysis(input: {
   const binding = Object.freeze({ ...input.binding });
   const controller = new AbortController();
   const current = () => { controller.signal.throwIfAborted(); input.assertCurrent(); };
-  const disk = createScopedStateFile<AffectLedger>(input.ownerRoot, binding, '-affect', current,
-    (file, run) => withCrossProcessLock(file, { label: 'companion-affect', waitMs: 3000 }, async lock => {
-      if (!lock.held) throw Error('COMPANION_AFFECT_BUSY');
-      return run();
-    }), {
-      initial: scope => ({ ...scope, schema: 1, attempts: {} }),
-      validate: value => { ledger.parse(value); },
-    });
+  const disk = affectDisk(input.ownerRoot, binding, current);
   const unbind = bindCompanionStateTurns(input.session, {
     binding, assertCurrent: current,
     async completed(turn, native, assistantText) {
@@ -104,8 +116,6 @@ export function bindCompanionAffectAnalysis(input: {
   }, 'affect');
   return {
     dispose() { controller.abort(); unbind(); },
-    async read(): Promise<CompanionAffectEvent[]> {
-      return Object.values((await disk.read()).attempts).filter(event => event !== 'reserved');
-    },
+    read: () => readAffectEvents(disk),
   };
 }

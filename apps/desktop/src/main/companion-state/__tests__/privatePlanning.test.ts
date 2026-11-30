@@ -9,6 +9,7 @@ import { companionAffectEventId, projectCompanionAffect, type CompanionAffectEve
 import { bindCompanionStateTurns, finishCompanionStateTurn, withCompanionStateTurn } from '../nativeTurns.js';
 import type { Binding, CompletedTurn } from '../types.js';
 import { createScopedStateFile } from '../store.js';
+import { prepareOriginalCompanionDraft, type OriginalOutreachReceipt } from '../../scheduler-host/companionOriginalDraft.js';
 
 const binding: Binding = { ownerId: 'owner', ownerEpoch: 'epoch', botId: 'bot', sessionId: 'session', instanceId: 'instance', deviceId: 'local' };
 const at = Date.UTC(2026, 11, 1, 10);
@@ -236,6 +237,87 @@ it('stops this tick after unknown or confirmed Wish delivery; only a matching co
   expect(selectOriginalOutreach({ ...input, wishAttempt: { wishId: 'another', status: 'confirmed-unsent' } })).toBeNull();
   expect(selectOriginalOutreach({ ...input, wishAttempt: { wishId: 'wish', status: 'confirmed-unsent' } })).toMatchObject({ kind: 'date' });
 });
+
+// Scheduler's read-only draft boundary uses the owner-scoped files. The pure
+// selector tests cannot prove that real stored wishes and receipts reach it.
+it('blocks a reopened slot and falls back only on its matching confirmed-unsent Wish', () => fixture(async root => {
+  const { api, assertCurrent, revoke } = host(root);
+  const selection = {
+    slotId: 'autonomous:fixture', now: at, timezone: 'Asia/Shanghai', deliveredToday: 0, draw: 0, roll: 1,
+  };
+  expect(await prepareOriginalCompanionDraft(selection)).toBeNull();
+  expect(await readdir(root)).toEqual([]);
+  const wish = await api.commitOwner('approved:wish', 0, add);
+  await api.commitOwner('approved:date', 1, {
+    action: 'put', item: { kind: 'date', label: 'Fixture date', date: '2026-12-01', yearly: false },
+  });
+  const scope = { ownerId: binding.ownerId, botId: binding.botId };
+  const slot = { ...scope, slotId: selection.slotId };
+  let receipt: OriginalOutreachReceipt = { ...slot, status: 'open' };
+  const authorization = { ownerRoot: root, scope, assertCurrent, async readSlotReceipt() { return receipt; } };
+  const first = await prepareOriginalCompanionDraft(selection, authorization);
+  expect(first?.candidate).toMatchObject({ kind: 'wish', id: wish.id });
+  receipt = { ...slot, status: 'unknown', wishId: wish.id };
+  expect(await first?.afterWish?.()).toBeNull();
+  receipt = { ...slot, status: 'confirmed-unsent', wishId: wish.id };
+  expect(await first?.afterWish?.()).toBeNull();
+  expect(await prepareOriginalCompanionDraft(selection, authorization)).toBeNull();
+  receipt = { ...slot, status: 'claimed' };
+  expect(await prepareOriginalCompanionDraft(selection, authorization)).toBeNull();
+
+  for (const mismatch of [{ wishId: 'different' }, { slotId: 'other-slot' }, { ownerId: 'other-owner' }, { botId: 'other-bot' }]) {
+    receipt = { ...slot, status: 'open' };
+    const initial = await prepareOriginalCompanionDraft(selection, authorization);
+    receipt = { ...slot, status: 'confirmed-unsent', wishId: wish.id, ...mismatch };
+    expect(await initial?.afterWish?.()).toBeNull();
+  }
+  receipt = { ...slot, status: 'open' };
+  const matching = await prepareOriginalCompanionDraft(selection, authorization);
+  receipt = { ...slot, status: 'confirmed-unsent', wishId: wish.id };
+  expect(await matching?.afterWish?.()).toMatchObject({ kind: 'date', occurrences: [{ label: 'Fixture date' }] });
+  expect(await matching?.afterWish?.()).toBeNull();
+  receipt = { ...slot, status: 'open' };
+  await expect(prepareOriginalCompanionDraft(selection, {
+    ...authorization, async readSlotReceipt() { revoke(); return receipt; },
+  })).rejects.toThrow('revoked');
+}));
+
+it('uses committed affect and trusted silence through the scheduler draft boundary', () => fixture(async root => {
+  const { assertCurrent } = host(root);
+  const scope = { ownerId: binding.ownerId, botId: binding.botId };
+  const selection = {
+    slotId: 'autonomous:fixture', now: at, timezone: 'Asia/Shanghai', deliveredToday: 0, draw: 0, roll: .016,
+  };
+  const authorization = {
+    ownerRoot: root, scope, assertCurrent,
+    async readSlotReceipt() { return { ...scope, slotId: selection.slotId, status: 'open' } as const; },
+  };
+  expect(await prepareOriginalCompanionDraft(selection, authorization)).toBeNull();
+  expect((await prepareOriginalCompanionDraft({ ...selection, roll: .009 }, authorization))?.candidate.kind).toBe('random');
+  expect(await prepareOriginalCompanionDraft({ ...selection, roll: .009, lastActivityAt: at }, authorization)).toBeNull();
+  const source = { sessionId: 'session', logicalTurnId: 'root', userMessageId: 'user', assistantMessageId: 'reply' };
+  const event: CompanionAffectEvent = {
+    ...scope, id: companionAffectEventId(scope, source), completedAt: at, version: 1,
+    source, sentiment: 'negative', intensity: 1, topic: 'Fixture', summary: 'Fixture summary', followUp: true,
+  };
+  const disk = createScopedStateFile(root, scope, '-affect', assertCurrent, (_file, run) => run(), {
+    initial: value => ({ ...value, schema: 1, attempts: {} as Record<string, CompanionAffectEvent | 'reserved'> }),
+    validate() {},
+  });
+  await disk.transact(assertCurrent, state => {
+    state.attempts[event.id] = event;
+    state.attempts['0'.repeat(64)] = 'reserved';
+    return { value: undefined, changed: true };
+  });
+  expect(await prepareOriginalCompanionDraft(selection, authorization)).toEqual({
+    candidate: { kind: 'random', probability: 2 / 288 * 2.5 },
+  });
+  const other = { ...scope, botId: 'other-bot' };
+  expect(await prepareOriginalCompanionDraft(selection, {
+    ...authorization, scope: other,
+    async readSlotReceipt() { return { ...other, slotId: selection.slotId, status: 'open' }; },
+  })).toBeNull();
+}));
 
 it('uses the partner calendar across UTC midnight, year boundary and leap recurrence', () => {
   const entry = { id: 'anniversary', kind: 'date', label: 'Fixture', date: '2024-01-01', yearly: true,
