@@ -1,0 +1,46 @@
+import { z } from 'zod';
+import type { XdtHelperToolRegistry } from '../lizi_xdtHelperToolRegistry.js';
+import type { LiziMcpSessionContext } from '../types.js';
+import { errorPayload, okPayload } from './_payload.js';
+
+export interface CompanionPlanningInput {
+  action: 'list' | 'write';
+  kind?: 'wish' | 'date' | 'bucket';
+  offset?: number;
+  expected_revision?: number;
+  command?: unknown;
+}
+
+export type CompanionPlanningCallback = (context: LiziMcpSessionContext, input: CompanionPlanningInput, signal?: AbortSignal) => Promise<unknown>;
+
+export function registerCompanionPlanningTool(registry: XdtHelperToolRegistry, call: CompanionPlanningCallback,
+  readContext: () => LiziMcpSessionContext): void {
+  registry.register({
+    name: 'companion_planning',
+    category: 'bots',
+    description: '仅在主人明确要求查看或管理时调用。作用范围为本机伙伴主对话和这位伙伴的私有心愿、个人日期、共同清单。list 按 kind（wish/date/bucket）分页并返回 revision；每页 5 条，使用 next_offset。write 需 expected_revision 和 command，支持 action:put（新增不传 id，纠正传已有 id）、delete 或 status。put 的 item：wish={kind,text,urgency:low/medium/high}；date={kind,label,date:YYYY-MM-DD,yearly}；bucket={kind,text,category:general/travel/food/experience/milestone,note,tags}。delete 传 id；status 传 id 和新状态，心愿 pending/fulfilled/dismissed，清单 pending/done/dropped。可省略的默认值为 medium、yearly=false、general、空备注和空标签。一次主人轮次暂存一项，经 Cindy 主人确认，成功完成后才保存。返回 staged 时只说明已暂存，不能称已写入。无自动提醒。',
+    inputShape: {
+      action: z.enum(['list', 'write']),
+      kind: z.enum(['wish', 'date', 'bucket']).optional(),
+      offset: z.number().int().min(0).optional(),
+      expected_revision: z.number().int().min(0).optional(),
+      command: z.record(z.string(), z.unknown()).optional(),
+    },
+    handler: async (args, signal) => {
+      try {
+        return okPayload({ result: await call(readContext(), args, signal) });
+      } catch (error) {
+        const code = error instanceof Error ? error.message : '';
+        if (code === 'COMPANION_CAS_CONFLICT')
+          return errorPayload(code, '记录版本已变化，请重新列出。');
+        if (code === 'COMPANION_PLANNING_PRIVATE_TURN_REQUIRED' || code === 'COMPANION_PLANNING_SCOPE_CHANGED')
+          return errorPayload(code, '当前调用不属于这位伙伴的本机主人主对话。');
+        if (code === 'COMPANION_PLANNING_STAGE_INVALID' || code === 'COMPANION_PLANNING_TURN_CHANGED')
+          return errorPayload(code, '本轮已有暂存操作或已经结束。');
+        if (code === 'COMPANION_PLANNING_INVALID_INPUT' || code === 'COMPANION_PLANNING_ITEM_MISSING')
+          return errorPayload(code, '操作无效或记录已不存在，请重新列出。');
+        return errorPayload('COMPANION_PLANNING_UNAVAILABLE', '伙伴私有计划暂时不可用。');
+      }
+    },
+  });
+}
