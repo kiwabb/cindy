@@ -106,7 +106,7 @@ export function createCompanionDocumentHost(deps: {
         await owner.assertAuthorized();
         assertCurrent();
         const store = createCompanionDocumentStore({
-          ...owner, assertCurrent, assertBeforeRename: assertReviewCurrent,
+          ...owner, assertCurrent, assertBeforeRename: assertCurrent,
         });
         // Publish the approved in-memory snapshot, never reopen its former path.
         const document = await store.importApproved(scope, preview, request.replace);

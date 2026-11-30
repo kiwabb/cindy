@@ -5796,7 +5796,7 @@ it('rejects a roster read before DbClient publication instead of reporting no bu
 
 /** Real SQLite fixture and production registered document handlers. The window and grant are controlled. */
 describe('registered companion document review', () => {
-  it.each(['hidden', 'unlinked', 'unchanged', 'expired', 'expire-in-flight', 'expire-before-rename', 'cancel-in-flight'] as const)('fences publication after confirmation when canonical state is %s', async state => {
+  it.each(['hidden', 'unlinked', 'unchanged', 'expired', 'expire-in-flight', 'expire-before-rename', 'revoke-before-rename', 'cancel-in-flight'] as const)('fences publication after confirmation when canonical state is %s', async state => {
     const before = appSessionState.getActiveAppSession();
     const session = vi.spyOn(appSessionState, 'getActiveAppSession').mockReturnValue({ ...before, dataOwnerId: 'owner-a' });
     const frame = {};
@@ -5859,29 +5859,34 @@ describe('registered companion document review', () => {
           expect(restoreClock).toBeDefined();
           expect(readdirSync(directory)).toEqual([]);
         } finally { restoreClock?.(); }
-      } else if (state === 'expire-before-rename') {
+      } else if (state === 'expire-before-rename' || state === 'revoke-before-rename') {
         const directory = join(root, 'companion-state');
         const deadline = Date.now() + 301_000;
         const realpath = fs.realpathSync;
         const clock = vi.spyOn(Date, 'now');
         let stagedChecks = 0;
         let finalPaths = 0;
+        let revoked = false;
         onGrantCheck = () => {
+          if (revoked) throw Error('fixture document grant revoked');
           if (existsSync(directory) && readdirSync(directory).some(file => file.endsWith('.tmp'))) stagedChecks++;
         };
         const lookup = vi.spyOn(fs, 'realpathSync').mockImplementation((...args: Parameters<typeof realpath>) => {
           const resolved = realpath(...args);
           // After the final grant check, the first lookup is the store's assertBound check.
-          // The next lookup is the final directory fence. Cross the deadline inside it.
-          if (args[0] === directory && stagedChecks === 4 && ++finalPaths === 2)
-            clock.mockReturnValueOnce(deadline);
+          // The next lookup is the final directory fence. Expire or revoke inside it.
+          if (args[0] === directory && stagedChecks === 4 && ++finalPaths === 2) {
+            if (state === 'expire-before-rename') clock.mockReturnValueOnce(deadline);
+            else revoked = true;
+          }
           return resolved;
         });
         syncBuiltinESMExports();
         try {
-          const receipt = await invoke(finishChannel, approved, event);
+          const receipt = invoke(finishChannel, approved, event);
+          if (state === 'expire-before-rename') await expect(receipt).resolves.toEqual({ status: 'review-expired' });
+          else await expect(receipt).rejects.toMatchObject({ code: 'PRECONDITION_FAILED' });
           expect(finalPaths).toBe(2);
-          expect(receipt).toEqual({ status: 'review-expired' });
           expect(readdirSync(directory)).toEqual([]);
         } finally {
           lookup.mockRestore();
