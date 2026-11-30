@@ -383,6 +383,8 @@ export function messageToCamel(row: MessageRow): Message {
   if (row.agentMeta !== null && row.agentMeta !== undefined) {
     try {
       agentMeta = JSON.parse(row.agentMeta) as AgentMeta;
+      // This status comes only from the owner-scoped sidecar projection.
+      if (agentMeta) delete agentMeta.companionPlanningReceipt;
     } catch {
       agentMeta = null;
     }

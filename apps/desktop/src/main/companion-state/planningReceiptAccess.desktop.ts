@@ -34,6 +34,11 @@ export function readPlanningOperationId(raw: unknown): string | undefined {
   } catch { /* Ordinary tool output has no receipt. */ }
 }
 
+export function isPlanningReceiptEvidence(role: string, content: unknown): boolean {
+  if (role === 'tool_result') return !!readPlanningOperationId(content);
+  return role === 'tool_use' && isCompanionPlanningTool(parseMessageToolUse({ role, content }).toolName);
+}
+
 export function capturePlanningReceiptOwner() {
   const ownerId = getActiveAppSession().dataOwnerId;
   const epoch = activeOwnerScopeKey();

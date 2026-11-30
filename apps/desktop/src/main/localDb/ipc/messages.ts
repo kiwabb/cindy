@@ -32,7 +32,7 @@ import { createId } from '@paralleldrive/cuid2';
 import { historyViewLeaves, isHistoryViewUnavailable } from '@cindy/maker-shared/message-window';
 import { projectMcpAppHistory } from '../../mcp-apps/history.js';
 
-import { projectPlanningReceipts, readPlanningReceiptRow } from '../../companion-state/planningReceiptAccess.desktop.js';
+import { isPlanningReceiptEvidence, projectPlanningReceipts, readPlanningReceiptRow } from '../../companion-state/planningReceiptAccess.desktop.js';
 import { getDbClient } from '../client/current';
 import type { DbClient } from '../client/DbClient';
 import type { ContextRebuildArgs } from '../client/tx/types';
@@ -288,6 +288,24 @@ export const readMessagesList = createReadMessagesList({
   projectLocalMessages: projectPlanningReceipts,
   isDeviceLinkCaller: isDeviceLinkInvoke,
 });
+
+function stripPlanningProjectionFromIpc(meta: unknown): Record<string, unknown> | null {
+  if (!meta) return null;
+  const value = { ...(meta as Record<string, unknown>) };
+  delete value.companionPlanningReceipt;
+  return value;
+}
+
+async function assertPlanningEvidenceNotEdited(sessionId: string, clientId: string, content?: unknown) {
+  const [row] = await getDbClient().drizzle.select({ role: messages.role, content: messages.content })
+    .from(messages).where(and(eq(messages.sessionId, sessionId), eq(messages.clientId, clientId),
+      or(eq(messages.role, 'tool_use'), eq(messages.role, 'tool_result')))).limit(1);
+  if (!row) return;
+  let stored: unknown = row.content;
+  try { stored = JSON.parse(row.content) as unknown; } catch { /* Old rows may store plain text. */ }
+  if (isPlanningReceiptEvidence(row.role, stored) || isPlanningReceiptEvidence(row.role, content))
+    throwIpcError('INVALID_PARAMS', 'Planning tool evidence is host-owned');
+}
 
 export function registerMessageIpc(
   readRunning: (sessionId: string) => boolean = () => false,
@@ -614,7 +632,8 @@ export function registerMessageIpc(
       createdAt = parsed;
     }
 
-    const ipcMeta = b.agentMeta ? { ...(b.agentMeta as Record<string, unknown>) } : null;
+    if (isPlanningReceiptEvidence(b.role, b.content)) throwIpcError('INVALID_PARAMS', 'Planning tool evidence is host-owned');
+    const ipcMeta = stripPlanningProjectionFromIpc(b.agentMeta);
     if (ipcMeta) delete ipcMeta.autoReviewUserText;
     return createMessage(sid, {
       clientId: cid,
@@ -636,11 +655,15 @@ export function registerMessageIpc(
       if (agentMeta !== null && (typeof agentMeta !== 'object' || Array.isArray(agentMeta))) {
         throwIpcError('INVALID_PARAMS', 'agentMeta 必须是对象或 null');
       }
-      const ipcMeta = agentMeta ? { ...(agentMeta as Record<string, unknown>) } : null;
+      const ownerScope = captureOwnerBroadcastScope();
+      const db = getDbClient().drizzle;
+      await assertPlanningEvidenceNotEdited(sid, cid);
+      if (!isOwnerBroadcastScopeCurrent(ownerScope)) throwIpcError('INVALID_PARAMS', 'Owner scope changed');
+      const ipcMeta = stripPlanningProjectionFromIpc(agentMeta);
       if (ipcMeta) delete ipcMeta.autoReviewUserText;
       const serialized = ipcMeta ? JSON.stringify(ipcMeta) : null;
       // Preserve Host-authored evidence atomically; the renderer may neither mint nor replace it.
-      await getDbClient().drizzle.update(messages).set({ agentMeta: sql`CASE
+      await db.update(messages).set({ agentMeta: sql`CASE
         WHEN json_valid(${messages.agentMeta}) AND json_type(${messages.agentMeta}, '$.autoReviewUserText') IN ('text', 'object')
         THEN json_set(${serialized ?? '{}'}, '$.autoReviewUserText', json_extract(${messages.agentMeta}, '$.autoReviewUserText'))
         ELSE ${serialized} END` }).where(and(eq(messages.sessionId, sid), eq(messages.clientId, cid)));
@@ -652,12 +675,16 @@ export function registerMessageIpc(
     async (_e, sessionId: unknown, clientId: unknown, content: unknown) => {
       const sid = requireString(sessionId, 'sessionId');
       const cid = requireString(clientId, 'clientId');
+      const ownerScope = captureOwnerBroadcastScope();
+      await assertPlanningEvidenceNotEdited(sid, cid, content);
+      if (!isOwnerBroadcastScopeCurrent(ownerScope)) throwIpcError('INVALID_PARAMS', 'Owner scope changed');
       // User edits invalidate authored text. Card display PATCHes cannot alter the
       // independent Host-accepted answer (older renderers still send those PATCHes).
       await getDbClient().drizzle.update(messages).set({
         agentMeta: sql`CASE WHEN json_valid(${messages.agentMeta})
           THEN json_remove(${messages.agentMeta}, '$.autoReviewUserText') ELSE ${messages.agentMeta} END`,
       }).where(and(eq(messages.sessionId, sid), eq(messages.clientId, cid), eq(messages.role, 'user')));
+      if (!isOwnerBroadcastScopeCurrent(ownerScope)) throwIpcError('INVALID_PARAMS', 'Owner scope changed');
       const msg = await updateMessageContent(sid, cid, content);
       if (!msg) throwIpcError('NOT_FOUND', 'Message 不存在');
       return msg;

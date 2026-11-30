@@ -32,8 +32,11 @@ it('uses only an issued owner operation, recovers the original tool row and neve
   const turn = { sessionId: 'session', instanceId: 'instance', generation: 1, userMessageId: 'user-message' };
   const receipt = await store.issue(turn, owner.current);
   const untrack = noteLivePlanningReceipt(receipt, owner.current);
+  // Synthetic metadata on the same row verifies projection never replaces
+  // independent Host fields. Native media publication normally owns an assistant row.
+  const companionMedia = { version: 1, kind: 'selfie', assetId: 'fixture-media' };
   const baseline = { id: 'use-row', clientId: 'use-client', sessionId: turn.sessionId, toolUseId: 'engine-tool',
-    role: 'tool_use', createdAt: 10, agentKind: 'pi', agentMeta: JSON.stringify({ replyToClientId: turn.userMessageId }) };
+    role: 'tool_use', createdAt: 10, agentKind: 'pi', agentMeta: JSON.stringify({ replyToClientId: turn.userMessageId, companionMedia }) };
   const use = { ...baseline,
     content: JSON.stringify({ toolName: 'cindy_mcp_call_tool', input: { server: 'cindy_helper', tool: 'companion_planning', args: { action: 'write' } } }),
   };
@@ -55,7 +58,7 @@ it('uses only an issued owner operation, recovers the original tool row and neve
     fixture.use = use;
     expect(await bindPlanningResult(owner, { ...link, generation: 2 })).toBeUndefined();
     // Reload in the gap between committed outcome and any live binding/broadcast.
-    expect((await display())[0].agentMeta?.companionPlanningReceipt).toBe('conflict');
+    expect((await display())[0].agentMeta).toMatchObject({ companionPlanningReceipt: 'conflict', companionMedia });
     expect(await bindPlanningResult(owner, link)).toBe('use-client');
     expect(await bindPlanningResult(owner, link)).toBeUndefined();
     fixture.result = null;
