@@ -91,7 +91,7 @@ export function UpdateBanner({
   onOpenVersionNotice,
   autoOpenPrerequisiteDialogs = true,
 }: UpdateBannerProps) {
-  const { status, version, displayVersion, errorCode, downloadUrl, manualReason, relaunchBlock } = useUpdateStatus();
+  const { status, version, displayVersion, errorCode, downloadUrl, manualReason, relaunchBlock, relaunchWhenIdle } = useUpdateStatus();
   // The restart the user asked for was refused (personal builds); hidden again once they click.
   const [hiddenBlockId, setHiddenBlockId] = useState<number | null>(null);
   const shownBlock = relaunchBlock && relaunchBlock.id !== hiddenBlockId ? relaunchBlock : null;
@@ -138,6 +138,10 @@ export function UpdateBanner({
   const [showLinuxInstallationDialog, setShowLinuxInstallationDialog] = useState(false);
   const { t } = useTranslation();
   const blockMessage = shownBlock ? formatManualRelaunchBlock((key, vars) => t(key, vars), shownBlock) : null;
+  // Personal builds: after a refusal the user may let the restart wait for that work to end (main keeps the wait).
+  const [whenIdleBusy, setWhenIdleBusy] = useState(false);
+  const canWaitForIdle = !!shownBlock && !relaunchWhenIdle && !!window.electronAPI?.relaunchToUpdateWhenIdle;
+  const waitingMessage = relaunchWhenIdle ? t('update.banner.relaunchWhenIdleWaiting') : null;
 
   const [showSpawnFailedDialog, setShowSpawnFailedDialog] = useState(false);
   // 待安装版本的公告在 CDN 上是否可用 —— 决定文字链是否渲染。
@@ -248,6 +252,8 @@ export function UpdateBanner({
   // 的探针结论不能反过来推翻它(否则轻则 confirming 残留、重则直接重启)。
   const handleDismiss = () => {
     relaunchEpochRef.current += 1;
+    // "Later" means do not restart now, including a restart that was waiting for work to end.
+    if (relaunchWhenIdle) void window.electronAPI.relaunchToUpdateWhenIdle?.({ cancel: true }).catch(() => {});
     setActivitySummary(null);
     setConfirming(false);
     dismiss(status, version ?? null);
@@ -301,6 +307,21 @@ export function UpdateBanner({
     setActivitySummary(null);
     setConfirming(false);
   }, [relaunchBlock]);
+
+  const handleRelaunchWhenIdle = async (cancel: boolean): Promise<void> => {
+    const request = window.electronAPI.relaunchToUpdateWhenIdle;
+    if (!request || whenIdleBusy) return;
+    setWhenIdleBusy(true);
+    try {
+      const theme = document.documentElement.classList.contains('dark') ? 'dark' : 'light';
+      // Main answers with a status push either way; the refusal message stays if it could not wait.
+      await request(cancel ? { cancel: true } : { theme });
+    } catch {
+      // Nothing changed on the main side; the refusal and its buttons stay on screen.
+    } finally {
+      setWhenIdleBusy(false);
+    }
+  };
 
   const handleRelaunchClick = async (): Promise<void> => {
     if (relaunchBlock) setHiddenBlockId(relaunchBlock.id);
@@ -598,7 +619,7 @@ export function UpdateBanner({
         <Tip
           text={isPreparing
             ? t('update.banner.preparingTooltip')
-            : blockMessage ?? t('update.banner.tooltipReady', { versionSuffix })}
+            : blockMessage ?? waitingMessage ?? t('update.banner.tooltipReady', { versionSuffix })}
           side="right"
         >
           <button
@@ -676,12 +697,14 @@ export function UpdateBanner({
                 ? 'text-[var(--warning-fg)]'
                 : 'text-sidebar-muted',
             )}
-            role={blockMessage && !isPreparing && !confirming ? 'status' : undefined}
+            role={(blockMessage || waitingMessage) && !isPreparing && !confirming ? 'status' : undefined}
           >
             {isPreparing
               ? t('update.banner.preparingSubtitle')
               : blockMessage && !confirming
                 ? blockMessage
+              : waitingMessage && !confirming
+                ? waitingMessage
               : confirming
                 ? (formatRelaunchActivityHint((key, vars) => t(key, vars), activitySummary) ?? t('update.banner.confirmBusyHint'))
                 : isNativeBuildSwitch
@@ -742,17 +765,32 @@ export function UpdateBanner({
             </Button>
           </div>
         ) : (
-          <Button
-            variant="cta"
-            size="md"
-            compact
-            ref={relaunchTriggerRef}
-            onClick={() => { void handleRelaunchClick(); }}
-            aria-label={t('update.banner.ariaExpanded', { version: shownVersion ?? '' })}
-            className={cn('w-full', UPDATE_BUTTON_TREATMENT)}
-          >
-            {t('update.banner.button')}
-          </Button>
+          <div className="flex w-full flex-col gap-2">
+            <Button
+              variant="cta"
+              size="md"
+              compact
+              ref={relaunchTriggerRef}
+              onClick={() => { void handleRelaunchClick(); }}
+              aria-label={t('update.banner.ariaExpanded', { version: shownVersion ?? '' })}
+              className={cn('w-full', UPDATE_BUTTON_TREATMENT)}
+            >
+              {t('update.banner.button')}
+            </Button>
+            {(canWaitForIdle || relaunchWhenIdle) && (
+              <Button
+                variant="secondary"
+                size="sm"
+                tone="quiet"
+                compact
+                disabled={whenIdleBusy}
+                onClick={() => { void handleRelaunchWhenIdle(relaunchWhenIdle); }}
+                className="w-full"
+              >
+                {relaunchWhenIdle ? t('update.banner.relaunchWhenIdleCancel') : t('update.banner.relaunchWhenIdle')}
+              </Button>
+            )}
+          </div>
         )}
       </div>
     </div>,

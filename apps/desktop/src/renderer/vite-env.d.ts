@@ -1014,6 +1014,8 @@ interface UpdateStatusPayload {
   manualReason?: 'storage' | 'signing' | 'failed' | 'exit' | 'install';
   /** `ready` only, personal builds: an explicit restart was refused; fixed categories (shared/manualRelaunchBlock). */
   relaunchBlock?: { id: number; categories: string[] };
+  /** `ready` only, personal builds: a restart is waiting for the work that refused a click to end. */
+  relaunchWhenIdle?: true;
   /** `manual` only: release page to download the installer from. */
   downloadUrl?: string;
   /** Machine-readable error subtype. `windows_vc_runtime_missing` keeps a
@@ -4244,7 +4246,7 @@ interface ElectronAPI {
   /** Register an update-status subscriber. Returns an unsubscribe function. */
   onUpdateStatus: (callback: (payload: UpdateStatusPayload) => void) => () => void;
   /** Query current update status (no network, returns in-memory state). */
-  getUpdateStatus: () => Promise<{ status: string; version?: string; displayVersion?: string; errorCode?: string; downloadUrl?: string; manualReason?: UpdateStatusPayload['manualReason'] }>;
+  getUpdateStatus: () => Promise<{ status: string; version?: string; displayVersion?: string; errorCode?: string; downloadUrl?: string; manualReason?: UpdateStatusPayload['manualReason']; relaunchWhenIdle?: true }>;
   /** Query and update auto-apply settings for downloaded app updates. */
   getAutoUpdateSettings: () => Promise<AutoUpdateSettingsPayload>;
   setAutoUpdateSettings: (settings: {
@@ -4318,6 +4320,7 @@ interface ElectronAPI {
    *  `theme` is the renderer's *resolved* light/dark (after collapsing 'system'),
    *  forwarded to cindy-updater so its splash matches the app the user is seeing. */
   relaunchToUpdate: (theme: 'light' | 'dark') => void;
+  relaunchToUpdateWhenIdle?: (request: { theme: 'light' | 'dark' } | { cancel: true }) => Promise<{ waiting: boolean }>;
   /** Startup-only apply path; main performs a final unattended-safety check. */
   autoRelaunchToUpdate: (theme: 'light' | 'dark') => Promise<{
     accepted: boolean;

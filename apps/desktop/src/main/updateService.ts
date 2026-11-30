@@ -146,6 +146,11 @@ interface UpdateStatusPayload {
    * Sent once per refusal and not stored as the current status.
    */
   relaunchBlock?: ManualRelaunchBlock;
+  /**
+   * `ready` only, personal builds: the user asked to restart once the work that refused the click has
+   * finished. Process memory only; absent when nothing is waiting.
+   */
+  relaunchWhenIdle?: true;
 }
 
 type PersonalManualReason = 'storage' | 'signing' | 'failed' | 'exit' | 'install';
@@ -235,6 +240,8 @@ const POLL_INTERVAL_MS = 30 * 60 * 1000; // 30min polling
 // Personal channel: one ~1 KB feed file on GitHub Releases (no API quota), so check more often.
 const PERSONAL_POLL_INTERVAL_MS = 5 * 60 * 1000;
 const AUTO_RELAUNCH_POLL_INTERVAL_MS = 30_000;
+// Personal builds, only while the user waits for "restart when the work ends": local reads, no network.
+const RELAUNCH_WHEN_IDLE_POLL_INTERVAL_MS = 10_000;
 // 启动态 manifest 短超时（#26）：probe 最坏 1.5s + external CDN P99 < 5s，8s 留足余量
 const STARTUP_MANIFEST_TIMEOUT_MS = 8_000;
 
@@ -304,6 +311,9 @@ function getUpdatesDir(): string {
 }
 
 function broadcastStatus(payload: UpdateStatusPayload): void {
+  // A newer patch downloading over the ready one (`superseding`) keeps the wait; anything else ends it.
+  if (payload.status !== 'ready' && payload.status !== 'superseding') clearRelaunchWhenIdle(`status-${payload.status}`, false);
+  else if (relaunchWhenIdle) payload = { ...payload, relaunchWhenIdle: true };
   for (const win of BrowserWindow.getAllWindows()) {
     if (!win.isDestroyed()) {
       win.webContents.send('update-status', payload);
@@ -722,10 +732,83 @@ function reportManualRelaunchBlocked(result: ManualRelaunchGuardResult, stage: s
 async function personalRelaunchBlocked(options: RelaunchOptions | undefined, stage: string): Promise<boolean> {
   if (options?.manual) {
     const result = await readManualRelaunchGuard();
-    if (result.blocked) reportManualRelaunchBlocked(result, stage);
+    if (result.blocked) {
+      // The wait-for-idle path keeps waiting quietly; only a click is answered on screen.
+      if (options.whenIdle) log.info('Personal update restart-when-idle refused at %s', stage, { reasons: result.reasons });
+      else reportManualRelaunchBlocked(result, stage);
+    }
     return result.blocked;
   }
   return hasBusyTasks();
+}
+
+/**
+ * Personal builds: "restart when the work ends", asked for after a click was refused. The wait lives in
+ * process memory only (a restart or quit forgets it) and re-reads the same guard as the click, so it never
+ * restarts over work the click would have yielded to. When the guard clears it applies through the same
+ * manual path; a refusal at that moment keeps waiting instead of reporting.
+ */
+let relaunchWhenIdle: { theme: 'light' | 'dark'; lastReasons: string } | null = null;
+let relaunchWhenIdleTimer: ReturnType<typeof setInterval> | null = null;
+let relaunchWhenIdleChecking = false;
+
+function stopRelaunchWhenIdleTimer(): void {
+  if (relaunchWhenIdleTimer) clearInterval(relaunchWhenIdleTimer);
+  relaunchWhenIdleTimer = null;
+}
+
+function startRelaunchWhenIdleTimer(): void {
+  if (relaunchWhenIdleTimer) return;
+  relaunchWhenIdleTimer = setInterval(() => { void checkRelaunchWhenIdle('poll'); }, RELAUNCH_WHEN_IDLE_POLL_INTERVAL_MS);
+  relaunchWhenIdleTimer.unref?.();
+}
+
+/** Drops the wait. `announce` re-sends `ready` so every window stops showing it. */
+function clearRelaunchWhenIdle(reason: string, announce: boolean): void {
+  if (!relaunchWhenIdle) return;
+  relaunchWhenIdle = null;
+  stopRelaunchWhenIdleTimer();
+  log.info('Personal update restart-when-idle cleared (%s)', reason);
+  if (announce && currentStatus === 'ready') broadcastStatus({ status: 'ready', version: readyVersion, ...displayVersionFor(readyVersion) });
+}
+
+function requestRelaunchWhenIdle(theme: 'light' | 'dark'): boolean {
+  if (!personalUpdateContext() || currentStatus !== 'ready') return false;
+  if (!relaunchWhenIdle) log.info('Personal update restart-when-idle requested');
+  relaunchWhenIdle = { theme, lastReasons: relaunchWhenIdle?.lastReasons ?? '' };
+  startRelaunchWhenIdleTimer();
+  broadcastStatus({ status: 'ready', version: readyVersion, ...displayVersionFor(readyVersion) });
+  void checkRelaunchWhenIdle('requested');
+  return true;
+}
+
+async function checkRelaunchWhenIdle(trigger: string): Promise<void> {
+  const pending = relaunchWhenIdle;
+  if (!pending || relaunchWhenIdleChecking || isRelaunching || currentStatus === 'superseding') return;
+  if (currentStatus !== 'ready' || !personalUpdateContext()) {
+    clearRelaunchWhenIdle('not-ready', true);
+    return;
+  }
+  relaunchWhenIdleChecking = true;
+  try {
+    const result = await readManualRelaunchGuard();
+    if (relaunchWhenIdle !== pending) return;
+    if (result.blocked) {
+      const reasons = result.reasons.join(',');
+      if (reasons !== pending.lastReasons) {
+        pending.lastReasons = reasons;
+        log.info('Personal update restart-when-idle still waiting', { reasons: result.reasons, categories: result.categories });
+      }
+      return;
+    }
+    log.info('Personal update restart-when-idle: work finished, restarting (%s)', trigger);
+    stopRelaunchWhenIdleTimer();
+    await executeRelaunch(pending.theme, { manual: true, whenIdle: true });
+    // Still running: the restart did not happen. Keep waiting only if nothing replaced or ended the wait.
+    if (relaunchWhenIdle === pending && currentStatus === 'ready' && !isRelaunching) startRelaunchWhenIdleTimer();
+  } finally {
+    relaunchWhenIdleChecking = false;
+  }
 }
 
 export function setUpdateAutoRelaunchBusyProbe(
@@ -2221,6 +2304,8 @@ interface RelaunchOptions {
   automatic?: boolean;
   /** A click from the trusted app renderer. Only this relaxes the personal busy guard (see above). */
   manual?: boolean;
+  /** With `manual`: the restart-when-idle wait applying on its own; a refusal keeps waiting silently. */
+  whenIdle?: boolean;
   /**
    * Last check after Subagent reclaim, immediately before the platform updater
    * spawns. Returning false keeps the patch staged and does not restart.
@@ -2753,7 +2838,23 @@ export function initUpdateService(): void {
     // default and the .env'd-out look most users have.
     const resolved = theme === 'light' || theme === 'dark' ? theme : 'dark';
     resolvedRelaunchTheme = resolved;
+    // A click takes over from any restart-when-idle wait; a refusal shows the reason again.
+    clearRelaunchWhenIdle('manual-click', false);
     void executeRelaunch(resolved, { manual: true });
+  });
+
+  // Personal builds: after a refused click, restart once the work that refused it has finished.
+  // Not for device-link (updater channels are never forwarded); trusted app renderer only.
+  ipcMain.handle('update-relaunch-when-idle', (event, payload: unknown) => {
+    assertTrustedAppRendererEvent(event);
+    const request = payload && typeof payload === 'object' ? payload as { theme?: unknown; cancel?: unknown } : {};
+    if (request.cancel === true) {
+      clearRelaunchWhenIdle('cancelled', true);
+      return { waiting: false };
+    }
+    const theme = request.theme === 'light' || request.theme === 'dark' ? request.theme : 'dark';
+    resolvedRelaunchTheme = theme;
+    return { waiting: requestRelaunchWhenIdle(theme) };
   });
 
   ipcMain.handle(
@@ -2782,7 +2883,8 @@ export function initUpdateService(): void {
       return { status: currentStatus, version: manualUpdate.version, displayVersion: manualUpdate.displayVersion,
         downloadUrl: manualUpdate.downloadUrl, manualReason: manualUpdate.manualReason };
     }
-    return { status: currentStatus, version: readyVersion, ...(currentStatus === 'ready' ? displayVersionFor(readyVersion) : {}), errorCode: lastErrorCode };
+    return { status: currentStatus, version: readyVersion, ...(currentStatus === 'ready' ? displayVersionFor(readyVersion) : {}), errorCode: lastErrorCode,
+      ...(currentStatus === 'ready' && relaunchWhenIdle ? { relaunchWhenIdle: true } : {}) };
   });
 
   ipcMain.handle('update-auto-settings-get', () => {
@@ -3218,6 +3320,7 @@ export function stopUpdateService(): void {
     clearInterval(autoRelaunchPollTimer);
     autoRelaunchPollTimer = null;
   }
+  stopRelaunchWhenIdleTimer();
   powerMonitor.removeListener('resume', handlePowerMonitorActivity);
   powerMonitor.removeListener('unlock-screen', handlePowerMonitorActivity);
   powerMonitor.removeListener('user-did-become-active', handlePowerMonitorActivity);
