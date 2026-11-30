@@ -5,6 +5,7 @@ import type { InteractionDecision, InteractionRequest, InteractionResolver } fro
 import { createSharedPermission, type SharedPermission } from '../maker-ipc/sharedPermission';
 import { beginInteractionRoute, installDesktopInteractionHandler, type InteractionHandler, type InteractionSession } from '../maker-ipc/interactionRouter';
 import { assertSharedTaskInteractionResolveCurrent, assertSharedTaskInvoke, setSharedTaskInteractionReader, type SharedTaskPeerCapture } from '../device-link/sharedTaskDispatch.js';
+import { dispatcherNoticeInterceptQuestion } from '../dispatcher-notice/hooks.js';
 
 // Execute the production listener and control adapter without booting Electron.
 const source = readFileSync(new URL('../maker-ipc/register.ts', import.meta.url), 'utf8');
@@ -72,6 +73,8 @@ function harness() {
     PERMISSION_INTERACTION_TIMEOUT_MS: 10 * MINUTE,
     installDesktopInteractionHandler,
     shouldNotifyAgentIslandForSession: () => false,
+    // No teammate hooks are registered here, so questions stay with the owner card as in production.
+    dispatcherNoticeInterceptQuestion,
     flushAssistantBlock: vi.fn(), onInteractionMessage: vi.fn(),
     redactToolInputForUntrustedBoundary: (_tool: string, input: unknown) => input,
     broadcastToAllWindows: vi.fn(),
@@ -135,6 +138,9 @@ it('does not consume the pending decision when membership is revoked after dispa
 it.each(['ask_user_question', 'plan_review'] as const)('rejects guest decisions after %s is handed to Feishu, including already-admitted requests', async (kind) => {
   const h = harness();
   const p = h.request(kind, 'task', kind);
+  // Questions first ask whether a teammate should take them, so the card is registered
+  // asynchronously; a guest can only answer after that card has been broadcast.
+  await vi.waitUntil(() => h.entries.has(kind));
   const peer: SharedTaskPeerCapture = {
     author: { sharedTaskId: 'shared', sessionId: 'task', memberId: 'guest', accountId: 'guest', displayName: 'Guest' },
     isCurrent: () => true, authorize: () => true,
