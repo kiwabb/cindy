@@ -11,10 +11,11 @@ function fixture(hostTerminals = false, contribute?: ConstructorParameters<typeo
     read: vi.fn(async () => ({ filename: 'unit.md', frontmatter: { title: 'unit' }, body: 'frozen fact' })),
   };
   const committed: any[] = [];
-  const controller = new MemoryTurnContext({ scope, snapshots, memory, hostTerminals, contribute, verifyPersistedRecall, receipts: { get: async () => null, commitOnce: async r => { committed.push(structuredClone(r)); } }, assertCurrent() {} });
+  const assertCurrent = vi.fn();
+  const controller = new MemoryTurnContext({ scope, snapshots, memory, hostTerminals, contribute, verifyPersistedRecall, receipts: { get: async () => null, commitOnce: async r => { committed.push(structuredClone(r)); } }, assertCurrent });
   let listener: (event: any) => void = () => {};
   const session = { onEvent: (cb: typeof listener) => { listener = cb; return () => {}; }, onStatusChange: () => () => {} };
-  return { rows, snapshots, memory, controller, session, committed, emit: (event: any) => listener(event) };
+  return { rows, snapshots, memory, controller, session, committed, assertCurrent, emit: (event: any) => listener(event) };
 }
 async function prepare(f: ReturnType<typeof fixture>, id: string, from?: string, guard = () => {}) {
   const turn = await f.controller.prepare(f.session, id, { identity: id, query: from ? '' : 'unit', inheritFrom: from }, { assertRecoveryCurrent: guard });
@@ -183,4 +184,53 @@ it.each(['title edit', 'body edit', 'deletion', 'unchanged'] as const)('validate
     .toEqual(change === 'unchanged' ? original.recalled : []);
   expect(f.rows.get('original')).toEqual(original);
   recovered.cancel();
+});
+
+// Unit: the optional snapshot write can fail for a fresh authorized send.
+// Holding a stale binding or losing a recovery write must still reject.
+it('classifies a fresh snapshot IO failure without weakening scope or recovery checks', async () => {
+  const prepareOnce = async () => { throw Object.assign(new Error('fixture disk unavailable'), { code: 'EIO' }); };
+  const f = fixture(false, undefined, true);
+  (await prepare(f, 'source')).cancel();
+  const write = f.snapshots.prepareOnce.getMockImplementation()!;
+  f.snapshots.prepareOnce.mockImplementationOnce(prepareOnce);
+  await expect(f.controller.prepare(f.session, 'fresh', { identity: 'fresh', query: 'unit' },
+    { allowOptionalFailure: true })).rejects.toThrow('MEMORY_TURN_OPTIONAL_UNAVAILABLE');
+  f.snapshots.prepareOnce.mockImplementationOnce(prepareOnce);
+  await expect(f.controller.prepare(f.session, 'recover', { identity: 'recover', query: '', inheritFrom: 'source' },
+    { allowOptionalFailure: true, assertRecoveryCurrent() {} })).rejects.toThrow('fixture disk unavailable');
+  f.snapshots.prepareOnce.mockImplementationOnce(async () => {
+    f.assertCurrent.mockImplementationOnce(() => { throw Error('fixture owner changed'); });
+    return prepareOnce();
+  });
+  await expect(f.controller.prepare(f.session, 'stale', { identity: 'stale', query: 'unit' },
+    { allowOptionalFailure: true }))
+    .rejects.toThrow('fixture owner changed');
+  f.snapshots.prepareOnce.mockImplementation(write);
+  const retried = await prepare(f, 'fresh');
+  expect(JSON.parse(retried.augment({})[HOST_TURN_CONTEXT]!.text).memories).toHaveLength(1);
+  retried.cancel();
+});
+
+// Unit deadline: a stalled read cannot occupy the next ordinary turn or
+// publish an abandoned snapshot after the host has degraded the send.
+it('lets a new preparation finish after an optional IO deadline', async () => {
+  const f = fixture();
+  let finishRead!: (value: Awaited<ReturnType<typeof f.memory.search>>) => void;
+  f.memory.search.mockImplementationOnce(() => new Promise(resolve => { finishRead = resolve; }));
+  vi.useFakeTimers();
+  try {
+    const first = f.controller.prepare(f.session, 'timed-out', { identity: 'timed-out', query: 'unit' },
+      { allowOptionalFailure: true });
+    const rejected = expect(first).rejects.toThrow('MEMORY_TURN_OPTIONAL_UNAVAILABLE');
+    await vi.advanceTimersByTimeAsync(1500);
+    await rejected;
+    const next = await prepare(f, 'next');
+    finishRead([]);
+    expect(f.rows.has('timed-out')).toBe(false);
+    expect(JSON.parse(next.augment({})[HOST_TURN_CONTEXT]!.text).memories).toHaveLength(1);
+    next.cancel();
+  } finally {
+    vi.useRealTimers();
+  }
 });

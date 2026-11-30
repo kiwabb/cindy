@@ -1909,22 +1909,32 @@ export function createMakerSendTransaction(deps: MakerSendTransactionDeps): Make
         const nativeFactUserSource = usesPrivateMemoryRoute && isOrdinaryUserTurn ? readNativeFactUserSource(mainOwnedSendContext, persistUserMessage, so.retryUserClientId,
           { ordinary: isOrdinaryUserTurn, authoredText: so[AUTO_REVIEW_SOURCE_CONTENT], remote: so.fromMobileClient === true || so.fromDeviceLinkClient === true }) : undefined;
         const prepareMemory = getNativeMemoryTurnPreparation(sess);
-        if (usesPrivateMemoryRoute && prepareMemory && (nativeFactUserSource || so[MEMORY_RECOVERY])) {
-          const requestId = so.retryUserClientId ?? persistUserMessage?.clientId ?? so.messageUuid;
+        const requestId = so.retryUserClientId ?? persistUserMessage?.clientId ?? so.messageUuid;
+        const recoveryToken = so[MEMORY_RECOVERY];
+        let recovery: ReturnType<typeof readMemoryRecovery> | undefined;
+        if (recoveryToken) {
           if (!requestId) throw new Error('MEMORY_TURN_REQUEST_ID_REQUIRED');
-          const recovery = so[MEMORY_RECOVERY]
-            ? readMemoryRecovery(so[MEMORY_RECOVERY], sessionId, requestId, message) : undefined;
+          recovery = readMemoryRecovery(recoveryToken, sessionId, requestId, message);
+        }
+        let assertDegradedMemoryCurrent: (() => void) | undefined;
+        if (usesPrivateMemoryRoute && prepareMemory && (nativeFactUserSource || recovery)) {
+          if (!requestId) throw new Error('MEMORY_TURN_REQUEST_ID_REQUIRED');
           const prepared = await prepareMemory({ requestId, message: normalized, signal: so.signal, recovery,
             userSource: nativeFactUserSource });
-          if ('kind' in prepared) throw new Error('MEMORY_TURN_ALREADY_COMPLETED');
-          memoryTurn = prepared;
-          void prepared.settled.catch(() => deps.log.warn('Memory completion persistence failed', { sessionId }));
+          if ('kind' in prepared) {
+            if (prepared.kind === 'already-completed') throw new Error('MEMORY_TURN_ALREADY_COMPLETED');
+            assertDegradedMemoryCurrent = prepared.assertCurrent;
+            deps.log.warn('Optional companion memory unavailable before dispatch', { sessionId });
+          } else {
+            memoryTurn = prepared;
+            void prepared.settled.catch(() => deps.log.warn('Memory completion persistence failed', { sessionId }));
+          }
         }
         const augmentMemory = (options: SessionSendOptions) => memoryTurn ? memoryTurn.augment(options) : options;
         const factSource = memoryTurn?.userSource
           ? { logicalTurnId: memoryTurn.logicalRequestId, userMessageId: memoryTurn.userSource.messageId,
               userText: memoryTurn.userSource.text, origin: 'user' as const }
-          : nativeFactUserSource
+          : nativeFactUserSource && !assertDegradedMemoryCurrent
             ? { logicalTurnId: nativeFactUserSource.messageId, userMessageId: nativeFactUserSource.messageId,
                 userText: nativeFactUserSource.text, origin: 'user' as const } : undefined;
         const beforeProviderStart = deps.beforeProviderStart
@@ -2127,6 +2137,8 @@ export function createMakerSendTransaction(deps: MakerSendTransactionDeps): Make
                 directPreDispatchHookStarted = true;
               } : undefined,
           onDispatching: () => {
+            if (!memoryTurn) recovery?.assertCurrent();
+            assertDegradedMemoryCurrent?.();
             if (resolveScheduledIntent) assertScheduledModes();
             if (persistUserMessage?.shouldBroadcast && !persistUserMessage.shouldBroadcast()) {
               throwIpcError(

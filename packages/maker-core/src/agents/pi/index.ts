@@ -46,6 +46,21 @@ import { readPiGlobalContext } from './global-context.js';
 import { findPiCloudContextFile, piCloudContextDisplayPath } from './startup-context-diagnostic.js';
 import { scanPiSessionJsonl } from './session-jsonl-scan.js';
 
+const PI_COMPANION_CONTEXT_IO_MS = 1500;
+
+async function awaitPiCompanionContextIO<T>(work: Promise<T>, onTimeout: () => T): Promise<T> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    return await Promise.race([work, new Promise<T>((resolve, reject) => {
+      timer = setTimeout(() => {
+        try { resolve(onTimeout()); } catch (error) { reject(error); }
+      }, PI_COMPANION_CONTEXT_IO_MS);
+    })]);
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
 /**
  * 轮 40-w4-t5 CRITICAL:远端 agentHome 是 POSIX 路径($HOME/... 或展开后的
  * /home/...), 平台相关 path.join 在 Windows 上会拼出反斜杠
@@ -3496,9 +3511,35 @@ export class PiAgent extends BaseAgent {
     const companionIdentityModePath = companionIdentityExtensionPath
       ? joinRemotePosixPath(extensionsDir, CINDY_PI_COMPANION_IDENTITY_MODE)
       : undefined;
+    let companionContextWritePending: Promise<void> | undefined;
+    const writeCompanionContext = async (file: string, context: PiCompanionTurnContext): Promise<void> => {
+      // A timed-out filesystem mutation can still finish. Until its receipt,
+      // no later user prompt may read a file that mutation could replace.
+      if (companionContextWritePending) throw new TurnDispatchRejectedError('PI_COMPANION_CONTEXT_ISOLATION_PENDING');
+      const write = (async () => {
+        try {
+          await writeFile(file, JSON.stringify(context));
+        } catch {
+          try {
+            await rmPath(file, undefined, true);
+          } catch {
+            throw new TurnDispatchRejectedError('PI_COMPANION_CONTEXT_ISOLATION_FAILED');
+          }
+          // Pi reads the file at before_agent_start. An absent file means
+          // native chat with neither dynamic snapshot.
+          this.deps.logger.warn('Pi companion context unavailable; previous snapshot removed');
+        }
+      })();
+      companionContextWritePending = write;
+      const release = () => { if (companionContextWritePending === write) companionContextWritePending = undefined; };
+      void write.then(release, release);
+      await awaitPiCompanionContextIO(write, () => {
+        throw new TurnDispatchRejectedError('PI_COMPANION_CONTEXT_ISOLATION_TIMEOUT');
+      });
+    };
     if (companionIdentityExtensionPath && companionIdentityModePath) {
       await writeFile(companionIdentityExtensionPath, CINDY_PI_COMPANION_IDENTITY_SOURCE);
-      await writeFile(companionIdentityModePath, JSON.stringify({ companion: false }));
+      await writeCompanionContext(companionIdentityModePath, { companion: false });
     }
     // cindy-subagent extension:与 bridge 并列的独立扩展(职责分离 —— bridge 管权限门与
     // MCP 桥,这个只管子代理)。子进程继承 PI_CODING_AGENT_DIR,因此同样加载 bridge,
@@ -8329,8 +8370,9 @@ export class PiAgent extends BaseAgent {
                 const companion = (!origin || origin.kind === 'user') && origin?.surface !== 'im';
                 const memory = companion && handle.supportsHostTurnContext && !promptText.trimStart().startsWith('/')
                   && !managedPackageRoute.accepted ? sendOpts?.[HOST_TURN_CONTEXT] : undefined;
-                let schedule = companion && !remote && !hosted
-                  ? await opts.readPiCompanionLifeSlot?.().catch(() => undefined)
+                const readSchedule = opts.readPiCompanionLifeSlot;
+                let schedule = companion && !remote && !hosted && readSchedule
+                  ? await awaitPiCompanionContextIO(Promise.resolve().then(readSchedule).catch(() => undefined), () => undefined)
                   : undefined;
                 if (schedule && (memory?.text.length ?? 0) + JSON.stringify(schedule).length > HOST_TURN_CONTEXT_TEXT_LIMIT) {
                   schedule = undefined;
@@ -8342,9 +8384,9 @@ export class PiAgent extends BaseAgent {
                   },
                 } : {}) };
                 if (!managedPackageRoute.accepted) rejectIfCancelled(sendOpts, 'send');
-                await writeFile(companionIdentityModePath, JSON.stringify(context));
+                await writeCompanionContext(companionIdentityModePath, context);
                 if (!managedPackageRoute.accepted && sendOpts?.signal?.aborted) {
-                  if (memory) await writeFile(companionIdentityModePath, JSON.stringify({ companion: false }));
+                  if (memory) await writeCompanionContext(companionIdentityModePath, { companion: false });
                   rejectIfCancelled(sendOpts, 'send');
                 }
               }
@@ -8368,13 +8410,13 @@ export class PiAgent extends BaseAgent {
               }).then(async response => {
                 logPromptResponse(response.success);
                 if (!response.success && companionIdentityModePath && sendOpts?.[HOST_TURN_CONTEXT]) {
-                  await writeFile(companionIdentityModePath, JSON.stringify({ companion: false })).catch(() => {});
+                  await writeCompanionContext(companionIdentityModePath, { companion: false }).catch(() => {});
                 }
                 return response;
               }, async error => {
                 logPromptResponse(false);
                 if (companionIdentityModePath && sendOpts?.[HOST_TURN_CONTEXT]) {
-                  await writeFile(companionIdentityModePath, JSON.stringify({ companion: false })).catch(() => {});
+                  await writeCompanionContext(companionIdentityModePath, { companion: false }).catch(() => {});
                 }
                 throw error;
               });

@@ -18,6 +18,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 vi.setConfig({ testTimeout: 30_000 });
 
 import { CINDY_BRIDGE_EXTENSION_SOURCE } from "../cindy-bridge-source.js";
+import { CINDY_PI_COMPANION_IDENTITY_MODE } from "../companion-identity-source.js";
 import { CINDY_SUBAGENT_EXTENSION_SOURCE } from "../cindy-subagent-source.js";
 import { piCacheRouteKey } from '../cache-compatibility.js';
 import * as piSubagentRuns from '../pi-subagent-runs.js';
@@ -334,6 +335,104 @@ describe("Pi provider-aware model routing", () => {
       rmSync(agentHome, { recursive: true, force: true });
       rmSync(cwd, { recursive: true, force: true });
     }
+  });
+
+  // Unit, real PiAgent send with RPC and one filesystem fault injected. A
+  // rejected mode write must not send a prompt capable of reading the old file.
+  it.each(['clearable', 'blocked', 'write timeout', 'schedule timeout'])('isolates the previous companion file before fallback (%s)', async (fault) => {
+    const slot = { date: '2026-11-30', timezone: 'UTC', start: '12:00', end: '13:00', activity: 'current fixture' };
+    let finishSchedule!: (value: typeof slot) => void;
+    let scheduleEntered!: () => void;
+    const readingSchedule = new Promise<void>(resolve => { scheduleEntered = resolve; });
+    let slowSchedule = fault === 'schedule timeout';
+    const handle = await new PiAgent(byomDeps(async () => ({ providers: [], env: {} }))).startSession({
+      sessionId: 'companion-file-fault', workingDir: cwd, model: 'gpt-6-sol',
+      botProfilePrompt: 'Fixture private companion.',
+      readPiCompanionLifeSlot: async () => slowSchedule ? new Promise(resolve => {
+        finishSchedule = resolve;
+        scheduleEntered();
+      }) : slot,
+      botRuntimeProfile: {
+        botId: 'fixture', profileVersion: 1, projectContext: true, piOwnerPrivateChat: true,
+        skillPolicy: { mode: 'inherit', configured: [], catalog: [] },
+        mcpPolicy: { mode: 'inherit', configured: [], catalog: [] },
+        toolsetPolicy: { mode: 'inherit', configured: [], catalog: [] },
+      },
+    });
+    const file = path.join(captured.env.PI_CODING_AGENT_DIR!, 'internal-extensions', CINDY_PI_COMPANION_IDENTITY_MODE);
+    expect(existsSync(file)).toBe(true);
+    const input = { type: 'user' as const, content: 'companion fixture input' };
+    const stale = JSON.stringify({
+      companion: true,
+      schedule: { activity: 'stale fixture' },
+      privateMemory: {
+        promptHash: createHash('sha256').update(input.content).digest('hex'),
+        context: { requestId: 'previous', text: 'old private fixture' },
+      },
+    });
+    writeFileSync(file, stale);
+    const writes = fs.writeFile;
+    const remove = fs.rm;
+    const eio = Object.assign(new Error('fixture mode IO failure'), { code: 'EIO' });
+    let entered!: () => void;
+    let finishWrite!: () => void;
+    const writing = new Promise<void>(resolve => { entered = resolve; });
+    const stalledWrite = new Promise<void>(resolve => { finishWrite = resolve; });
+    let lateWrite: Promise<void> | undefined;
+    const writeSpy = vi.spyOn(fs, 'writeFile').mockImplementation(async (...args) => {
+      if (args[0] !== file || fault === 'schedule timeout') return writes(...args);
+      if (fault !== 'write timeout') throw eio;
+      lateWrite = stalledWrite.then(() => writes(...args));
+      entered();
+      return lateWrite;
+    });
+    const rmSpy = vi.spyOn(fs, 'rm').mockImplementation(async (...args) => {
+      if (fault === 'blocked' && args[0] === file) throw eio;
+      return remove(...args);
+    });
+    const prompts = () => captured.requests.filter(req => req.type === 'prompt' && req.message === input.content);
+    try {
+      if (fault === 'clearable') {
+        await handle.send(input);
+        expect(prompts()).toHaveLength(1);
+        expect(existsSync(file)).toBe(false);
+        captured.onEvent?.({ type: 'agent_start' });
+        captured.onEvent?.({ type: 'agent_settled', messages: [] });
+      } else if (fault === 'blocked') {
+        await expect(handle.send(input)).rejects.toThrow('PI_COMPANION_CONTEXT_ISOLATION_FAILED');
+        expect(prompts()).toHaveLength(0);
+        expect(readFileSync(file, 'utf8')).toBe(stale);
+      } else if (fault === 'write timeout') {
+        vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+        const rejected = expect(handle.send(input)).rejects.toThrow('PI_COMPANION_CONTEXT_ISOLATION_TIMEOUT');
+        await writing;
+        await vi.advanceTimersByTimeAsync(1500);
+        await rejected;
+        await expect(handle.send(input)).rejects.toThrow('PI_COMPANION_CONTEXT_ISOLATION_PENDING');
+        expect(prompts()).toHaveLength(0);
+      } else {
+        vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+        const first = handle.send(input);
+        await readingSchedule;
+        await vi.advanceTimersByTimeAsync(1500);
+        await first;
+        expect(prompts()).toHaveLength(1);
+        expect(JSON.parse(readFileSync(file, 'utf8'))).toEqual({ companion: true });
+        finishSchedule(slot);
+        slowSchedule = false;
+        captured.onEvent?.({ type: 'agent_start' });
+        captured.onEvent?.({ type: 'agent_settled', messages: [] });
+      }
+    } finally {
+      finishWrite();
+      await lateWrite;
+      vi.useRealTimers();
+      writeSpy.mockRestore();
+      rmSpy.mockRestore();
+    }
+    await handle.send(input);
+    expect(prompts()).toHaveLength(fault === 'clearable' || fault === 'schedule timeout' ? 2 : 1);
+    expect(JSON.parse(readFileSync(file, 'utf8'))).toEqual({ companion: true, schedule: slot });
   });
 
   // Standard: the actual Pi launch passes the host account to auth and both authenticated proxy scopes.
