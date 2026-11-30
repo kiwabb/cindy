@@ -3524,6 +3524,43 @@ describe('db worker tx handlers', () => {
     }, { useInlineWorker });
   });
 
+  it.each([false, true])('persists exactly one companion voice receipt on the original row (inline=%s)', async useInlineWorker => {
+    await withClient(async (client, reopen) => {
+      await seedSession(client, 'voice-chat', { source: 'bot' });
+      for (const sql of [
+        'CREATE TABLE bot_profiles(id TEXT, canonical_session_id TEXT, status TEXT)',
+        'CREATE TABLE media_blobs(hash TEXT PRIMARY KEY, is_cache INTEGER, mime_type TEXT)',
+        'CREATE TABLE media_refs(id TEXT PRIMARY KEY, hash TEXT REFERENCES media_blobs(hash), ref_kind TEXT, ref_id TEXT, origin_session_id TEXT, origin_kind TEXT, origin_id TEXT, label TEXT, created_at INTEGER)',
+        "INSERT INTO bot_profiles VALUES ('voice-bot', 'voice-chat', 'active')",
+        "INSERT INTO messages(id, client_id, session_id, role, content, created_at) VALUES ('row', 'reply', 'voice-chat', 'assistant', 'original', 1)",
+      ]) await client.exec(sql);
+      const { createHash } = await import('node:crypto');
+      const assetId = 'a'.repeat(64);
+      const args = { sessionId: 'voice-chat', botId: 'voice-bot', messageId: 'row', clientId: 'reply',
+        bodyDigest: createHash('sha256').update('original').digest('hex'),
+        clearBoundary: null, assetId, jobId: 'job', now: 2 };
+      await client.exec("INSERT INTO media_blobs VALUES (?, 0, 'audio/mpeg')", [assetId]);
+      await client.exec("CREATE TRIGGER reject_voice BEFORE UPDATE ON messages BEGIN SELECT RAISE(ABORT, 'fixture write rejected'); END");
+      await expect(client.tx('companionVoice.attach', args)).rejects.toThrow('fixture write rejected');
+      expect(await client.query('SELECT id FROM media_refs')).toEqual([]);
+      await client.exec('DROP TRIGGER reject_voice');
+      expect(await client.tx('companionVoice.attach', args)).toBe('committed');
+      const restarted = await reopen();
+      expect(await restarted.tx('companionVoice.attach', { ...args, readOnly: true })).toBe('existing');
+      await restarted.tx('sessionImport.execute', {
+        action: 'messages', sessionId: 'voice-chat', clientIdPrefix: 'import:', idPrefix: 'import:',
+        rows: [{ key: 'forged', role: 'assistant', content: 'fixture', agentMeta: '{"companionVoice":{}}', createdAt: 3 }],
+      });
+      expect(await restarted.queryOne("SELECT agent_meta FROM messages WHERE id = 'import:forged'")).toEqual({ agent_meta: '{}' });
+      await restarted.exec("DELETE FROM messages WHERE id = 'import:forged'");
+      expect(await restarted.query('SELECT id, content, client_id, created_at FROM messages')).toEqual([
+        { id: 'row', content: 'original', client_id: 'reply', created_at: 1 },
+      ]);
+      await restarted.tx('message.updateContent', { sessionId: 'voice-chat', clientId: 'reply', content: 'edited' });
+      expect(await restarted.query('SELECT id FROM media_refs')).toEqual([]);
+    }, { useInlineWorker });
+  });
+
   it.each([false, true])('commits remote Worker routing and the open receipt atomically (inline=%s)', async useInlineWorker => {
     await withClient(async client => {
       await seedSession(client, 'lead');

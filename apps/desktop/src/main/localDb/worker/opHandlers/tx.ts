@@ -1,3 +1,5 @@
+import { createHash } from 'node:crypto';
+import { runCompanionVoiceTransaction, reconcileCompanionVoiceMutation, invalidateCompanionVoiceOnEdit, type CompanionVoiceArgs } from './companionVoiceTx.js';
 import { COMPANION_MEDIA_CLIENT_PREFIX } from '../../../../shared/companionMediaReceipt.js';
 import { applyCompanionPhotoRef } from './companionMediaRef.js';
 import type { CompanionPhotoPublication } from '../../client/tx/types.js';
@@ -132,7 +134,7 @@ function dispatchTransaction(db: Database.Database, args: unknown): unknown {
     case 'recentWorkdirs.removeWindowsIdentity':
       return recentWorkdirsRemoveWindowsIdentity(db, txArgs);
     case 'pluginUsage.execute': return runPluginUsageTransaction(db, txArgs);
-    case 'sessionImport.execute': return runSessionImportTransaction(db, txArgs);
+    case 'sessionImport.execute': return runSessionImportTransaction(db, txArgs, reconcileCompanionVoiceMutation);
     case 'taskTags.execute':
       return runTaskTagsTransaction(db, txArgs);
     case 'projectAliases.replaceIdentity':
@@ -145,6 +147,8 @@ function dispatchTransaction(db: Database.Database, args: unknown): unknown {
       return contextRebuild(db, txArgs);
     case 'mcpApps.viewState.save':
       return saveMcpAppViewState(db, txArgs);
+    case 'companionVoice.attach':
+      return runCompanionVoiceTransaction(db, txArgs as CompanionVoiceArgs, value => createHash('sha256').update(value).digest('hex'));
     case 'message.insert':
       return messageInsert(db, txArgs);
     case 'message.updateContent':
@@ -1716,6 +1720,12 @@ function messageInsert(db: Database.Database, args: unknown): { changes: number 
         .run(id, clientId, sessionId, role, content, toolUseId, agentMeta, agentKind, createdAt)
         .changes;
     }
+    if (changes > 0 && payload.publication === 'rollback' && agentMeta &&
+        (db.prepare("SELECT json_type(CASE WHEN json_valid(?) THEN ? END, '$.companionVoice') AS kind")
+          .get(agentMeta, agentMeta) as { kind: string | null }).kind === 'object') {
+      db.prepare("DELETE FROM media_refs WHERE id = ? AND ref_kind = 'message' AND ref_id = ? AND origin_session_id = ?")
+        .run('companion-voice:' + id, id, sessionId);
+    }
     if (changes > 0 && payload.companionMedia && payload.publication === 'publish') {
       applyCompanionPhotoRef(db,
         { id, sessionId, clientId, role, content, agentMeta, createdAt }, payload.companionMedia as CompanionPhotoPublication);
@@ -1740,6 +1750,7 @@ function messageUpdateContent(db: Database.Database, args: unknown): { changes: 
   const clientId = expectString(payload.clientId, 'clientId');
   const content = expectString(payload.content, 'content');
   const transaction = db.transaction(() => {
+    invalidateCompanionVoiceOnEdit(db, sessionId, clientId, content);
     const changes = db
       .prepare('UPDATE messages SET content = ? WHERE session_id = ? AND client_id = ?')
       .run(content, sessionId, clientId).changes;
@@ -2828,6 +2839,7 @@ function sessionTreeRehydrate(
         content = mergeTreeUserAttachments(row.content, source);
         agentMeta = mergeTreeUserAgentMeta(row.agentMeta, source);
       }
+      agentMeta = reconcileCompanionVoiceMutation(db, sessionId, row.clientId, content, row.role, agentMeta);
       upsert.run(
         row.id,
         row.clientId,

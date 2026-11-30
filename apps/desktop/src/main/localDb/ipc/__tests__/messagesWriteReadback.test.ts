@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 /**
  * messagesWriteReadback.test.ts
  * ---------------------------------------------------------------------------
@@ -335,6 +336,63 @@ describe('message write paths avoid large-content readback', () => {
     expect(phases).toEqual(['stage', 'seal', 'publish']);
     expect(messageCount()).toBe(1);
     expect(refs()).toEqual([saved.id, 'other-row'].sort());
+  });
+
+  it('attaches voice to the original completed row and protects its reference across metadata writers', async () => {
+    const sqlite = h.sqlite!;
+    createPhotoLedger(sqlite);
+    sqlite.exec("ALTER TABLE media_blobs ADD COLUMN mime_type TEXT; ALTER TABLE media_refs ADD COLUMN label TEXT");
+    const assetId = 'a'.repeat(64);
+    sqlite.prepare("INSERT INTO media_blobs VALUES (?, 0, 'audio/mpeg')").run(assetId);
+    const row = await createMessage('s1', { clientId: 'import:voice', role: 'assistant', content: 'original', createdAt: 1 });
+    const args = { sessionId: 's1', botId: 'bot', messageId: row.id, clientId: row.clientId,
+      bodyDigest: createHash('sha256').update('original').digest('hex'), clearBoundary: null,
+      assetId, jobId: 'voice-job', now: 2 };
+    const attach = (overrides = {}) => h.client.tx('companionVoice.attach', { ...args, ...overrides });
+    expect(await attach({ readOnly: true })).toBe('unknown');
+    expect(await attach({ bodyDigest: 'b'.repeat(64) })).toBe('stale');
+    expect(await attach({ clearBoundary: 99 })).toBe('stale');
+    expect(await attach()).toBe('committed');
+    expect(await attach()).toBe('existing');
+    expect(await attach({ readOnly: true })).toBe('existing');
+    const voice = { version: 1, assetId, jobId: 'voice-job' };
+    const rows = () => sqlite.prepare("SELECT id, client_id, content, created_at, agent_meta FROM messages ORDER BY id").all() as
+      Array<{ id: string; client_id: string; content: string; created_at: number; agent_meta: string | null }>;
+    const current = () => rows().find(entry => entry.id === row.id)!;
+    expect(rows()).toHaveLength(1);
+    expect(current()).toMatchObject({ id: row.id, client_id: row.clientId, content: 'original', created_at: 1 });
+    sqlite.prepare("INSERT INTO media_refs (id, hash, ref_kind, ref_id, origin_session_id, origin_kind, origin_id, created_at) VALUES ('other', ?, 'message', 'other-row', 's1', 'tool', NULL, 1)").run(assetId);
+    vi.mocked(ipcMain.handle).mockClear();
+    registerMessageIpc();
+    const handler = (name: string) => vi.mocked(ipcMain.handle).mock.calls.find(([channel]) => channel === name)![1];
+    await handler('local-db:messages:updateAgentMeta')({} as never, 's1', row.clientId,
+      { companionVoice: { jobId: 'forgery' }, estimate: true });
+    expect(JSON.parse(current().agent_meta!)).toEqual({ estimate: true, companionVoice: voice });
+    await handler('local-db:messages:create')({} as never, 's1', {
+      clientId: 'forged', role: 'assistant', content: 'text', agentMeta: { companionVoice: voice },
+    });
+    expect(rows().find(entry => entry.client_id === 'forged')?.agent_meta).toBe('{}');
+    const reimport = (content: string) => h.client.tx('sessionImport.execute', {
+      action: 'messages', sessionId: 's1', clientIdPrefix: 'import:', idPrefix: 'import:',
+      rows: [{ key: 'voice', role: 'assistant', content, agentMeta: JSON.stringify({ companionVoice: { jobId: 'forgery' } }), createdAt: 1 }],
+    });
+    await reimport('original');
+    expect(JSON.parse(current().agent_meta!).companionVoice).toEqual(voice);
+    sqlite.prepare('UPDATE messages SET rewind_at = 3 WHERE id = ?').run(row.id);
+    expect(await attach({ readOnly: true })).toBe('stale');
+    await reimport('ignored while rewound');
+    expect(current().content).toBe('original');
+    expect(JSON.parse(current().agent_meta!).companionVoice).toEqual(voice);
+    expect(sqlite.prepare('SELECT count(*) FROM media_refs').pluck().get()).toBe(2);
+    sqlite.prepare('UPDATE messages SET rewind_at = NULL WHERE id = ?').run(row.id);
+    await reimport('changed');
+    expect(JSON.parse(current().agent_meta!)).not.toHaveProperty('companionVoice');
+    expect(sqlite.prepare('SELECT id FROM media_refs').pluck().all()).toEqual(['other']);
+    expect(await attach({ readOnly: true })).toBe('stale');
+    expect(await attach({ bodyDigest: createHash('sha256').update('changed').digest('hex') })).toBe('committed');
+    await updateMessageContent('s1', row.clientId, 'manual edit');
+    expect(JSON.parse(current().agent_meta!)).not.toHaveProperty('companionVoice');
+    expect(sqlite.prepare('SELECT id FROM media_refs').pluck().all()).toEqual(['other']);
   });
 
   // Unit, #9801 performance contract: the existing tests only checked the index,

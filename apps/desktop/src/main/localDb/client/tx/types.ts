@@ -1,3 +1,4 @@
+import type { CompanionVoiceArgs, CompanionVoiceResult } from '../../worker/opHandlers/companionVoiceTx.js';
 import type { ProjectArchiveGuard } from '../../projectArchiveGuard.js';
 import type { PluginUsageTransaction, PluginUsageHandle } from '../../../../shared/pluginUsage.js';
 import type { TaskTagRequest, TaskTagResult } from '@cindy/maker-shared';
@@ -38,6 +39,7 @@ export type DbTxName =
   | 'toolResults.compactSession'
   | 'session.agentSwitchFallback'
   | 'context.rebuild'
+  | 'companionVoice.attach'
   | 'message.insert'
   | 'message.updateContent'
   | 'message.leaseMutate'
@@ -1375,6 +1377,7 @@ export type DbTxArgsByName = {
   'toolResults.compactSession': CompactSessionToolResultsArgs;
   'session.agentSwitchFallback': SessionAgentSwitchFallbackArgs;
   'context.rebuild': ContextRebuildArgs;
+  'companionVoice.attach': CompanionVoiceArgs;
   'message.insert': MessageInsertArgs;
   'message.updateContent': MessageUpdateContentArgs;
   'message.leaseMutate': MessageLeaseMutateArgs;
@@ -1476,6 +1479,7 @@ export type DbTxResultByName = {
   'toolResults.compactSession': CompactSessionToolResultsResult;
   'session.agentSwitchFallback': undefined;
   'context.rebuild': undefined;
+  'companionVoice.attach': CompanionVoiceResult;
   'message.insert': { changes: number };
   'message.updateContent': { changes: number };
   'message.leaseMutate': { changes: number };

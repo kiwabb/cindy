@@ -1,3 +1,4 @@
+import { preserveCompanionVoiceMeta } from './companionVoiceMeta.js';
 import { and, desc, eq, gt, inArray, isNull, or, sql } from 'drizzle-orm';
 import type { DbClient } from './client/DbClient.js';
 import { messages, sessions } from './schema.js';
@@ -122,11 +123,12 @@ export async function patchMessageAgentMetaWithResultRow(
   if (rows.length === 0) return null;
   // 损坏的 JSON 以 {} 为底重建(补丁字段仍写入,旧字段无法挽救)。
   const previous = parseAgentMetaRecord(rows[0].agentMeta) ?? {};
-  const next = { ...previous, ...patch };
+  const { companionVoice: _ignoredVoice, ...trustedPatch } = patch;
+  const next = { ...previous, ...trustedPatch };
   // Keep the read and write on the same owner even if login changes across await.
   await db
     .update(messages)
-    .set({ agentMeta: JSON.stringify(next) })
+    .set({ agentMeta: preserveCompanionVoiceMeta(sql`${JSON.stringify(next)}`) })
     .where(and(eq(messages.sessionId, sessionId), eq(messages.clientId, clientId)));
   return { previous, next };
 }

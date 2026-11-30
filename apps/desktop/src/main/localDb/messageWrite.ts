@@ -69,7 +69,9 @@ export async function writeMessageRow(
     guarded && expected !== null && expected !== undefined
       ? Math.max(body.createdAt ?? now, expected + 1)
       : (body.createdAt ?? now);
-  const insertRow = messageCreateToRow(id, sessionId, body, visibleCreatedAt);
+  const agentMeta = body.agentMeta ? { ...body.agentMeta } : body.agentMeta;
+  if (agentMeta) delete (agentMeta as AgentMeta & { companionVoice?: unknown }).companionVoice;
+  const insertRow = messageCreateToRow(id, sessionId, { ...body, agentMeta }, visibleCreatedAt);
   const insertArgs = {
     id: insertRow.id,
     clientId: insertRow.clientId,

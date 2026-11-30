@@ -1,3 +1,4 @@
+import { preserveCompanionVoiceMeta } from '../companionVoiceMeta.js';
 import { COMPANION_MEDIA_CLIENT_PREFIX } from '../../../shared/companionMediaReceipt.js';
 import { projectHandoffPreview, type HandoffCoverage } from '../../maker-ipc/agentHandoff.js';
 import { commitContextRebuildWithPorts } from '../contextRebuildPersistence.js';
@@ -614,6 +615,7 @@ export function registerMessageIpc(
     if (ipcMeta) {
       delete ipcMeta.autoReviewUserText;
       delete ipcMeta.companionMedia;
+      delete ipcMeta.companionVoice;
     }
     return createMessage(sid, {
       clientId: cid,
@@ -640,13 +642,17 @@ export function registerMessageIpc(
       if (ipcMeta) {
         delete ipcMeta.autoReviewUserText;
         delete ipcMeta.companionMedia;
+      delete ipcMeta.companionVoice;
       }
       const serialized = ipcMeta ? JSON.stringify(ipcMeta) : null;
       // Preserve Host-authored evidence atomically; the renderer may neither mint nor replace it.
-      await getDbClient().drizzle.update(messages).set({ agentMeta: sql`CASE
+      const ownerEvidence = sql`CASE
         WHEN json_valid(${messages.agentMeta}) AND json_type(${messages.agentMeta}, '$.autoReviewUserText') IN ('text', 'object')
         THEN json_set(${serialized ?? '{}'}, '$.autoReviewUserText', json_extract(${messages.agentMeta}, '$.autoReviewUserText'))
-        ELSE ${serialized} END` }).where(and(eq(messages.sessionId, sid), eq(messages.clientId, cid)));
+        ELSE ${serialized} END`;
+      await getDbClient().drizzle.update(messages).set({
+        agentMeta: preserveCompanionVoiceMeta(ownerEvidence),
+      }).where(and(eq(messages.sessionId, sid), eq(messages.clientId, cid)));
     },
   );
 
@@ -1452,7 +1458,7 @@ export async function updateAgentMeta(
   const db = getDbClient().drizzle;
   await db
     .update(messages)
-    .set({ agentMeta: agentMetaJson })
+    .set({ agentMeta: preserveCompanionVoiceMeta(sql`${agentMetaJson}`) })
     .where(and(eq(messages.sessionId, sessionId), eq(messages.clientId, clientId)));
 }
 
