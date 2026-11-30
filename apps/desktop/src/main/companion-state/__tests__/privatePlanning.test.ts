@@ -1,4 +1,6 @@
 import { execFile } from 'node:child_process';
+import { once } from 'node:events';
+import { createInterface } from 'node:readline';
 import { readdirSync } from 'node:fs';
 import { mkdtemp, readdir, readFile, realpath, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
@@ -13,6 +15,7 @@ import { bindCompanionStateTurns, finishCompanionStateTurn, withCompanionStateTu
 import type { Binding, CompletedTurn } from '../types.js';
 import { createScopedStateFile } from '../store.js';
 import { createCompanionDocumentStore } from '../knowledgeDocumentStore.js';
+import type { Deleted, LateResult, Reserved, Updated } from './fixtures/knowledgeDocumentProcess.js';
 import { prepareOriginalCompanionDraft, type OriginalOutreachReceipt } from '../../scheduler-host/companionOriginalDraft.js';
 import { createCompanionWishReceipts } from '../../scheduler-host/companionWishReceipts.js';
 import { CompanionOutreachLedger } from '../../scheduler-host/companionOutreachLedger.js';
@@ -597,6 +600,53 @@ describe('durable companion knowledge documents', () => {
     expect(outcomes.sort()).toEqual([false, true]);
     expect((await newEpoch.search(scope, winnerText.text)).hits).toHaveLength(1);
     expect((await readdir(path.join(root, 'companion-state'))).every(name => name.endsWith('.json'))).toBe(true);
+  }));
+
+  // Real same-disk processes catch regressions that an in-memory tombstone or
+  // an owner-epoch-only check across adapters hides.
+  it('rejects a stale document reservation after another Node process deletes it', () => fixture(async root => {
+    const script = fileURLToPath(new URL('./fixtures/knowledgeDocumentProcess.ts', import.meta.url));
+    const runChild = promisify(execFile);
+    const children: ReturnType<typeof runChild>[] = [];
+
+    function start<Ready, Finished>(role: string, input?: Reserved) {
+      const run = runChild(process.execPath, ['--import', 'tsx', script, role, root, ...(input ? [JSON.stringify(input)] : [])], {
+        timeout: 4_000, windowsHide: true, maxBuffer: 16_384,
+      });
+      children.push(run);
+      const lines = createInterface({ input: run.child.stdout! });
+      const ready = Promise.race([
+        once(lines, 'line').then(([line]) => JSON.parse(line) as Ready),
+        run.then(() => { throw Error('Fixture exited before acknowledging the barrier'); }),
+      ]);
+      const finished = run.then(({ stdout }) => JSON.parse(stdout.toString().trim().split('\n').at(-1)!) as Finished);
+      void finished.catch(() => {});
+      return { ready, finished, resume: () => run.child.stdin!.end('continue\n') };
+    }
+
+    try {
+      const older = start<Reserved, LateResult>('older');
+      const reserved = await older.ready;
+      const newer = start<Deleted, Updated>('newer', reserved);
+      const deleted = await newer.ready;
+      expect(new Set([process.pid, reserved.pid, deleted.pid]).size).toBe(3);
+      expect(deleted).toMatchObject({ wrongEpochCommitted: false, removed: true, oldVisible: false });
+      older.resume();
+      expect(await older.finished).toEqual({ pid: reserved.pid, committed: false, originalHits: 0, delayedHits: 0, oldVisible: false });
+      newer.resume();
+      expect(await newer.finished).toEqual({ pid: deleted.pid, committed: true, reopenedText: 'updatedfixture', oldVisible: false });
+      const directory = path.join(root, 'companion-state');
+      const files = await readdir(directory);
+      expect(files).toHaveLength(1);
+      const contents = await readFile(path.join(directory, files[0]!), 'utf8');
+      expect(contents).toContain('updatedfixture');
+      expect(contents).not.toMatch(/originalfixture|delayedfixture/);
+    } finally {
+      for (const run of children) {
+        if (run.child.exitCode === null && run.child.signalCode === null) run.child.kill();
+      }
+      await Promise.allSettled(children);
+    }
   }));
 
   it('rejects wrong scope and a revoked owner without changing the private ledger', () => fixture(async root => {
