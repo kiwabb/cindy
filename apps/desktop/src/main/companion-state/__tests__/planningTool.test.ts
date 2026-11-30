@@ -9,7 +9,7 @@ import { finishCompanionStateTurn, withCompanionStateTurn } from '../nativeTurns
 
 const f = vi.hoisted(() => {
   const fixture = { root: '', db: {} as unknown, canonical: true, epoch: 1, generation: 0,
-    durable: true, durableLookups: 0, confirm: vi.fn(async () => true) };
+    durable: true, durableLookups: 0, settlementLog: vi.fn(), confirm: vi.fn(async () => true) };
   const select = (fields: Record<string, unknown>) => {
     const chain = { from: () => chain, innerJoin: () => chain, where: () => chain,
       limit: async () => fixture.canonical ? [{ botId: 'bot', id: 'session' }] : [],
@@ -27,6 +27,12 @@ const f = vi.hoisted(() => {
   return fixture;
 });
 vi.mock('electron', () => ({ app: { getPath: () => f.root } }));
+vi.mock('../../logger.js', async importOriginal => {
+  const actual = await importOriginal<typeof import('../../logger.js')>();
+  return { ...actual, createLogger: (category: string) => category === 'companion-planning'
+    ? { ...actual.createLogger(category), warn: f.settlementLog }
+    : actual.createLogger(category) };
+});
 vi.mock('../../authManager.js', () => ({ getDeviceId: () => 'stable-device' }));
 vi.mock('../../appSessionState.js', () => ({ activeOwnerScopeKey: () => String(f.epoch),
   getActiveAppSession: () => ({ dataOwnerId: 'owner', generation: f.epoch }),
@@ -101,6 +107,9 @@ it('registers private owner planning, stages CRUD, and saves only on verified pr
     expect((await call({ action: 'list' })).result.items).toMatchObject([{ id: created.id, text: 'Fixture corrected' }]);
     expect((await call({ action: 'write', expected_revision: 2, command: { action: 'delete', id: created.id } })).result.status).toBe('staged');
     finish('failed');
+    finish('completed');
+    expect(f.settlementLog).toHaveBeenCalledExactlyOnceWith(
+      'Companion planning save settled without success', { status: 'not_saved', reason: 'turn_failed' });
     await reserve(4);
     expect((await call({ action: 'list' })).result.items).toHaveLength(1);
     expect((await call({ action: 'write', expected_revision: 2, command: { action: 'delete', id: created.id } })).result.status).toBe('staged');
@@ -113,7 +122,12 @@ it('registers private owner planning, stages CRUD, and saves only on verified pr
     const before = f.durableLookups;
     expect((await call({ action: 'write', expected_revision: 3, command: { action: 'put', item } })).result.status).toBe('staged');
     finish('completed');
-    await vi.waitFor(() => expect(f.durableLookups).toBe(before + 1));
+    await vi.waitFor(() => {
+      expect(f.durableLookups).toBe(before + 1);
+      expect(f.settlementLog).toHaveBeenLastCalledWith(
+        'Companion planning save settled without success', { status: 'not_saved', reason: 'messages_not_durable' });
+    });
+    expect(f.settlementLog).toHaveBeenCalledTimes(2);
     f.durable = true;
     await reserve(6);
     expect((await call({ action: 'list' })).result).toMatchObject({ revision: 3, items: [] });

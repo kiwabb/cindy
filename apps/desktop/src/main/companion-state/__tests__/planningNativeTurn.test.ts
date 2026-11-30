@@ -15,12 +15,14 @@ describe('planning owner turn', () => {
     expect(captureCompanionOwnerTurn(session, 1)).toBeUndefined();
     const owner = captureCompanionOwnerTurn(session, 2)!;
     const completed = vi.fn(async proof => { assertCompanionCompletion(proof); });
-    owner.stage({ binding, assertCurrent() {}, completed, reportFailure() {} });
-    expect(() => owner.stage({ binding, assertCurrent() {}, completed, reportFailure() {} })).toThrow();
+    const settled = vi.fn();
+    owner.stage({ binding, assertCurrent() {}, completed, settled });
+    expect(() => owner.stage({ binding, assertCurrent() {}, completed, settled })).toThrow();
     finishCompanionStateTurn(session, 1, 'completed', 'assistant');
     expect(completed).not.toHaveBeenCalled();
     finishCompanionStateTurn(session, 2, 'completed', 'assistant');
     expect(completed).toHaveBeenCalledOnce();
+    await vi.waitFor(() => expect(settled).toHaveBeenCalledExactlyOnceWith({ status: 'saved' }));
     expect(captureCompanionOwnerTurn(session, 2)).toBeUndefined();
     await vi.waitFor(() => expect(() => assertCompanionCompletion(completed.mock.calls[0][0])).toThrow());
   });
@@ -33,9 +35,33 @@ describe('planning owner turn', () => {
     expect(captureCompanionOwnerTurn(session, 4)).toBeUndefined();
     await withCompanionStateTurn(session, source, async reserve => { reserve?.(5); return { accepted: true }; });
     const completed = vi.fn(async () => {});
-    captureCompanionOwnerTurn(session, 5)!.stage({ binding, assertCurrent() {}, completed, reportFailure() {} });
+    const settled = vi.fn();
+    captureCompanionOwnerTurn(session, 5)!.stage({ binding, assertCurrent() {}, completed, settled });
     finishCompanionStateTurn(session, 5, 'failed');
+    finishCompanionStateTurn(session, 5, 'completed', 'late-assistant');
     expect(completed).not.toHaveBeenCalled();
+    expect(settled).toHaveBeenCalledExactlyOnceWith({ status: 'not_saved', reason: 'turn_failed' });
     expect(captureCompanionOwnerTurn(session, 5)).toBeUndefined();
   });
+});
+
+it('settles missing assistant identity or durable rows as not saved and CAS as conflict', async () => {
+  const session = { id: binding.sessionId, instanceId: binding.instanceId, remoteHostId: null };
+  const completed = vi.fn(async () => {});
+  const settled = vi.fn();
+  for (const [generation, assistant, error, result] of [
+    [1, undefined, undefined, { status: 'not_saved', reason: 'assistant_missing' }],
+    [2, 'assistant', 'COMPANION_PLANNING_TURN_NOT_DURABLE', { status: 'not_saved', reason: 'messages_not_durable' }],
+    [3, 'assistant', 'COMPANION_CAS_CONFLICT', { status: 'conflict' }],
+  ] as const) {
+    completed.mockClear();
+    settled.mockClear();
+    if (error) completed.mockRejectedValueOnce(Error(error));
+    await withCompanionStateTurn(session, source, async reserve => { reserve?.(generation); return { accepted: true }; });
+    captureCompanionOwnerTurn(session, generation)!.stage({ binding, assertCurrent() {}, completed, settled });
+    finishCompanionStateTurn(session, generation, 'completed', assistant);
+    finishCompanionStateTurn(session, generation, 'completed', 'duplicate');
+    await vi.waitFor(() => expect(settled).toHaveBeenCalledExactlyOnceWith(result));
+    expect(completed).toHaveBeenCalledTimes(assistant ? 1 : 0);
+  }
 });

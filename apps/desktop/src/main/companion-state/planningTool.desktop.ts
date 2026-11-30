@@ -148,7 +148,9 @@ export function createDesktopPlanningTool(deps: {
         if (await readCanonical() !== botId) throw Error('COMPANION_PLANNING_SCOPE_CHANGED');
         await store.commitCompleted(turn, 0, expectedRevision, command);
       }),
-      reportFailure: () => log.warn('An approved companion planning operation did not commit'),
+      settled(result) {
+        if (result.status !== 'saved') log.warn('Companion planning save settled without success', result);
+      },
     });
     return { status: 'staged', message: 'Confirmed by the owner. It is saved only after this turn finishes successfully. Do not report it as saved yet.' };
   };
