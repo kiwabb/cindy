@@ -1,7 +1,10 @@
+import { execFile } from 'node:child_process';
 import { readdirSync } from 'node:fs';
 import { mkdtemp, readdir, readFile, realpath, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { promisify } from 'node:util';
 import { describe, expect, it, vi } from 'vitest';
 import { createPrivatePlanning } from '../privatePlanning.js';
 import { selectOriginalOutreach, upcomingPersonalDates } from '../originalOutreach.js';
@@ -13,6 +16,7 @@ import { prepareOriginalCompanionDraft, type OriginalOutreachReceipt } from '../
 import { createCompanionWishReceipts } from '../../scheduler-host/companionWishReceipts.js';
 import { CompanionOutreachLedger } from '../../scheduler-host/companionOutreachLedger.js';
 import { withBotProfileLocks } from '../../maker-ipc/botProfileLock.js';
+import { withCrossProcessLock } from '../../device-link/crossProcessLock.js';
 
 const binding: Binding = { ownerId: 'owner', ownerEpoch: 'epoch', botId: 'bot', sessionId: 'session', instanceId: 'instance', deviceId: 'local' };
 const at = Date.UTC(2026, 11, 1, 10);
@@ -359,26 +363,55 @@ it('persists unknown before native publication and never turns a thrown write in
   expect(await anotherOwner.readSlotReceipt('autonomous:revoked')).toMatchObject({ ownerId: 'other-owner', status: 'claimed' });
 }));
 
-// Unit through two independent receipt authorities and the real sidecar lock.
-it('lets only one concurrent slot reach the publisher for the same Wish', () => fixture(async root => {
+// Real Node children exercise the production receipt entry and sidecar lock
+// behind separate publication locks. The original cross-slot regression could
+// reach the publisher twice. Hold the journal until both slots have claimed
+// so the test cannot pass on the strength of the unlocked pre-check alone.
+it('lets only one of two Node processes reach the publisher for the same Wish', () => fixture(async root => {
   const { api, assertCurrent } = host(root);
   const wish = await api.commitOwner('approved:wish', 0, add);
-  const publish = vi.fn<Parameters<typeof createCompanionWishReceipts>[0]['publish']>()
-    .mockRejectedValue(Error('publisher lost its acknowledgement'));
-  const options = {
-    ownerRoot: root, binding, assertCurrent, publish,
-    beforeDispatch: async () => 'publish' as const,
-    withPublicationLock: <T,>(action: () => Promise<T>) => action(),
-  };
-  const first = createCompanionWishReceipts(options);
-  const second = createCompanionWishReceipts(options);
-  const results = await Promise.all([
-    first.attempt('autonomous:concurrent-1', wish.id, 'attempt-1'),
-    second.attempt('autonomous:concurrent-2', wish.id, 'attempt-2'),
-  ]);
-  expect(results.filter(Boolean)).toMatchObject([{ receipt: { status: 'unknown' } }]);
-  expect(publish).toHaveBeenCalledOnce();
-  expect(await second.attempt('autonomous:later', wish.id, 'attempt-3')).toBeNull();
+  const slots = ['autonomous:concurrent-1', 'autonomous:concurrent-2'];
+  const ledger = new CompanionOutreachLedger(root, binding.botId);
+  const script = fileURLToPath(new URL('./fixtures/wishReceiptProcess.ts', import.meta.url));
+  const runChild = promisify(execFile);
+  const children: ReturnType<typeof runChild>[] = [];
+  const barrier = createScopedStateFile(root, binding, '-wish-outreach', assertCurrent,
+    (file, run) => withCrossProcessLock(file, { label: 'wish-claim-fixture' }, async lock => {
+      expect(lock.held).toBe(true);
+      for (const slot of slots) {
+        const child = runChild(process.execPath, ['--import', 'tsx', script, root, JSON.stringify(binding), wish.id, slot], {
+          timeout: 4_000, windowsHide: true,
+        });
+        children.push(child);
+        // Cleanup joins both processes after the lock is released, even on a
+        // failed assertion. Observe rejections while the barrier is still held.
+        void child.catch(() => {});
+      }
+      await vi.waitFor(async () => {
+        expect(await Promise.all(slots.map(slot => ledger.hasClaim(slot)))).toEqual([true, true]);
+      }, { timeout: 2_500 });
+      return run();
+    }), { initial: scope => scope, validate() {} });
+  try {
+    await barrier.transact(assertCurrent, () => ({ value: undefined, changed: false }));
+    const results = (await Promise.all(children)).map(({ stdout }) => JSON.parse(stdout.toString()) as {
+      pid: number; status: 'unknown' | null; publishCalls: number;
+    });
+    expect(new Set([process.pid, ...results.map(result => result.pid)]).size).toBe(3);
+    expect(results.map(result => result.publishCalls).sort()).toEqual([0, 1]);
+    expect(results.map(result => result.status)).toEqual(expect.arrayContaining(['unknown', null]));
+    const receipts = createCompanionWishReceipts({
+      ownerRoot: root, binding, assertCurrent,
+      withPublicationLock: action => action(),
+      async beforeDispatch() { throw Error('The later slot should stay blocked'); },
+      async publish() { throw Error('Fixture must not publish'); },
+    });
+    const persisted = await Promise.all(slots.map(slot => receipts.readSlotReceipt(slot)));
+    expect(persisted.map(receipt => receipt.status).sort()).toEqual(['claimed', 'unknown']);
+    expect(await receipts.attempt('autonomous:later', wish.id, 'attempt-later')).toBeNull();
+  } finally {
+    await Promise.allSettled(children);
+  }
 }));
 
 it('keeps confirmed delivery available for atomic, idempotent cooldown repair after reopening', () => fixture(async root => {
@@ -408,14 +441,20 @@ it('keeps confirmed delivery available for atomic, idempotent cooldown repair af
   expect(await reopened.readSlotReceipt(slot)).toMatchObject({ status: 'delivered', attemptId: 'attempt-1' });
   expect(await reopened.attempt('autonomous:before-cooldown', wish.id, 'attempt-2')).toBeNull();
   expect((await api.read()).revision).toBe(1);
+  expect(await reopened.attempt(slot, wish.id, 'duplicate')).toBeNull();
+  expect(publish).toHaveBeenCalledOnce();
+  // The fixture's second committed timestamp is also ahead of the planning
+  // clock, leaving both cooldown writes pending at the exact deadline.
+  now = deliveredAt + 12 * 3600_000;
+  publicationTime = now + 1;
+  expect(await reopened.attempt('autonomous:end-of-cooldown', wish.id, 'attempt-3')).toMatchObject({
+    receipt: { status: 'delivered' }, cooldown: 'pending',
+  });
+  expect((await api.read()).revision).toBe(1);
+  expect(publish).toHaveBeenCalledTimes(2);
   expect(await reopened.repairCooldown(slot)).toMatchObject({ changed: true, revision: 2 });
   expect(await reopened.repairCooldown(slot)).toMatchObject({ changed: false, revision: 2 });
   expect((await api.read()).items[0]).toMatchObject({ lastSurfacedAt: deliveredAt, surfaceCount: 1 });
-  expect(await reopened.attempt(slot, wish.id, 'duplicate')).toBeNull();
-  expect(publish).toHaveBeenCalledOnce();
-  publicationTime = ++now;
-  expect(await reopened.attempt('autonomous:end-of-cooldown', wish.id, 'attempt-3')).toMatchObject({ receipt: { status: 'delivered' } });
-  expect(publish).toHaveBeenCalledTimes(2);
 }));
 
 it('uses committed affect and trusted silence through the scheduler draft boundary', () => fixture(async root => {
