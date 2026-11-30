@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto';
-import { mkdir, readdir, writeFile } from 'node:fs/promises';
+import { lstat, mkdir, readdir, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { COMPANION_FOLLOW_UP_CLIENT_PREFIX } from '../../shared/companionFollowUpMessage.js';
 
@@ -43,11 +43,25 @@ export class CompanionOutreachLedger {
     await writeFile(join(this.directory, `${hash}.${createdAt}.sent`), '', { mode: 0o600 });
   }
 
-  async claim(eventKey: string): Promise<boolean> {
+  private claimPath(eventKey: string): string {
     const filename = this.clientId(eventKey).slice(COMPANION_FOLLOW_UP_CLIENT_PREFIX.length) + '.claim';
+    return join(this.directory, filename);
+  }
+
+  async hasClaim(eventKey: string): Promise<boolean> {
+    try {
+      await lstat(this.claimPath(eventKey));
+      return true;
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === 'ENOENT') return false;
+      throw error;
+    }
+  }
+
+  async claim(eventKey: string): Promise<boolean> {
     await mkdir(this.directory, { recursive: true, mode: 0o700 });
     try {
-      await writeFile(join(this.directory, filename), '', { flag: 'wx', mode: 0o600 });
+      await writeFile(this.claimPath(eventKey), '', { flag: 'wx', mode: 0o600 });
       return true;
     } catch (error) {
       if ((error as NodeJS.ErrnoException).code === 'EEXIST') return false;

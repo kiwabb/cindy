@@ -6,7 +6,7 @@ import { assertId, assertTime, type Scope } from '../companion-state/types.js';
 
 export type OriginalOutreachReceipt = Scope & { slotId: string } & (
   | { status: 'open' | 'claimed' }
-  | WishAttempt
+  | (WishAttempt & { attemptId: string })
 );
 
 type Selection = Omit<Parameters<typeof selectOriginalOutreach>[0], 'items' | 'recentSentiment' | 'wishAttempt'> & {
@@ -25,7 +25,7 @@ interface DraftAuthorization {
 
 interface PreparedDraft {
   candidate: OriginalOutreach;
-  afterWish?(): Promise<OriginalOutreach | null>;
+  afterWish?(attemptId: string): Promise<OriginalOutreach | null>;
 }
 
 /** Read-only preparation for the scheduler. Neither an open receipt nor a
@@ -70,16 +70,16 @@ export async function prepareOriginalCompanionDraft(
   let checkedWish = false;
   return {
     candidate,
-    async afterWish() {
+    async afterWish(attemptId) {
       if (checkedWish) return null;
       checkedWish = true;
       const receipt = await readReceipt();
-      if (receipt?.status !== 'confirmed-unsent' || receipt.wishId !== wishId) return null;
+      if (receipt?.status !== 'confirmed-unsent' || receipt.wishId !== wishId || receipt.attemptId !== attemptId) return null;
       // Re-read the private data so a revoked or deleted item cannot become
       // a fallback draft. Keep the same slot clock and draws.
       const fallback = await select({ wishId, status: 'confirmed-unsent' });
       const latest = await readReceipt();
-      return latest?.status === 'confirmed-unsent' && latest.wishId === wishId ? fallback : null;
+      return latest?.status === 'confirmed-unsent' && latest.wishId === wishId && latest.attemptId === attemptId ? fallback : null;
     },
   };
 }
