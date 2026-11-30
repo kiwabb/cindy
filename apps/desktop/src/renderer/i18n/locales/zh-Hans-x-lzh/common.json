@@ -15385,6 +15385,13 @@
       "promptSend": "遣",
       "promptCancel": "罢"
     },
+    "companionPlanningReceipt": {
+      "pending": "待存",
+      "saved": "已存",
+      "notSaved": "未存",
+      "conflict": "所记已更，未存",
+      "unknown": "暂未能知其存否"
+    },
     "toolResultCompacted": "器具全部输出已释（原大 {{size}}）",
     "agentActionRow": {
       "noContent": "无可示之内容",

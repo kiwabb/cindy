@@ -13,7 +13,9 @@ import { localCompanionBindingId } from '../maker-ipc/companionStateAssembly.js'
 import { createLogger } from '../logger.js';
 import { createDesktopCompanionAdapters } from './desktop.js';
 import { captureCompanionOwnerTurn } from './nativeTurns.js';
-import { createPrivatePlanning, parsePrivatePlanningCommand } from './privatePlanning.js';
+import { broadcastLocalPlanningReceipt } from '../localDb/ipc/messages.js';
+import { capturePlanningReceiptOwner, noteLivePlanningReceipt } from './planningReceiptAccess.desktop.js';
+import { createPlanningReceiptStore, createPrivatePlanning, parsePrivatePlanningCommand } from './privatePlanning.js';
 
 const log = createLogger('companion-planning');
 
@@ -141,15 +143,37 @@ export function createDesktopPlanningTool(deps: {
     if (!allowed) return { status: 'denied' };
     if (await readCanonical() !== botId) throw Error('COMPANION_PLANNING_SCOPE_CHANGED');
     assertToolTurn(); assertScope();
+    const receiptOwner = capturePlanningReceiptOwner();
+    const receipts = createPlanningReceiptStore(root, binding, receiptOwner.current);
+    const operationId = await receipts.issue({
+      sessionId, instanceId: sessionInstanceId, generation: generation!, userMessageId: ownerTurn.userMessageId,
+    }, () => { assertToolTurn(); assertScope(); ownerTurn.assertCanStage(); });
+    const forgetPending = noteLivePlanningReceipt(operationId, assertScope);
     approved = JSON.stringify([expectedRevision, command]);
-    ownerTurn.stage({
-      binding, assertCurrent: assertScope,
-      completed: turn => withBotProfileLocks([botId], async () => {
-        if (await readCanonical() !== botId) throw Error('COMPANION_PLANNING_SCOPE_CHANGED');
-        await store.commitCompleted(turn, 0, expectedRevision, command);
-      }),
-      reportFailure: () => log.warn('An approved companion planning operation did not commit'),
-    });
-    return { status: 'staged', message: 'Confirmed by the owner. It is saved only after this turn finishes successfully. Do not report it as saved yet.' };
+    try {
+      ownerTurn.stage({
+        binding, assertCurrent: assertScope,
+        completed: turn => withBotProfileLocks([botId], async () => {
+          if (await readCanonical() !== botId) throw Error('COMPANION_PLANNING_SCOPE_CHANGED');
+          await store.commitCompleted(turn, 0, expectedRevision, command, undefined, operationId);
+        }),
+        settled(result) {
+          void (async () => {
+            try {
+              const clientId = result.status === 'saved'
+                ? (await receipts.get(operationId))?.toolUseClientId
+                : await receipts.settle(operationId, result.status === 'unconfirmed' ? 'unknown' : result.status);
+              forgetPending();
+              if (clientId) await broadcastLocalPlanningReceipt(receiptOwner, sessionId, clientId);
+            } finally { forgetPending(); }
+          })().catch(() => log.warn('Companion planning receipt will be reconciled on history read'));
+        },
+      });
+    } catch (error) {
+      forgetPending();
+      await receipts.settle(operationId, 'not_saved');
+      throw error;
+    }
+    return { status: 'staged', operationId, message: 'Confirmed by the owner. It is saved only after this turn finishes successfully. Do not report it as saved yet.' };
   };
 }

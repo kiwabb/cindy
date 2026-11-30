@@ -15463,6 +15463,13 @@
       "promptSend": "Send",
       "promptCancel": "Cancel"
     },
+    "companionPlanningReceipt": {
+      "pending": "Waiting to save",
+      "saved": "Saved",
+      "notSaved": "Not saved",
+      "conflict": "Not saved because the record changed",
+      "unknown": "Save status could not be confirmed"
+    },
     "toolResultCompacted": "Full tool output was released (original size {{size}})",
     "agentActionRow": {
       "noContent": "Nothing to display",

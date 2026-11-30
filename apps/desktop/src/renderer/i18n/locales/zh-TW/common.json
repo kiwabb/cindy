@@ -15393,6 +15393,13 @@
       "promptSend": "傳送",
       "promptCancel": "取消"
     },
+    "companionPlanningReceipt": {
+      "pending": "等待儲存",
+      "saved": "已儲存",
+      "notSaved": "未儲存",
+      "conflict": "記錄已變更，未儲存",
+      "unknown": "暫時無法確認是否儲存"
+    },
     "toolResultCompacted": "完整工具輸出已釋放（原始大小 {{size}}）",
     "agentActionRow": {
       "noContent": "無可展示內容",

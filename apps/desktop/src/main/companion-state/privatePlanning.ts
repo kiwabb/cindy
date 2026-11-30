@@ -1,10 +1,10 @@
-import { createHash } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { z } from 'zod';
 import { withCrossProcessLock } from '../device-link/crossProcessLock.js';
 import { assertTurn } from './affect.js';
 import { assertCompanionCompletion } from './nativeTurns.js';
 import { createScopedStateFile, type TransactionLock } from './store.js';
-import type { Binding, CompletedTurn } from './types.js';
+import type { Binding, CompletedTurn, Scope } from './types.js';
 
 const id = z.string().trim().min(1).max(256);
 const digest = z.string().regex(/^[a-f0-9]{64}$/);
@@ -45,11 +45,20 @@ export function parsePrivatePlanningCommand(input: unknown): PrivatePlanningComm
   if (!result.success) throw Error('COMPANION_PLANNING_INVALID_INPUT');
   return result.data;
 }
+const operationIdSchema = z.uuid();
+const receiptScope = z.strictObject({ sessionId: id, instanceId: id, generation: revision, userMessageId: id });
+const operation = receiptScope.extend({
+  status: z.enum(['pending', 'saved', 'not_saved', 'conflict', 'unknown']),
+  toolUseClientId: id.optional(),
+});
+export type PlanningOperation = z.infer<typeof operation>;
+type PlanningReceiptScope = z.infer<typeof receiptScope>;
 const file = z.strictObject({
   ownerId: id, botId: id, schema: z.literal(1), revision,
   items: z.record(digest, item),
   tombstones: z.record(digest, z.strictObject({ sourceId: digest, at: clock })),
   receipts: z.record(digest, z.strictObject({ id: digest, inputHash: digest, source })),
+  operations: z.record(operationIdSchema, operation).optional(),
 });
 type PlanningFile = z.infer<typeof file>;
 
@@ -95,6 +104,61 @@ function apply(state: PlanningFile, input: PrivatePlanningCommand, sourceId: str
   return savedId;
 }
 
+function planningDisk(root: string, scope: Scope, current: () => void) {
+  const lock: TransactionLock = (filePath, run) =>
+    withCrossProcessLock(filePath, { label: 'companion-planning', waitMs: 3000 }, async status => {
+      if (!status.held) throw Error('COMPANION_STATE_BUSY');
+      return run();
+    });
+  return createScopedStateFile<PlanningFile>(root, scope, '-planning', current, lock, {
+    initial: scope => ({ ...scope, schema: 1, revision: 0, items: {}, tombstones: {}, receipts: {} }),
+    validate: value => { file.parse(value); },
+  });
+}
+
+export function createPlanningReceiptStore(root: string, scope: Scope, current: () => void) {
+  const disk = planningDisk(root, scope, current);
+  return {
+    async issue(input: PlanningReceiptScope, assertStage: () => void) {
+      const captured = receiptScope.parse(input);
+      const operationId = randomUUID();
+      await disk.transact(assertStage, state => {
+        (state.operations ??= {})[operationId] = { ...captured, status: 'pending' };
+        return { value: undefined, changed: true };
+      });
+      return operationId;
+    },
+    async bind(operationId: string, turn: Omit<PlanningReceiptScope, 'userMessageId'>, toolUseClientId: string) {
+      operationIdSchema.parse(operationId);
+      id.parse(toolUseClientId);
+      return disk.transact(current, state => {
+        const row = state.operations?.[operationId];
+        const valid = row && row.sessionId === turn.sessionId && row.instanceId === turn.instanceId && row.generation === turn.generation
+          && (!row.toolUseClientId || row.toolUseClientId === toolUseClientId)
+          && !Object.entries(state.operations ?? {}).some(([key, other]) => key !== operationId && other.toolUseClientId === toolUseClientId);
+        if (!valid) return { value: false, changed: false };
+        if (row.toolUseClientId) return { value: false, changed: false };
+        row.toolUseClientId = toolUseClientId;
+        return { value: true, changed: true };
+      });
+    },
+    async settle(operationId: string, status: 'not_saved' | 'conflict' | 'unknown') {
+      operationIdSchema.parse(operationId);
+      return disk.transact(current, state => {
+        const row = state.operations?.[operationId];
+        if (row?.status !== 'pending') return { value: row?.toolUseClientId, changed: false };
+        row.status = status;
+        return { value: row.toolUseClientId, changed: true };
+      });
+    },
+    async get(operationId: string) { return (await disk.read()).operations?.[operationId]; },
+    async listForSession(sessionId: string) {
+      return Object.entries((await disk.read()).operations ?? {})
+        .filter(([, operation]) => operation.sessionId === sessionId);
+    },
+  };
+}
+
 /** Main-only API. A settings command must carry a host-authorized operation ID.
  * Chat commands require the live product-terminal proof AND durable-message verification.
  * The host validators must recheck the admitted payload and revision at commit time.
@@ -110,29 +174,23 @@ export function createPrivatePlanning(host: {
   now?: () => number;
 }) {
   const binding = Object.freeze({ ...host.binding });
-  const lock: TransactionLock = (filePath, run) =>
-    withCrossProcessLock(filePath, { label: 'companion-planning', waitMs: 3000 }, async status => {
-      if (!status.held) throw Error('COMPANION_STATE_BUSY');
-      return run();
-    });
-  const disk = createScopedStateFile<PlanningFile>(host.ownerRoot, binding, '-planning', host.assertCurrent, lock, {
-    initial: scope => ({ ...scope, schema: 1, revision: 0, items: {}, tombstones: {}, receipts: {} }),
-    validate: value => { file.parse(value); },
-  });
+  const disk = planningDisk(host.ownerRoot, binding, host.assertCurrent);
   async function commit(evidence: z.infer<typeof source>, sourceId: string, expectedRevision: number,
-    inputHash: string, assertAuthorized: () => void, mutate: (state: PlanningFile, now: number) => string) {
+    inputHash: string, assertAuthorized: () => void, mutate: (state: PlanningFile, now: number) => string,
+    onSaved?: (state: PlanningFile) => boolean) {
     revision.parse(expectedRevision);
     const now = clock.parse((host.now ?? Date.now)());
     return disk.transact(assertAuthorized, state => {
       const prior = state.receipts[sourceId];
       if (prior) {
         if (prior.inputHash !== inputHash) throw Error('COMPANION_PLANNING_SOURCE_CONFLICT');
-        return { value: { id: prior.id, changed: false, revision: state.revision }, changed: false };
+        return { value: { id: prior.id, changed: false, revision: state.revision }, changed: onSaved?.(state) ?? false };
       }
       if (state.revision !== expectedRevision) throw Error('COMPANION_CAS_CONFLICT');
       const itemId = mutate(state, now);
       state.receipts[sourceId] = { id: itemId, inputHash, source: evidence };
       state.revision++;
+      onSaved?.(state);
       return { value: { id: itemId, changed: true, revision: state.revision }, changed: true };
     });
   }
@@ -168,7 +226,7 @@ export function createPrivatePlanning(host: {
       return commit(evidence, sourceId, expectedRevision, hash(input), authorized,
         (state, now) => apply(state, input, sourceId, now));
     },
-    async commitCompleted(proof: CompletedTurn, ordinal: number, expectedRevision: number, raw: PrivatePlanningCommand, signal?: AbortSignal) {
+    async commitCompleted(proof: CompletedTurn, ordinal: number, expectedRevision: number, raw: PrivatePlanningCommand, signal?: AbortSignal, operationId?: string) {
       const input = command.parse(raw);
       const authorized = () => {
         signal?.throwIfAborted(); host.assertCurrent(); assertCompanionCompletion(proof); assertTurn(proof, binding);
@@ -183,7 +241,16 @@ export function createPrivatePlanning(host: {
         assistantMessageId, generation, completedAt, ordinal });
       const sourceId = hash(['turn-planning-v1', binding.ownerId, binding.botId, sessionId, logicalTurnId, userMessageId, ordinal]);
       return commit(evidence, sourceId, expectedRevision, hash(input), authorized,
-        (state, now) => apply(state, input, sourceId, now));
+        (state, now) => apply(state, input, sourceId, now), operationId ? state => {
+          const operation = state.operations?.[operationId];
+          if (!operation || operation.sessionId !== sessionId || operation.instanceId !== proof.instanceId
+            || operation.userMessageId !== userMessageId || operation.generation !== generation
+            || (operation.status !== 'pending' && operation.status !== 'saved'))
+            throw Error('COMPANION_PLANNING_APPROVAL_REQUIRED');
+          if (operation.status === 'saved') return false;
+          operation.status = 'saved';
+          return true;
+        } : undefined);
     },
   };
 }

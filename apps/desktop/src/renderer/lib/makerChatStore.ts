@@ -530,6 +530,7 @@ export interface ChatMessage {
   toolInput?: unknown;
   /** Durable Agent/Task terminal state restored from the tool_use row. */
   agentTaskStatus?: AgentTaskTerminalStatus;
+  companionPlanningReceipt?: import('../../shared/companionPlanningReceipt').CompanionPlanningReceiptStatus;
   /**
    * Renderer-local timestamp for the latest in-place `update_plan` payload.
    * `createdAt` remains the persisted message creation time and must not be
@@ -5563,6 +5564,12 @@ function hydratePersistedMessage(
     ...(existing.retryFiles ? { retryFiles: existing.retryFiles } : {}),
     ...(existing.retryMentions ? { retryMentions: existing.retryMentions } : {}),
   };
+  // A queued pre-settlement push may follow the final projection.
+  const storedReceipt = existing.companionPlanningReceipt;
+  if (storedReceipt && storedReceipt !== 'pending' && storedReceipt !== 'unknown'
+    && (persisted.companionPlanningReceipt === 'pending' || persisted.companionPlanningReceipt === 'unknown')) {
+    hydrated.companionPlanningReceipt = storedReceipt;
+  }
   // Sender metadata is an authoritative snapshot, not an additive patch.
   // Absence means ordinary user input (or no source on an assistant row).
   // Keeping a cached field here can falsely label a user message as a teammate,
@@ -20066,6 +20073,7 @@ function mapServerMessages(serverMsgs: Message[]): ChatMessage[] {
         toolName,
         toolInput,
         ...(agentTaskStatus ? { agentTaskStatus } : {}),
+        ...(m.agentMeta?.companionPlanningReceipt ? { companionPlanningReceipt: m.agentMeta.companionPlanningReceipt } : {}),
         ...(toolName === 'update_plan' && c.terminalPlanSnapshot === true
           ? {
               terminalPlanSnapshot: true,

@@ -15563,6 +15563,13 @@
       "promptSend": "Enviar",
       "promptCancel": "Cancelar"
     },
+    "companionPlanningReceipt": {
+      "pending": "Pendiente de guardar",
+      "saved": "Guardado",
+      "notSaved": "No se guardó",
+      "conflict": "El registro cambió y no se guardó",
+      "unknown": "No se pudo confirmar el guardado"
+    },
     "toolResultCompacted": "Se liberó la salida completa de la herramienta (tamaño original: {{size}})",
     "agentActionRow": {
       "noContent": "Nada que mostrar",
