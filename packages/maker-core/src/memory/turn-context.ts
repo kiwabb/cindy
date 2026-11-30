@@ -3,6 +3,7 @@ import { HOST_TURN_CONTEXT } from '../agents/shared/host-turn-context.js';
 import type { Session, SessionSendOptions, SessionSendResult } from '../session.js';
 import { isTerminalAgentErrorEvent, type AgentEvent } from '../types/events.js';
 import type { MakerMemoryStore } from './store.js';
+import type { MemoryRecord } from './types.js';
 
 export interface MemoryTurnReceipt {
   version: 1;
@@ -34,13 +35,17 @@ export function validateMemoryTurnContribution(value: unknown): asserts value is
     throw new Error('INVALID_MEMORY_TURN_CONTRIBUTION');
 }
 
+type RecallRecord = Pick<MemoryRecord, 'filename' | 'body'> & {
+  frontmatter: Pick<MemoryRecord['frontmatter'], 'title'>;
+};
+
 export interface MemoryTurnContextDeps {
   /** Main-only pure-state contribution, captured once; recovery never calls it again. */
   contribute?: (signal: AbortSignal) => Promise<MemoryTurnContribution>;
 
   /** Host-authenticated account + bot scope, not a display name or caller-supplied path. */
   scope: string;
-  memory: Pick<MakerMemoryStore, 'search'> & { read(filename: string): Promise<{ body: string }> };
+  memory: Pick<MakerMemoryStore, 'search'> & { read(filename: string): Promise<RecallRecord> };
   receipts: MemoryTurnReceiptStore;
   snapshots?: MemoryTurnSnapshotStore;
   verifyPersistedRecall?: boolean;
@@ -57,6 +62,14 @@ export type MemoryTurnDispatch =
   | { kind: 'dispatched'; dispatch: SessionSendResult; settled: Promise<MemoryTurnSettlement> };
 
 const digest = (text: string): string => createHash('sha256').update(text).digest('hex');
+
+function projectRecall(record: RecallRecord): MemoryTurnSnapshot['recalled'][number] {
+  return {
+    file: record.filename.slice(0, 240),
+    title: record.frontmatter.title.slice(0, 160),
+    excerpt: record.body.slice(0, 500),
+  };
+}
 
 /** Bounded lexical recall; full natural-language questions are often too strict for FTS. */
 export async function searchTurnMemories(memory: Pick<MakerMemoryStore, 'search'>, query: string,
@@ -215,8 +228,7 @@ export class MemoryTurnContext {
           // Read through the same owner-scoped store and existing preparation deadline.
           const record = await bounded(() => this.deps.memory.read(hit.filename), preparation.signal);
           current();
-          recalled.push({ file: hit.filename.slice(0, 240), title: hit.title.slice(0, 160),
-            excerpt: record.body.slice(0, 500) });
+          recalled.push(projectRecall(record));
         }
         const contribution = this.deps.contribute
           ? await bounded(() => this.deps.contribute!(preparation.signal), preparation.signal) : undefined;
@@ -239,7 +251,10 @@ export class MemoryTurnContext {
           const live = await bounded(() => this.deps.memory.read(entry.file), preparation.signal)
             .catch(() => undefined);
           current();
-          if (live?.body.slice(0, 500) === entry.excerpt) checked.push(entry);
+          if (!live) continue;
+          const currentRecall = projectRecall(live);
+          if (currentRecall.file === entry.file && currentRecall.title === entry.title
+            && currentRecall.excerpt === entry.excerpt) checked.push(entry);
         }
         recalled = checked;
       }

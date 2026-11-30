@@ -38,7 +38,7 @@ export function bindNativeMemoryTurn(params: {
   ownerId: string;
   botId: string;
   directory: string;
-  memory: Pick<MakerMemoryStore, 'search'> & { read(filename: string): Promise<{ body: string }> };
+  memory: Pick<MakerMemoryStore, 'search' | 'read'>;
   contribute?: ConstructorParameters<typeof MemoryTurnContext>[0]['contribute'];
   assertCurrent(): void;
 }): () => void {

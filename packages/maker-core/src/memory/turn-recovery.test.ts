@@ -6,7 +6,10 @@ function fixture(hostTerminals = false, contribute?: ConstructorParameters<typeo
   const rows = new Map<string, MemoryTurnSnapshot>();
   const snapshots = { get: vi.fn(async (s: string, id: string) => s === scope ? structuredClone(rows.get(id) ?? null) : null),
     prepareOnce: vi.fn(async (v: MemoryTurnSnapshot) => { if (!rows.has(v.requestId)) rows.set(v.requestId, structuredClone(v)); return structuredClone(rows.get(v.requestId)!); }) };
-  const memory = { search: vi.fn(async () => [{ filename: 'unit.md', title: 'unit', snippet: '', score: 1, type: 'reference' as const }]), read: vi.fn(async () => ({ body: 'frozen fact' })) };
+  const memory = {
+    search: vi.fn(async () => [{ filename: 'unit.md', title: 'unit', snippet: '', score: 1, type: 'reference' as const }]),
+    read: vi.fn(async () => ({ filename: 'unit.md', frontmatter: { title: 'unit' }, body: 'frozen fact' })),
+  };
   const committed: any[] = [];
   const controller = new MemoryTurnContext({ scope, snapshots, memory, hostTerminals, contribute, verifyPersistedRecall, receipts: { get: async () => null, commitOnce: async r => { committed.push(structuredClone(r)); } }, assertCurrent() {} });
   let listener: (event: any) => void = () => {};
@@ -159,13 +162,25 @@ it('rejects oversized contribution before snapshot persistence and aborts a pend
   await expect(work).rejects.toThrow('CANCELLED_FIXTURE'); expect(waiting.rows.size).toBe(0);
 });
 
-// A correction must take effect even if automatic recovery restores a frozen
-// snapshot created before the correction. The lineage itself stays verifiable.
-it('does not inject a superseded persisted recall on the recovery attempt', async () => {
+// Unit regression via prepare/augment: an unchanged body with a corrected
+// title previously replayed the old visible title. Body edits, deletion and
+// unchanged memory distinguish invalidation from valid frozen recall.
+it.each(['title edit', 'body edit', 'deletion', 'unchanged'] as const)('validates persisted recall before recovery after %s', async (change) => {
   const f = fixture(false, undefined, true);
   (await prepare(f, 'original')).cancel();
-  f.memory.read.mockResolvedValue({ body: 'corrected fixture fact' });
+  const original = structuredClone(f.rows.get('original')!);
+  if (change === 'deletion') {
+    f.memory.read.mockRejectedValue(new Error('Memory deleted'));
+  } else {
+    f.memory.read.mockResolvedValue({
+      filename: 'unit.md',
+      frontmatter: { title: change === 'title edit' ? 'corrected title' : 'unit' },
+      body: change === 'body edit' ? 'corrected fixture fact' : 'frozen fact',
+    });
+  }
   const recovered = await prepare(f, 'retry', 'original');
-  expect(JSON.parse(recovered.augment({})[HOST_TURN_CONTEXT]!.text).memories).toEqual([]);
+  expect(JSON.parse(recovered.augment({})[HOST_TURN_CONTEXT]!.text).memories)
+    .toEqual(change === 'unchanged' ? original.recalled : []);
+  expect(f.rows.get('original')).toEqual(original);
   recovered.cancel();
 });

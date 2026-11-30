@@ -18,15 +18,20 @@ it('does not continue fallback queries after cancellation', async () => {
   await expect(searchTurnMemories({ search }, 'a1alpha question', abort.signal)).rejects.toThrow('cancelled');
   expect(search).toHaveBeenCalledTimes(1);
 });
-it('hydrates a title-only FTS hit from the scoped body before preparing hidden context', async () => {
+it('takes the outgoing title and excerpt from the scoped record when the FTS title differs', async () => {
   const { MemoryTurnContext } = await import('./turn-context.js');
-  const memory = { search: vi.fn(async () => [hit]), read: vi.fn(async () => ({ body: 'actual stored test fact' })) };
+  const memory = {
+    search: vi.fn(async () => [hit]),
+    read: vi.fn(async () => ({ filename: hit.filename, frontmatter: { title: 'Current title' }, body: 'actual stored test fact' })),
+  };
   const controller = new MemoryTurnContext({ scope: 'unit', memory,
     receipts: { get: async () => null, commitOnce: async () => {} }, assertCurrent: () => {} });
   const prepared = await controller.prepare({ onEvent: () => () => {}, onStatusChange: () => () => {} },
     'body-hydration', { identity: 'question', query: 'alpha' });
   if ('kind' in prepared) throw Error('unexpected dedupe');
   expect(memory.read).toHaveBeenCalledWith(hit.filename);
-  expect(prepared.augment({})[HOST_TURN_CONTEXT]?.text).toContain('actual stored test fact');
+  expect(JSON.parse(prepared.augment({})[HOST_TURN_CONTEXT]!.text).memories).toEqual([
+    { file: hit.filename, title: 'Current title', excerpt: 'actual stored test fact' },
+  ]);
   prepared.cancel();
 });
