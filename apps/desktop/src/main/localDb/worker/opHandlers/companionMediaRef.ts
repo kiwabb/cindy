@@ -13,16 +13,11 @@ interface PhotoMessage {
 
 /** Executed inside the native message transaction, including the inline worker fallback. */
 export function applyCompanionPhotoRef(
-  db: Database.Database, action: 'publish' | 'rollback', message: PhotoMessage, media: CompanionPhotoPublication,
+  db: Database.Database, message: PhotoMessage, media: CompanionPhotoPublication,
 ): void {
   const { hash, botId, profileVersion, clearBoundary } = media;
   const { id, sessionId, clientId, role, content, agentMeta, createdAt } = message;
   const refId = 'companion-photo:' + id;
-  if (action === 'rollback') {
-    db.prepare(`DELETE FROM media_refs WHERE id = ? AND hash = ? AND ref_kind = 'message'
-      AND ref_id = ? AND origin_session_id = ? AND origin_id = ?`).run(refId, hash, id, sessionId, clientId);
-    return;
-  }
   const receipt = agentMeta && JSON.parse(agentMeta)?.companionMedia;
   // The native assistant writer stores plain string content verbatim.
   const linkedHash = /cindy-media:\/\/blobs\/([0-9a-f]{64})\.(?:png|jpg|webp)\)$/.exec(content)?.[1];

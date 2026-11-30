@@ -437,7 +437,8 @@ export interface MessageInsertArgs {
   /** Host-only opening guard, evaluated atomically with the insert. */
   requireNoUserMessage?: boolean;
   /** Host-only publication; stages belong to a connection-local TEMP table. */
-  publication?: 'stage' | 'publish' | 'discard' | 'rollback';
+  publication?: 'stage' | 'seal' | 'publish' | 'discard' | 'rollback';
+  finalAdmission?: boolean;
   companionMedia?: CompanionPhotoPublication;
 }
 

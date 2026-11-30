@@ -75,7 +75,10 @@ vi.mock('../../client/current', () => ({
 }));
 
 import { broadcastMessageRow, createMessage, registerMessageIpc, updateMessageContent } from '../messages';
-import { createNativeCompanionMedia, type NativeMediaRow } from '../../../companion-media/nativeHost';
+import { createNativeCompanionMedia } from '../../../companion-media/nativeHost';
+import { createCompanionPhotoRows } from '../../../companion-media/photoRows.js';
+import { readMirrorRowsAfter } from '../../../companion-cloud/mirrorRowsAfter.js';
+import { createReadMessagesList } from '../localHistoryViewReader.js';
 import { messageToCamel } from '../../mapper';
 import { getMessagesForHistory } from '../../chatHistoryReader';
 import { setTaskChangeListener } from '../../taskEvents';
@@ -130,6 +133,20 @@ function setupDb(): void {
   };
 }
 
+function createPhotoLedger(sqlite: Database.Database): void {
+  sqlite.exec(`
+    ALTER TABLE sessions ADD COLUMN source TEXT;
+    UPDATE sessions SET source = 'bot';
+    CREATE TABLE bot_profiles(id TEXT, canonical_session_id TEXT, status TEXT);
+    CREATE TABLE bot_session_links(bot_id TEXT, session_id TEXT, role TEXT, archived_at INTEGER, profile_version INTEGER);
+    INSERT INTO bot_profiles VALUES ('bot', 's1', 'active');
+    INSERT INTO bot_session_links VALUES ('bot', 's1', 'canonical', NULL, 1);
+    CREATE TABLE media_blobs(hash TEXT PRIMARY KEY, is_cache INTEGER);
+    CREATE TABLE media_refs(id TEXT PRIMARY KEY, hash TEXT, ref_kind TEXT, ref_id TEXT, origin_session_id TEXT,
+      origin_kind TEXT, origin_id TEXT, created_at INTEGER);
+  `);
+}
+
 afterEach(() => {
   setTaskChangeListener(undefined);
   vi.mocked(getSafeDataOwnerPushStamp).mockReset();
@@ -153,95 +170,117 @@ describe('message write paths avoid large-content readback', () => {
     await expect(handler('local-db:messages:create')({} as never, 's1', {
       clientId, role: 'assistant', content: 'forged', agentMeta: { companionMedia: receipt },
     })).rejects.toThrow();
-    await createMessage('s1', { clientId, role: 'assistant', content: 'host', agentMeta: { companionMedia: receipt } });
+    await createMessage('s1', { clientId, role: 'assistant', content: 'host', agentMeta: { companionMedia: receipt } }, { beforePublish: async () => {} });
     await expect(handler('local-db:messages:updateAgentMeta')({} as never, 's1', clientId, null)).rejects.toThrow();
     expect(messageToCamel((await h.db!.select().from(messages))[0]!).agentMeta?.companionMedia).toEqual(receipt);
   });
 
-  it('recovers one native companion media row per job and rolls back cancelled, owner-switched and bot-switched SQLite publications', async () => {
-    const asset = { id: 'a'.repeat(64), mime: 'image/png', url: `cindy-media://blobs/${'a'.repeat(64)}.png` };
-    const { tapWindowBroadcast } = await import('../../../device-link/broadcast-tap');
-    const broadcasts = vi.mocked(tapWindowBroadcast);
-    const target = {
-      ownerId: 'owner', botId: 'bot', sessionId: 's1', soul: 'profile', generation: 1,
-      clearBoundary: null, rewindGeneration: 0, agentKind: 'pi' as const,
-    };
-    let activeTarget = target;
-    const read = (): NativeMediaRow[] => h.db!.select().from(messages).all().flatMap(row => {
-      const value = messageToCamel(row);
-      const receipt = value.agentMeta?.companionMedia;
-      return row.role === 'assistant' && row.rewindAt === null && receipt && typeof value.content === 'string'
-        ? [{ id: row.id, clientId: row.clientId, role: 'assistant' as const, createdAt: row.createdAt,
-          content: value.content, agentMeta: { companionMedia: receipt } }] : [];
-    });
-    const build = () => createNativeCompanionMedia({
-      isCurrent: () => true,
-      readTarget: async () => activeTarget,
-      readLifeSchedule: async () => undefined,
-      readAsset: async () => asset,
-      now: () => new Date(),
-      lock: async action => action(),
-      readRow: async id => read().find(row => row.clientId === id),
-      listRows: async () => read(),
-      write: async (body, check) => {
-        const saved = await createMessage('s1', body, { beforePublish: check, deferMediaRefs: true });
-        return read().find(row => row.id === saved.id)!;
-      },
-    });
-    const host = build();
-    const request = { id: 'one-photo', kind: 'candid', useLifeState: false } as const;
-    const prepared = (await host.prepare(request))!;
-    const saved = await host.publish(prepared, asset.id, '窗边');
-    const reopened = build();
-    expect(await reopened.publish((await reopened.prepare(request))!, asset.id, '重复')).toEqual(saved);
-    expect(await reopened.readAlbum({ limit: 10 })).toMatchObject([{ messageId: saved.id }]);
-    for (const interruption of ['cancel', 'owner', 'bot'] as const) {
-      activeTarget = target;
-      broadcasts.mockClear();
-      const abort = new AbortController();
-      let reachedPublish!: () => void;
-      let acknowledgePublish!: () => void;
-      const publishing = new Promise<void>(resolve => { reachedPublish = resolve; });
-      const acknowledge = new Promise<void>(resolve => { acknowledgePublish = resolve; });
-      h.client.tx.mockImplementation(async (name: string, args: { publication?: string }) => {
-        const result = runInprocTx(h.sqlite!, { name, args });
-        if (args.publication === 'publish') {
-          reachedPublish();
-          await acknowledge;
-        }
-        return result;
+  it.each([false, true])(
+    'hides pending companion rows from readers during cancellation and owner or bot switches (generated=%s)',
+    async generated => {
+      const asset = { id: 'a'.repeat(64), mime: 'image/png', url: `cindy-media://blobs/${'a'.repeat(64)}.png` };
+      if (generated) {
+        createPhotoLedger(h.sqlite!);
+        h.sqlite!.prepare('INSERT INTO media_blobs VALUES (?, 0)').run(asset.id);
+      }
+      const { tapWindowBroadcast } = await import('../../../device-link/broadcast-tap');
+      const broadcasts = vi.mocked(tapWindowBroadcast);
+      const target = {
+        ownerId: 'owner', botId: 'bot', sessionId: 's1', soul: 'profile', generation: 1,
+        clearBoundary: null, rewindGeneration: 0, agentKind: 'pi' as const,
+      };
+      let activeTarget = target;
+      const photoRows = createCompanionPhotoRows(h.client!.drizzle, 's1');
+      const readDeviceHistory = createReadMessagesList({});
+      const history = () => getMessagesForHistory({ sessionIds: ['s1'], workdir: null, fromMs: null, toMs: null,
+        agentKind: null, roles: ['assistant'], includeRewound: false, limit: 10, cursor: null, order: 'asc' });
+      const build = () => createNativeCompanionMedia({
+        isCurrent: () => true,
+        readTarget: async () => activeTarget,
+        readLifeSchedule: async () => undefined,
+        readAsset: async (_target, _id, purpose, jobId, messageId) => {
+          if (purpose === 'committed' && !h.sqlite!.prepare(
+            "SELECT 1 FROM media_refs WHERE hash = ? AND ref_kind = 'message' AND ref_id = ? AND origin_id = ?",
+          ).get(asset.id, messageId, `host-companion-media-${jobId}`)) return;
+          return asset;
+        },
+        now: () => new Date(),
+        lock: async action => action(),
+        ...photoRows,
+        write: async (body, check, _target, _signal, newAssetId) => {
+          await createMessage('s1', body, { beforePublish: check, deferMediaRefs: true,
+            ...(newAssetId ? { companionMedia: { hash: newAssetId, botId: 'bot', profileVersion: 1, clearBoundary: null } } : {}),
+          });
+          return (await photoRows.readRow(body.clientId))!;
+        },
       });
-      const jobId = `late-${interruption}`;
-      const late = (await reopened.prepare({ ...request, id: jobId }, abort.signal))!;
-      const pending = expect(reopened.publish(late, asset.id, '过期', abort.signal))
-        .rejects.toThrow('COMPANION_MEDIA_STALE');
-      await publishing;
-      if (interruption === 'cancel') abort.abort();
-      if (interruption === 'owner') activeTarget = { ...target, ownerId: 'other-owner' };
-      if (interruption === 'bot') activeTarget = { ...target, botId: 'other-bot', sessionId: 'other-chat' };
-      acknowledgePublish();
-      await pending;
-      expect(read().map(row => row.id)).toEqual([saved.id]);
-      expect(broadcasts).not.toHaveBeenCalled();
-    }
-    expect(h.mediaRefCalls).toEqual([]);
-  });
+      const host = build();
+      const request = { id: 'one-photo', kind: 'candid', useLifeState: false } as const;
+      const prepared = (await host.prepare(request))!;
+      const saved = await host.publish(prepared, asset.id, '窗边', undefined, generated);
+      const reopened = build();
+      expect(await reopened.publish((await reopened.prepare(request))!, asset.id, '重复', undefined, generated)).toEqual(saved);
+      expect(await reopened.readAlbum({ limit: 10 })).toMatchObject([{ messageId: saved.id }]);
+      for (const interruption of ['cancel', 'owner', 'bot'] as const) {
+        activeTarget = target;
+        broadcasts.mockClear();
+        const abort = new AbortController();
+        let reachedPublish!: () => void;
+        let acknowledgePublish!: () => void;
+        const publishing = new Promise<void>(resolve => { reachedPublish = resolve; });
+        const acknowledge = new Promise<void>(resolve => { acknowledgePublish = resolve; });
+        h.client.tx.mockImplementation(async (name: string, args: { publication?: string; finalAdmission?: boolean }) => {
+          const result = runInprocTx(h.sqlite!, { name, args });
+          if (args.publication === 'seal' || (args.publication === 'publish' && !args.finalAdmission)) {
+            reachedPublish();
+            await acknowledge;
+          }
+          return result;
+        });
+        const jobId = `late-${interruption}`;
+        const late = (await reopened.prepare({ ...request, id: jobId }, abort.signal))!;
+        const pending = expect(reopened.publish(late, asset.id, '过期', abort.signal, generated))
+          .rejects.toThrow('COMPANION_MEDIA_STALE');
+        await publishing;
+        const assertVisible = async () => {
+          const [local, device, mirror, album] = await Promise.all([
+            history(), readDeviceHistory('s1', { beforeTs: Date.now() + 1000 }, true),
+            readMirrorRowsAfter('s1', { createdAt: 0, id: '' }, 10),
+            reopened.readAlbum({ limit: 10 }),
+          ]);
+          expect({
+            local: local.items.map(row => row.id),
+            device: device.map(row => row.id),
+            mirror: mirror.map(row => row.id),
+            album: album.map(row => row.messageId),
+          }).toEqual({ local: [saved.id], device: [saved.id], mirror: [saved.id], album: [saved.id] });
+          if (generated) {
+            expect(h.sqlite!.prepare('SELECT ref_id FROM media_refs').pluck().all()).toEqual([saved.id]);
+          }
+        };
+        try {
+          await assertVisible();
+        } finally {
+          if (interruption === 'cancel') abort.abort();
+          if (interruption === 'owner') activeTarget = { ...target, ownerId: 'other-owner' };
+          if (interruption === 'bot') activeTarget = { ...target, botId: 'other-bot', sessionId: 'other-chat' };
+          acknowledgePublish();
+          await pending;
+        }
+        activeTarget = target;
+        await assertVisible();
+        expect(broadcasts).not.toHaveBeenCalled();
+      }
+      expect(h.mediaRefCalls).toEqual([]);
+    },
+  );
+
 
   it('publishes a companion photo and its exact message reference atomically', async () => {
     const hash = 'a'.repeat(64);
     const sqlite = h.sqlite!;
-    sqlite.exec(`
-      ALTER TABLE sessions ADD COLUMN source TEXT;
-      UPDATE sessions SET source = 'bot';
-      CREATE TABLE bot_profiles(id TEXT, canonical_session_id TEXT, status TEXT);
-      CREATE TABLE bot_session_links(bot_id TEXT, session_id TEXT, role TEXT, archived_at INTEGER, profile_version INTEGER);
-      INSERT INTO bot_profiles VALUES ('bot', 's1', 'active');
-      INSERT INTO bot_session_links VALUES ('bot', 's1', 'canonical', NULL, 1);
-      CREATE TABLE media_blobs(hash TEXT PRIMARY KEY, is_cache INTEGER);
-      CREATE TABLE media_refs(id TEXT PRIMARY KEY, hash TEXT, ref_kind TEXT, ref_id TEXT, origin_session_id TEXT,
-        origin_kind TEXT, origin_id TEXT, created_at INTEGER);
-      INSERT INTO media_refs VALUES ('other-ref', '${hash}', 'message', 'other-row', 's1', 'tool', NULL, 1);
-    `);
+    createPhotoLedger(sqlite);
+    sqlite.prepare("INSERT INTO media_refs VALUES ('other-ref', ?, 'message', 'other-row', 's1', 'tool', NULL, 1)").run(hash);
     const asset = { hash, botId: 'bot', profileVersion: 1, clearBoundary: null };
     const { tapWindowBroadcast } = await import('../../../device-link/broadcast-tap');
     vi.mocked(tapWindowBroadcast).mockClear();
@@ -293,7 +332,7 @@ describe('message write paths avoid large-content readback', () => {
       return runInprocTx(sqlite, { name, args });
     });
     await expect(write('unknown')).rejects.toMatchObject({ code: 'DB_TRANSPORT_OUTCOME_UNKNOWN' });
-    expect(phases).toEqual(['stage', 'publish']);
+    expect(phases).toEqual(['stage', 'seal', 'publish']);
     expect(messageCount()).toBe(1);
     expect(refs()).toEqual([saved.id, 'other-row'].sort());
   });

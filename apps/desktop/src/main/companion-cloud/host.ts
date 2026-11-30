@@ -1,9 +1,10 @@
+import { readMirrorRowsAfter } from './mirrorRowsAfter.js';
 /** Local (Electron + SQLite + Bot Home) side of cloud companions; see runtime.ts. */
 import { createHash, randomUUID } from 'node:crypto';
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import { app } from 'electron';
-import { and, asc, desc, eq, gt, gte, inArray, isNull, lt, lte, ne, or, sql } from 'drizzle-orm';
+import { and, desc, eq, gte, inArray, isNull, lt, lte, ne, or, sql } from 'drizzle-orm';
 import type { DeviceLinkDeviceView } from '../../shared/deviceLinkIpc.js';
 import { activeOwnerScopeKey, ownerScopedUserDataPath } from '../appSessionState.js';
 import { atomicWriteFileSync, readAtomicFileSync } from '../utils/atomicWriteFile.js';
@@ -371,12 +372,7 @@ async function readReplyBlob(url: string, sessionId: string): Promise<{ mimeType
   return stat.isFile() ? { mimeType, size: stat.size } : null;
 }
 
-export async function readMirrorRowsAfter(sessionId: string, cursor: CompanionMirrorCursor, limit: number): Promise<CompanionMirrorRow[]> {
-  return getDbClient().drizzle.select(mirrorColumns).from(messages)
-    .where(and(visibleRows(sessionId), or(gt(messages.createdAt, cursor.createdAt),
-      and(eq(messages.createdAt, cursor.createdAt), gt(messages.id, cursor.id)))))
-    .orderBy(asc(messages.createdAt), asc(messages.id)).limit(limit);
-}
+export { readMirrorRowsAfter };
 
 /** Rows older than `cursor`, newest first: walking a conversation back a page at a time. */
 export async function readMirrorRowsBefore(sessionId: string, cursor: CompanionMirrorCursor, limit: number): Promise<CompanionMirrorRow[]> {

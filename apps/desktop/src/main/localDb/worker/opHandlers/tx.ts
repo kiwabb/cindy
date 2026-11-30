@@ -1,3 +1,4 @@
+import { COMPANION_MEDIA_CLIENT_PREFIX } from '../../../../shared/companionMediaReceipt.js';
 import { applyCompanionPhotoRef } from './companionMediaRef.js';
 import type { CompanionPhotoPublication } from '../../client/tx/types.js';
 import { PROJECT_ARCHIVE_GUARD_SQL, type ProjectArchiveGuard } from '../../projectArchiveGuard.js';
@@ -1645,12 +1646,24 @@ function messageInsert(db: Database.Database, args: unknown): { changes: number 
     // Connection-local stages never enter history, counts or persistent FTS.
     // SQLite discards them automatically when this worker exits.
     if (payload.publication) {
-      db.exec('CREATE TEMP TABLE IF NOT EXISTS cindy_pending_message_publications (id TEXT PRIMARY KEY, client_id TEXT NOT NULL, session_id TEXT NOT NULL, role TEXT NOT NULL, content TEXT NOT NULL, tool_use_id TEXT, agent_meta TEXT, agent_kind TEXT, created_at INTEGER NOT NULL)');
+      db.exec('CREATE TEMP TABLE IF NOT EXISTS cindy_pending_message_publications (id TEXT PRIMARY KEY, client_id TEXT NOT NULL, session_id TEXT NOT NULL, role TEXT NOT NULL, content TEXT NOT NULL, tool_use_id TEXT, agent_meta TEXT, agent_kind TEXT, created_at INTEGER NOT NULL, sealed INTEGER NOT NULL DEFAULT 0)');
     }
-    if (payload.publication === 'publish') {
+    if ((payload.companionMedia || clientId.startsWith(COMPANION_MEDIA_CLIENT_PREFIX)) && payload.finalAdmission !== true) {
+      throw new Error('Companion media requires final admission');
+    }
+    if (payload.finalAdmission === true && (!payload.publication || payload.publication === 'rollback')) {
+      throw new Error('Final admission requires a staged publication');
+    }
+    if (payload.publication === 'seal') {
+      if (payload.finalAdmission !== true) throw new Error('Final admission is required to seal');
       changes = db.prepare(
-        'INSERT INTO messages (id, client_id, session_id, role, content, tool_use_id, agent_meta, agent_kind, created_at) SELECT id, client_id, session_id, role, content, tool_use_id, agent_meta, agent_kind, created_at FROM temp.cindy_pending_message_publications WHERE id = ? AND session_id = ? AND client_id = ?',
+        'UPDATE temp.cindy_pending_message_publications SET sealed = 1 WHERE id = ? AND session_id = ? AND client_id = ? AND sealed = 0',
       ).run(id, sessionId, clientId).changes;
+    } else if (payload.publication === 'publish') {
+      changes = db.prepare(
+        'INSERT INTO messages (id, client_id, session_id, role, content, tool_use_id, agent_meta, agent_kind, created_at) SELECT id, client_id, session_id, role, content, tool_use_id, agent_meta, agent_kind, created_at FROM temp.cindy_pending_message_publications WHERE id = ? AND session_id = ? AND client_id = ? AND sealed = ? AND role = ? AND content = ? AND tool_use_id IS ? AND agent_meta IS ? AND agent_kind IS ? AND created_at = ?',
+      ).run(id, sessionId, clientId, payload.finalAdmission === true ? 1 : 0,
+        role, content, toolUseId, agentMeta, agentKind, createdAt).changes;
       if (changes > 0) db.prepare('DELETE FROM temp.cindy_pending_message_publications WHERE id = ? AND session_id = ?').run(id, sessionId);
     } else if (payload.publication === 'rollback') {
       // CAS the complete published row; never remove a replacement or edited row.
@@ -1700,9 +1713,8 @@ function messageInsert(db: Database.Database, args: unknown): { changes: number 
         .run(id, clientId, sessionId, role, content, toolUseId, agentMeta, agentKind, createdAt)
         .changes;
     }
-    if (changes > 0 && payload.companionMedia &&
-        (payload.publication === 'publish' || payload.publication === 'rollback')) {
-      applyCompanionPhotoRef(db, payload.publication,
+    if (changes > 0 && payload.companionMedia && payload.publication === 'publish') {
+      applyCompanionPhotoRef(db,
         { id, sessionId, clientId, role, content, agentMeta, createdAt }, payload.companionMedia as CompanionPhotoPublication);
     }
     if (changes > 0 && (!payload.publication || payload.publication === 'publish' || payload.publication === 'rollback')) {

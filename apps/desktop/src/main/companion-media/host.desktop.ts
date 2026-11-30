@@ -1,4 +1,4 @@
-import { and, desc, eq, exists, gte, gt, isNull, like, lt, or, sql } from 'drizzle-orm';
+import { and, eq, exists, isNull, sql } from 'drizzle-orm';
 import { COMPANION_MEDIA_CLIENT_PREFIX } from '../../shared/companionMediaReceipt.js';
 import { getActiveAppSession, isAppSessionBoundaryPending, ownerScopedUserDataPath } from '../appSessionState.js';
 import { withBlobLifecycleLock } from '../cindy-media/blobLifecycleLock.js';
@@ -9,14 +9,14 @@ import {
 } from '../device-link/broadcast-tap.js';
 import { getDbClient } from '../localDb/client/current.js';
 import { createMessage } from '../localDb/ipc/messages.js';
-import { messageToCamel } from '../localDb/mapper.js';
-import { botProfiles, botProfileVersions, botSessionLinks, mediaBlobs, mediaRefs, messages, sessions } from '../localDb/schema.js';
+import { botProfiles, botProfileVersions, botSessionLinks, mediaBlobs, mediaRefs, sessions } from '../localDb/schema.js';
 import { botProfileDir } from '../maker-ipc/botProfileFolder.js';
 import { withBotProfileLocks } from '../maker-ipc/botProfileLock.js';
 import { getSessionRewindGeneration, withSendToSessionLock } from '../maker-ipc/sendToSessionLock.js';
+import { createCompanionPhotoRows } from './photoRows.js';
 import type { CompanionLifeSlot } from './index.js';
 import {
-  createNativeCompanionMedia, type NativeMediaRow,
+  createNativeCompanionMedia,
 } from './nativeHost.js';
 
 interface DesktopMediaBinding {
@@ -33,18 +33,6 @@ interface DesktopMediaBinding {
 }
 
 const HASH = /^[0-9a-f]{64}$/;
-type MessageRow = typeof messages.$inferSelect;
-
-function mediaRow(row: MessageRow | undefined): NativeMediaRow | undefined {
-  if (row?.role !== 'assistant' || row.rewindAt !== null) return;
-  const message = messageToCamel(row);
-  const receipt = message.agentMeta?.companionMedia;
-  if (typeof message.content !== 'string' || receipt?.version !== 1 || !HASH.test(receipt.assetId)) return;
-  return {
-    id: row.id, clientId: row.clientId, role: 'assistant', content: message.content,
-    createdAt: row.createdAt, agentMeta: { companionMedia: receipt },
-  };
-}
 
 /** Main-process adapter only. No caller, provider, IPC, schedule or UI registration. */
 export function bindDesktopCompanionMedia(binding: DesktopMediaBinding) {
@@ -61,10 +49,7 @@ export function bindDesktopCompanionMedia(binding: DesktopMediaBinding) {
     return active.dataOwnerId === ownerId && active.generation === owner.generation &&
       !isAppSessionBoundaryPending() && isDataOwnerBroadcastScopeCurrent(broadcastScope) && binding.isCurrent();
   };
-  const visible = and(
-    eq(messages.sessionId, sessionId), isNull(messages.rewindAt), eq(messages.role, 'assistant'),
-    gt(messages.createdAt, sql<number>`coalesce((select cleared_at from sessions where id = ${sessionId}), -1)`),
-  );
+  const photoRows = createCompanionPhotoRows(db, sessionId);
 
   const host = createNativeCompanionMedia({
     isCurrent,
@@ -127,27 +112,7 @@ export function bindDesktopCompanionMedia(binding: DesktopMediaBinding) {
     },
     lock: (action, hash) => withBotProfileLocks([botId], () => withSendToSessionLock(sessionId,
       () => hash ? withBlobLifecycleLock(hash, action) : action())),
-    async readRow(clientId) {
-      const [row] = await db.select().from(messages)
-        .where(and(visible, eq(messages.clientId, clientId))).limit(1);
-      return mediaRow(row);
-    },
-    async listRows(page) {
-      const before = page.before;
-      const rows = await db.select().from(messages)
-        .where(and(visible, like(messages.clientId, COMPANION_MEDIA_CLIENT_PREFIX + '%'),
-          sql`case when json_valid(${messages.agentMeta}) then
-            json_extract(${messages.agentMeta}, '$.companionMedia.kind') in ('selfie', 'candid')
-            else 0 end`,
-          page.visibleSince === undefined ? undefined : gte(messages.createdAt, page.visibleSince),
-          before ? or(lt(messages.createdAt, before.createdAt),
-            and(eq(messages.createdAt, before.createdAt), lt(messages.id, before.messageId))) : undefined))
-        .orderBy(desc(messages.createdAt), desc(messages.id)).limit(page.limit);
-      return rows.flatMap(row => {
-        const media = mediaRow(row);
-        return media ? [media] : [];
-      });
-    },
+    ...photoRows,
     async write(body, check, target, signal, newAssetId) {
       if (signal?.aborted || !isCurrent() || getDbClient() !== client) throw new Error('COMPANION_MEDIA_STALE');
       const saved = await createMessage(sessionId, { ...body, agentKind: target.agentKind }, {
@@ -158,9 +123,8 @@ export function bindDesktopCompanionMedia(binding: DesktopMediaBinding) {
         broadcastOwnerScope: broadcastScope,
         shouldBroadcast: () => !signal?.aborted && isCurrent(),
       });
-      const [row] = await db.select().from(messages).where(and(visible, eq(messages.id, saved.id))).limit(1);
-      const committed = isCurrent() ? mediaRow(row) : undefined;
-      if (!committed) throw new Error('COMPANION_MEDIA_RECEIPT_MISMATCH');
+      const committed = isCurrent() ? await photoRows.readRow(saved.clientId) : undefined;
+      if (!committed || committed.id !== saved.id || !isCurrent()) throw new Error('COMPANION_MEDIA_RECEIPT_MISMATCH');
       return committed;
     },
   });

@@ -3494,11 +3494,16 @@ describe('db worker tx handlers', () => {
       const args = {
         id: 'photo-row', clientId: 'host-companion-media-photo-job', sessionId: 'photo-chat',
         role: 'assistant', content: `![照片](cindy-media://blobs/${hash}.png)`,
-        toolUseId: null, agentKind: 'pi', createdAt: 1, guarded: false,
+        toolUseId: null, agentKind: 'pi', createdAt: 1, guarded: false, finalAdmission: true,
         agentMeta: JSON.stringify({ companionMedia: { version: 1, kind: 'candid', assetId: hash, storage: 'message' } }),
         companionMedia: { hash, botId: 'photo-bot', profileVersion: 1, clearBoundary: null },
       };
+      await expect(client.tx('message.insert', args)).rejects.toThrow('Final admission requires a staged publication');
       await client.tx('message.insert', { ...args, publication: 'stage' });
+      await expect(client.tx('message.insert', { ...args, publication: 'publish' })).resolves.toEqual({ changes: 0 });
+      await client.tx('message.insert', { ...args, publication: 'seal' });
+      await expect(client.tx('message.insert', { ...args, content: 'different', publication: 'publish' }))
+        .resolves.toEqual({ changes: 0 });
       await expect(client.tx('message.insert', { ...args, publication: 'publish' }))
         .rejects.toThrow('COMPANION_MEDIA_BLOB_UNAVAILABLE');
       await expect(client.query('SELECT id FROM messages')).resolves.toEqual([]);
