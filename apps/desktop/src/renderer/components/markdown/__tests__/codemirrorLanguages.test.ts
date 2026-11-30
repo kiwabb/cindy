@@ -11,22 +11,27 @@
 
 import { describe, expect, it } from 'vitest';
 import { EditorState } from '@codemirror/state';
-import { type HighlightStyle, syntaxTree } from '@codemirror/language';
+import { language, type HighlightStyle } from '@codemirror/language';
 import { highlightTree } from '@lezer/highlight';
 
 import { getCodeMirrorLanguage } from '../codemirrorLanguages';
 import { githubLightHighlight, githubDarkHighlight } from '../codemirrorGithubTheme';
 
 function highlightedClassWithTheme(alias: string, source: string, token: string, highlightStyle: HighlightStyle): string | null {
-  const language = getCodeMirrorLanguage(alias);
-  if (!language) throw new Error(`No CodeMirror language registered for ${alias}`);
+  const extension = getCodeMirrorLanguage(alias);
+  if (!extension) throw new Error(`No CodeMirror language registered for ${alias}`);
 
   const from = source.indexOf(token);
   if (from < 0) throw new Error(`Token not found: ${token}`);
   const to = from + token.length;
-  const state = EditorState.create({ doc: source, extensions: [language] });
+  // Check the configured grammar and theme after a complete parse. An editor
+  // state can return only a prefix when its initial UI parsing budget expires.
+  const state = EditorState.create({ doc: source, extensions: [extension] });
+  const parser = state.facet(language)?.parser;
+  if (!parser) throw new Error(`No CodeMirror parser configured for ${alias}`);
+  const tree = parser.parse(source);
   let classes: string | null = null;
-  highlightTree(syntaxTree(state), highlightStyle, (spanFrom, spanTo, className) => {
+  highlightTree(tree, highlightStyle, (spanFrom, spanTo, className) => {
     if (spanFrom <= from && spanTo >= to) classes = className;
   });
   return classes;
