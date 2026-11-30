@@ -30,7 +30,7 @@ export function createStateStore(ownerRoot: string, scope: Scope, assertCurrent:
 
 /** Atomically store one private, versioned document alongside the existing state file. */
 export function createScopedStateFile<T extends Scope>(ownerRoot: string, scope: Scope,
-  variant: '' | '-planning', assertCurrent: () => void, lock: TransactionLock, codec: {
+  variant: '' | '-planning' | '-affect', assertCurrent: () => void, lock: TransactionLock, codec: {
     initial(scope: Scope): T;
     validate(value: unknown): void;
   }) {
@@ -66,7 +66,7 @@ export function createScopedStateFile<T extends Scope>(ownerRoot: string, scope:
     mutate: (state: T) => { value: R; changed: boolean }): Promise<R> {
     assertMutation();
     assertCurrent();
-    if (variant === '-planning' && realpathSync(ownerRoot) !== ownerRoot)
+    if (variant !== '' && realpathSync(ownerRoot) !== ownerRoot)
       throw new Error('COMPANION_PRIVATE_ROOT_REDIRECTED');
     await fs.mkdir(directory, { recursive: true, mode: 0o700 });
     // Reject redirected storage. Host owner-root verification remains mandatory.
