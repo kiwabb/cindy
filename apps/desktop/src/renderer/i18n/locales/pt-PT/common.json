@@ -15544,6 +15544,13 @@
       "promptSend": "Enviar",
       "promptCancel": "Cancelar"
     },
+    "companionPlanningReceipt": {
+      "pending": "A aguardar gravação",
+      "saved": "Guardado",
+      "notSaved": "Não guardado",
+      "conflict": "O registo mudou e não foi guardado",
+      "unknown": "Não foi possível confirmar a gravação"
+    },
     "toolResultCompacted": "A saída completa da ferramenta foi libertada (tamanho original {{size}})",
     "agentActionRow": {
       "noContent": "Nada para mostrar",

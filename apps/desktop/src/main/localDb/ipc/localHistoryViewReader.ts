@@ -42,6 +42,8 @@ export interface LocalHistoryReadPorts {
   importBeforeList?(sessionId: string, opts: { deviceLinkFirstPage: boolean }): Promise<void>;
   /** Local task images on durable assistant rows (the desktop's restoreTaskImageRows). */
   restoreTaskImages?: typeof restoreTaskImageRows;
+  projectLocalMessages?(sessionId: string, rows: Message[]): Promise<Message[]>;
+  isDeviceLinkCaller?(): boolean;
 }
 
 export interface LocalHistoryViewReaderPorts extends LocalHistoryReadPorts {
@@ -49,8 +51,6 @@ export interface LocalHistoryViewReaderPorts extends LocalHistoryReadPorts {
   running(sessionId: string): boolean;
   /** Rows of the turn not yet in the database (the desktop: getSessionThinkingSnapshots). Read on every call. */
   live(sessionId: string): Message[];
-  /** The call comes from a device-link peer (the desktop: isDeviceLinkInvoke). */
-  isDeviceLinkCaller?(): boolean;
 }
 
 const DEFAULT_LIMIT = 50;
@@ -176,9 +176,11 @@ export function createReadMessagesList(ports: LocalHistoryReadPorts) {
     const orderedRows = afterCursor ? rows.slice().reverse() : rows;
     const restored = ports.restoreTaskImages ? await ports.restoreTaskImages(imageDbClient, orderedRows) : orderedRows;
     const listed = await hydrateLegacyUserTurnCosts(restored.map(messageToCamelWithRowid));
-    if (!outline) return listed;
+    const projected = ports.isDeviceLinkCaller?.() !== true
+      && ports.projectLocalMessages ? await ports.projectLocalMessages(sid, listed) : listed;
+    if (!outline) return projected;
     const stamps = new Map(orderedRows.map((row) => [row.id, (row as { historyContentStamp?: string }).historyContentStamp]));
-    return listed.map((row) => withHistoryArtifacts({ ...row, historyContentStamp: stamps.get(row.id) ?? undefined }));
+    return projected.map((row) => withHistoryArtifacts({ ...row, historyContentStamp: stamps.get(row.id) ?? undefined }));
   };
 }
 
@@ -215,7 +217,9 @@ export function createLocalHistoryViewReader(ports: LocalHistoryViewReaderPorts)
         if (rows.length !== batch.length) throwIpcError('NOT_FOUND', 'History range changed');
         result.push(...(ports.restoreTaskImages ? await ports.restoreTaskImages(imageDbClient, rows) : rows).map(messageToCamelWithRowid));
       }
-      return hydrateLegacyUserTurnCosts(result);
+      const hydrated = await hydrateLegacyUserTurnCosts(result);
+      return !ports.isDeviceLinkCaller?.() && ports.projectLocalMessages
+        ? ports.projectLocalMessages(sid, hydrated) : hydrated;
     },
     validate: async (sid, ids) => {
       const db = getDbClient().drizzle;
@@ -256,7 +260,9 @@ export function createLocalHistoryViewReader(ports: LocalHistoryViewReaderPorts)
           session.clearedAt !== null ? gt(messages.createdAt, session.clearedAt) : undefined)).limit(1);
       if (!row) throwIpcError('NOT_FOUND', 'History range changed');
       const [restored] = ports.restoreTaskImages ? await ports.restoreTaskImages(imageDbClient, [row]) : [row];
-      const message = messageToCamelWithRowid(restored);
+      const mapped = messageToCamelWithRowid(restored);
+      const [message] = !ports.isDeviceLinkCaller?.() && ports.projectLocalMessages
+        ? await ports.projectLocalMessages(sessionId, [mapped]) : [mapped];
       return outline ? withHistoryArtifacts(message) : message;
     },
   });

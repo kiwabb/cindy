@@ -15375,6 +15375,13 @@
       "promptSend": "送信",
       "promptCancel": "キャンセル"
     },
+    "companionPlanningReceipt": {
+      "pending": "保存待ち",
+      "saved": "保存済み",
+      "notSaved": "未保存",
+      "conflict": "記録が変更されたため未保存",
+      "unknown": "保存状態を確認できません"
+    },
     "toolResultCompacted": "ツールの完全な出力は解放されました（元のサイズ：{{size}}）",
     "agentActionRow": {
       "noContent": "表示できる内容はありません",

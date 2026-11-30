@@ -320,6 +320,8 @@ export interface CcMeta {
    */
   /** Automatic reply to a private Bot message; retained without unread attention. */
   botPrivateReply?: boolean;
+  /** Local display-only status for an operation on this original tool row. */
+  companionPlanningReceipt?: import('../../shared/companionPlanningReceipt').CompanionPlanningReceiptStatus;
   /** The accepted user input (clientId) the turn that wrote this row answers. */
   replyToClientId?: string;
   /** Main-owned input receipt, retained for audit; never an authorization grant. */

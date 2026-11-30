@@ -15407,6 +15407,13 @@
       "promptSend": "Senden",
       "promptCancel": "Abbrechen"
     },
+    "companionPlanningReceipt": {
+      "pending": "Speichern steht aus",
+      "saved": "Gespeichert",
+      "notSaved": "Nicht gespeichert",
+      "conflict": "Datensatz geändert und nicht gespeichert",
+      "unknown": "Speicherstatus konnte nicht bestätigt werden"
+    },
     "toolResultCompacted": "Die vollständige Tool-Ausgabe wurde freigegeben (ursprüngliche Größe {{size}})",
     "agentActionRow": {
       "noContent": "Nichts anzuzeigen",

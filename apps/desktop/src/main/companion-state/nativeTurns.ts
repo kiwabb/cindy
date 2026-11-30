@@ -7,8 +7,31 @@ export interface CompanionTurnObserver {
   binding: Binding; assertCurrent(): void;
   /** Must verify durable user/assistant rows before any analysis or state mutation. */
   completed(turn: CompletedTurn, source: CompanionTurnSource): Promise<void>;
-  reportFailure(): void;
+  reportFailure(error?: unknown): void;
 }
+export type CompanionPlanningSettlement =
+  | { status: 'saved' | 'conflict' | 'unconfirmed' }
+  | { status: 'not_saved'; reason: 'turn_failed' | 'assistant_missing' | 'messages_not_durable' | 'authority_revoked' | 'not_accepted' };
+
+type StagedPlanningObserver = Omit<CompanionTurnObserver, 'reportFailure'> & {
+  settled(result: CompanionPlanningSettlement): void;
+};
+
+function planningFailure(error: unknown): CompanionPlanningSettlement {
+  const code = error instanceof Error ? error.message : undefined;
+  if (code === 'COMPANION_CAS_CONFLICT') return { status: 'conflict' };
+  if (code === 'COMPANION_PLANNING_TURN_NOT_DURABLE') return { status: 'not_saved', reason: 'messages_not_durable' };
+  if (code === 'COMPANION_PLANNING_SCOPE_CHANGED' || code === 'COMPANION_TERMINAL_PROOF_REVOKED'
+    || code === 'COMPANION_CANONICAL_CHANGED' || code === 'COMPANION_OWNER_CHANGED')
+    return { status: 'not_saved', reason: 'authority_revoked' };
+  // A generic storage exception does not prove whether the atomic write happened.
+  return { status: 'unconfirmed' };
+}
+
+function settlePlanning(observer: StagedPlanningObserver, result: CompanionPlanningSettlement): void {
+  try { observer.settled(result); } catch { /* Presentation cannot change or repeat the storage outcome. */ }
+}
+
 const completions = new WeakMap<CompletedTurn, () => void>();
 /** In-process evidence minted only by the trusted wrapper plus product-terminal path. */
 export function assertCompanionCompletion(proof: CompletedTurn, candidate: CompletedTurn = proof): void {
@@ -23,7 +46,7 @@ interface OwnerTurn {
   generation: number;
   instanceId: string;
   terminal: boolean;
-  staged?: CompanionTurnObserver;
+  staged?: StagedPlanningObserver;
 }
 const ownerTurns = new WeakMap<NativeSession, OwnerTurn>();
 
@@ -39,7 +62,7 @@ export function captureCompanionOwnerTurn(session: NativeSession, generation: nu
     assertCurrent();
     if (turn.staged) throw Error('COMPANION_PLANNING_STAGE_INVALID');
   };
-  return { assertCurrent, assertCanStage, stage(observer: CompanionTurnObserver) {
+  return { userMessageId: turn.source.userMessageId, assertCurrent, assertCanStage, stage(observer: StagedPlanningObserver) {
     assertCanStage();
     if (session.id !== observer.binding.sessionId || turn.instanceId !== observer.binding.instanceId)
       throw Error('COMPANION_PLANNING_STAGE_INVALID');
@@ -86,7 +109,10 @@ export async function withCompanionStateTurn(session: NativeSession, source: Com
     accepted = result.accepted; return result;
   } finally {
     if (!accepted) {
-      if (ownerTurn && ownerTurns.get(session) === ownerTurn) ownerTurns.delete(session);
+      if (ownerTurn && ownerTurns.get(session) === ownerTurn && !ownerTurn.terminal) {
+        ownerTurns.delete(session);
+        if (ownerTurn.staged) settlePlanning(ownerTurn.staged, { status: 'not_saved', reason: 'not_accepted' });
+      }
       if (generation !== undefined) binding?.turns.delete(generation);
     }
   }
@@ -105,12 +131,12 @@ function complete(session: NativeSession, observer: CompanionTurnObserver, still
       userMessageId: source.userMessageId, assistantMessageId, status: 'completed', source: 'owner-private', completedAt });
     completions.set(turn, current);
     try {
-      void observer.completed(turn, source).catch(() => observer.reportFailure()).finally(() => {
+      void observer.completed(turn, source).catch(error => observer.reportFailure(error)).finally(() => {
         completions.delete(turn);
         cleanup?.();
       });
     } catch (error) { completions.delete(turn); throw error; }
-  } catch { cleanup?.(); observer.reportFailure(); }
+  } catch (error) { cleanup?.(); observer.reportFailure(error); }
 }
 
 /** Only the existing product-terminal classifier calls this, never raw vendor done. */
@@ -119,18 +145,32 @@ export function finishCompanionStateTurn(session: NativeSession, generation: num
   const bound = bindings.get(session), source = bound?.turns.get(generation);
   bound?.turns.delete(generation);
   const owner = ownerTurns.get(session);
-  const staged = owner?.generation === generation && !owner.terminal ? owner : undefined;
-  if (staged) {
-    staged.terminal = true;
-    if (!staged.staged || outcome !== 'completed' || !assistantMessageId) ownerTurns.delete(session);
+  const activeOwner = owner?.generation === generation && !owner.terminal ? owner : undefined;
+  const pending = activeOwner?.staged;
+  if (activeOwner) {
+    activeOwner.terminal = true;
+    activeOwner.staged = undefined;
+    if (!pending || outcome !== 'completed' || !assistantMessageId) ownerTurns.delete(session);
   }
-  if (outcome !== 'completed' || !assistantMessageId) return;
+
+  if (outcome !== 'completed' || !assistantMessageId) {
+    if (pending) settlePlanning(pending, {
+      status: 'not_saved', reason: outcome === 'failed' ? 'turn_failed' : 'assistant_missing',
+    });
+    return;
+  }
+
   const at = Date.now();
   if (bound && source) complete(session, bound.observer, () => bindings.get(session) === bound, generation, source, assistantMessageId, at);
-  if (staged?.staged) {
-    const observer = staged.staged;
-    staged.staged = undefined;
-    complete(session, observer, () => ownerTurns.get(session) === staged, generation, staged.source, assistantMessageId, at,
-      () => { if (ownerTurns.get(session) === staged) ownerTurns.delete(session); });
+  if (activeOwner && pending) {
+    complete(session, {
+      ...pending,
+      async completed(turn, source) {
+        await pending.completed(turn, source);
+        settlePlanning(pending, { status: 'saved' });
+      },
+      reportFailure: error => settlePlanning(pending, planningFailure(error)),
+    }, () => ownerTurns.get(session) === activeOwner, generation, activeOwner.source, assistantMessageId, at,
+    () => { if (ownerTurns.get(session) === activeOwner) ownerTurns.delete(session); });
   }
 }

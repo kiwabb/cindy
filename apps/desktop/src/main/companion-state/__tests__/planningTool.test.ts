@@ -30,7 +30,7 @@ vi.mock('electron', () => ({ app: { getPath: () => f.root } }));
 vi.mock('../../authManager.js', () => ({ getDeviceId: () => 'stable-device' }));
 vi.mock('../../appSessionState.js', () => ({ activeOwnerScopeKey: () => String(f.epoch),
   getActiveAppSession: () => ({ dataOwnerId: 'owner', generation: f.epoch }),
-  isAppSessionBoundaryPending: () => false, ownerScopedUserDataPath: () => f.root }));
+  isAppSessionBoundaryPending: () => false, onAppSessionInvalidated: () => () => {}, ownerScopedUserDataPath: () => f.root }));
 vi.mock('../../companion-cloud/homes.js', () => ({ companionHomes: { snapshot: () => ({ actors: [], enabled: false, demotedBotIds: [] }) } }));
 vi.mock('../../device-link/index.js', () => ({ getSelfDeviceId: () => null }));
 vi.mock('../../device-link/broadcast-tap.js', () => ({ captureDataOwnerBroadcastScope: () => ({ ownerId: 'owner' }) }));
@@ -68,12 +68,18 @@ it('registers private owner planning, stages CRUD, and saves only on verified pr
     if (first.type !== 'text') throw Error('Expected a tool payload');
     return JSON.parse(first.text);
   };
-  const waitRevision = async (revision: number) => vi.waitFor(async () => {
+  const readDisk = async () => {
     const directory = path.join(root, 'companion-state');
     const filename = (await readdir(directory)).find(name => name.endsWith('-planning.json'));
     expect(filename).toBeDefined();
-    expect(JSON.parse(await readFile(path.join(directory, filename!), 'utf8')).revision).toBe(revision);
-  });
+    return JSON.parse(await readFile(path.join(directory, filename!), 'utf8'));
+  };
+  const waitRevision = (revision: number) => vi.waitFor(async () => {
+    expect((await readDisk()).revision).toBe(revision);
+  }, { timeout: 2500 });
+  const waitReceipt = (operationId: string, status: string) => vi.waitFor(async () => {
+    expect((await readDisk()).operations[operationId].status).toBe(status);
+  }, { timeout: 2500 });
   try {
     await reserve(1);
     expect((await call({ action: 'list' })).result).toMatchObject({ revision: 0, items: [] });
@@ -83,10 +89,15 @@ it('registers private owner planning, stages CRUD, and saves only on verified pr
     expect(f.confirm).not.toHaveBeenCalled();
     f.confirm.mockResolvedValueOnce(false);
     expect((await call({ action: 'write', expected_revision: 0, command: { action: 'put', item } })).result.status).toBe('denied');
-    expect((await call({ action: 'write', expected_revision: 0, command: { action: 'put', item } })).result.status).toBe('staged');
+    const approved = (await call({ action: 'write', expected_revision: 0, command: { action: 'put', item } })).result;
+    expect(approved).toMatchObject({ status: 'staged', operationId: expect.any(String) });
+    await waitReceipt(approved.operationId, 'pending');
     expect((await call({ action: 'list' })).result.items).toEqual([]);
     finish('completed');
     await waitRevision(1);
+    const persisted = await readDisk();
+    expect(persisted.operations[approved.operationId].status).toBe('saved');
+    expect(Object.values(persisted.items)).toMatchObject([item]);
 
     await reserve(2);
     const created = (await call({ action: 'list', kind: 'wish' })).result.items[0];
@@ -99,8 +110,11 @@ it('registers private owner planning, stages CRUD, and saves only on verified pr
 
     await reserve(3);
     expect((await call({ action: 'list' })).result.items).toMatchObject([{ id: created.id, text: 'Fixture corrected' }]);
-    expect((await call({ action: 'write', expected_revision: 2, command: { action: 'delete', id: created.id } })).result.status).toBe('staged');
+    const cancelled = (await call({ action: 'write', expected_revision: 2, command: { action: 'delete', id: created.id } })).result;
+    expect(cancelled.status).toBe('staged');
     finish('failed');
+    finish('completed');
+    await waitReceipt(cancelled.operationId, 'not_saved');
     await reserve(4);
     expect((await call({ action: 'list' })).result.items).toHaveLength(1);
     expect((await call({ action: 'write', expected_revision: 2, command: { action: 'delete', id: created.id } })).result.status).toBe('staged');
@@ -111,9 +125,11 @@ it('registers private owner planning, stages CRUD, and saves only on verified pr
     expect((await call({ action: 'list' })).result.items).toEqual([]);
     f.durable = false;
     const before = f.durableLookups;
-    expect((await call({ action: 'write', expected_revision: 3, command: { action: 'put', item } })).result.status).toBe('staged');
+    const missing = (await call({ action: 'write', expected_revision: 3, command: { action: 'put', item } })).result;
+    expect(missing.status).toBe('staged');
     finish('completed');
-    await vi.waitFor(() => expect(f.durableLookups).toBe(before + 1));
+    await waitReceipt(missing.operationId, 'not_saved');
+    expect(f.durableLookups).toBe(before + 1);
     f.durable = true;
     await reserve(6);
     expect((await call({ action: 'list' })).result).toMatchObject({ revision: 3, items: [] });

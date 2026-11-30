@@ -7423,6 +7423,7 @@ const MessageItem = memo(function MessageItem({
           toolInput={message.toolInput}
           summary={getToolSummary(message.toolName ?? '', message.toolInput)}
           toolResult={toolResult}
+          planningReceipt={message.companionPlanningReceipt}
         />
       );
     case 'tool_result':

@@ -15544,6 +15544,13 @@
       "promptSend": "Enviar",
       "promptCancel": "Cancelar"
     },
+    "companionPlanningReceipt": {
+      "pending": "Aguardando salvamento",
+      "saved": "Salvo",
+      "notSaved": "Não salvo",
+      "conflict": "O registro mudou e não foi salvo",
+      "unknown": "Não foi possível confirmar o salvamento"
+    },
     "toolResultCompacted": "A saída completa da ferramenta foi liberada (tamanho original {{size}})",
     "agentActionRow": {
       "noContent": "Nada para exibir",
