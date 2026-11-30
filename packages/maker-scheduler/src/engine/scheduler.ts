@@ -128,9 +128,16 @@ function normalizeScriptConfig(
 const PLUGIN_ENGINE_PROVIDER_PREFIX = 'acp-plugin:';
 
 function validateScheduleExecutionShape(
-  schedule: Pick<Schedule, 'agentKind' | 'executionMode' | 'scriptConfig' | 'workspaceKind' | 'workingDir' | 'useWorktree' | 'targetSessionId' | 'persistentSession' | 'prompt' | 'silentWhenIdle' | 'modelAgentKind' | 'modelAgentDeviceId' | 'agentDeviceId' | 'model' | 'providerId' | 'webhookTrigger' | 'prTrigger' | 'recurring' | 'manual'>,
+  schedule: Pick<Schedule, 'agentKind' | 'executionMode' | 'scriptConfig' | 'codexToolPolicy' | 'workspaceKind' | 'workingDir' | 'useWorktree' | 'targetSessionId' | 'persistentSession' | 'prompt' | 'silentWhenIdle' | 'modelAgentKind' | 'modelAgentDeviceId' | 'agentDeviceId' | 'model' | 'providerId' | 'webhookTrigger' | 'prTrigger' | 'recurring' | 'manual'>,
   opts: { checkAgentPrompt: boolean } = { checkAgentPrompt: true },
 ): void {
+  if (schedule.codexToolPolicy !== undefined &&
+    (schedule.codexToolPolicy !== 'shell-only' || schedule.agentKind !== 'codex' ||
+      (schedule.modelAgentKind && schedule.modelAgentKind !== 'codex') ||
+      schedule.executionMode === 'script' || schedule.scriptConfig || schedule.targetSessionId || schedule.persistentSession ||
+      schedule.modelAgentDeviceId || schedule.agentDeviceId)) {
+    throw new Error('Tool policy requires an independent local Codex schedule');
+  }
   // 一次事件就会把定时的一次性任务用完。手动任务的 recurring 不参与调度，不受此限。
   if (schedule.prTrigger && schedule.webhookTrigger) throw new Error('Choose a PR trigger or a Webhook trigger');
   if ((schedule.webhookTrigger || schedule.prTrigger) && !schedule.recurring && !schedule.manual) {
@@ -1693,6 +1700,7 @@ export class Scheduler extends EventEmitter {
       agentDeviceId: input.agentDeviceId ?? undefined,
       executionMode: input.executionMode ?? 'agent',
       scriptConfig: normalizeScriptConfig(input.scriptConfig),
+      codexToolPolicy: input.codexToolPolicy ?? undefined,
       manual,
       persistentSession: input.persistentSession ?? false,
       // A missing choice may be a reminder, even when a pre-run hook gates delivery.
@@ -1759,6 +1767,7 @@ export class Scheduler extends EventEmitter {
     const now = this.clock.now();
     const updates = { ...patch, updatedAt: now } as Partial<Schedule>;
     if (patch.prTrigger) updates.prTrigger = normalizePrTrigger(patch.prTrigger);
+    if (patch.codexToolPolicy === null) updates.codexToolPolicy = undefined;
     const expiryChanged = Object.prototype.hasOwnProperty.call(patch, 'expireAt');
     if (expiryChanged) updates.expireAt = normalizeExpireAt(patch.expireAt);
     if (Object.prototype.hasOwnProperty.call(patch, 'scriptConfig')) {
@@ -1771,6 +1780,12 @@ export class Scheduler extends EventEmitter {
     }
     const existing = await this.get(id);
     if (!existing) throw new Error(`Schedule not found: ${id}`);
+    // script_config also stores the independent agent's tool policy. Clearing
+    // an already absent script payload must not erase a saved policy.
+    if (existing.codexToolPolicy && !Object.prototype.hasOwnProperty.call(patch, 'codexToolPolicy') &&
+        Object.prototype.hasOwnProperty.call(patch, 'scriptConfig')) {
+      updates.codexToolPolicy = existing.codexToolPolicy;
+    }
     if (Object.prototype.hasOwnProperty.call(patch, 'webhookTrigger')) {
       updates.webhookTrigger = normalizeWebhookTrigger(patch.webhookTrigger, existing.webhookTrigger, this.generateId);
     }

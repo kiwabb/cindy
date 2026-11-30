@@ -685,6 +685,21 @@ describe('Scheduler', () => {
   });
 
 
+  it('keeps explicit scheduled tools across pause, reload and dispatch', async () => {
+    const input = { ...baseInput, agentKind: 'codex', codexToolPolicy: 'shell-only' } as const;
+    await expect(h.scheduler.create({ ...input, persistentSession: true })).rejects.toThrow('independent local Codex');
+    const saved = await h.scheduler.create(input);
+    await expect(h.scheduler.update(saved.id, { agentKind: 'claude-code' })).rejects.toThrow('independent local Codex');
+    expect((await h.scheduler.update(saved.id, { scriptConfig: null })).codexToolPolicy).toBe('shell-only');
+    await h.scheduler.pause(saved.id);
+    const restarted = makeHarness({ storage: h.storage, clock: h.clock });
+    await restarted.scheduler.resume(saved.id);
+    await restarted.scheduler.runNow(saved.id);
+    expect(restarted.fireCalls[0]?.schedule.codexToolPolicy).toBe('shell-only');
+    const cleared = await restarted.scheduler.update(saved.id, { codexToolPolicy: null });
+    expect(cleared.codexToolPolicy).toBeUndefined();
+  });
+
   // Plugin engines (docs/plans/acp-plugin-bridge.md, 2026-11-19): unit through Scheduler.create /
   // update. A plugin engine only runs as a new task each run on the automation host; the minimal
   // failing inputs are a bound/persistent/worktree/remote/script plugin schedule being saved, or an

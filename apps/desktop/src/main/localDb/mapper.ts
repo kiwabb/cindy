@@ -798,8 +798,18 @@ function serializeScriptConfig(config: ScriptExecutionConfig | undefined): strin
   return config ? JSON.stringify(config) : null;
 }
 
+// The existing execution-config column stores one kind at a time. Old script
+// rows keep their original shape and ordinary agent rows still store NULL.
+const SHELL_ONLY_EXECUTION_CONFIG = '{"agentToolPolicy":"shell-only"}';
+
+function readCodexToolPolicy(raw: string | null): Schedule['codexToolPolicy'] {
+  if (raw === SHELL_ONLY_EXECUTION_CONFIG) return 'shell-only';
+  return undefined;
+}
+
 /** Schedule 行 → 内存对象。`notify` 由两列合成。 */
 export function scheduleToCamel(row: ScheduleRow): Schedule {
+  const codexToolPolicy = readCodexToolPolicy(row.scriptConfig);
   return {
     id: row.id,
     name: row.name,
@@ -808,6 +818,7 @@ export function scheduleToCamel(row: ScheduleRow): Schedule {
     jobConfig: row.jobConfig ?? undefined,
     executionMode: row.executionMode === 'script' ? 'script' : 'agent',
     scriptConfig: parseScriptConfig(row.scriptConfig),
+    ...(codexToolPolicy ? { codexToolPolicy } : {}),
     ...(row.prTrigger ? { prTrigger: parsePrTrigger(row.prTrigger) } : {}),
     webhookTrigger: parseWebhookTrigger(row.webhookTrigger),
     source: row.source === 'project' ? 'project' : row.source === 'bot' ? 'bot' : 'user',
@@ -870,7 +881,7 @@ export function scheduleCreateToRow(s: Schedule): ScheduleInsert {
     jobType: s.jobType ?? 'prompt',
     jobConfig: s.jobConfig ?? null,
     executionMode: s.executionMode ?? 'agent',
-    scriptConfig: serializeScriptConfig(s.scriptConfig),
+    scriptConfig: s.codexToolPolicy ? SHELL_ONLY_EXECUTION_CONFIG : serializeScriptConfig(s.scriptConfig),
     prTrigger: s.prTrigger === undefined ? null : JSON.stringify(s.prTrigger),
     webhookTrigger: s.webhookTrigger ? JSON.stringify(s.webhookTrigger) : null,
     source: s.source ?? 'user',
@@ -931,7 +942,9 @@ export function schedulePatchToRow(patch: Partial<Schedule>): Partial<ScheduleIn
   if (hasKey(patch, 'jobType')) out.jobType = patch.jobType ?? 'prompt';
   if (hasKey(patch, 'jobConfig')) out.jobConfig = patch.jobConfig ?? null;
   if (hasKey(patch, 'executionMode')) out.executionMode = patch.executionMode ?? 'agent';
-  if (hasKey(patch, 'scriptConfig')) out.scriptConfig = serializeScriptConfig(patch.scriptConfig);
+  if (hasKey(patch, 'codexToolPolicy') || hasKey(patch, 'scriptConfig')) {
+    out.scriptConfig = patch.codexToolPolicy ? SHELL_ONLY_EXECUTION_CONFIG : serializeScriptConfig(patch.scriptConfig);
+  }
   if (hasKey(patch, 'prTrigger')) out.prTrigger = patch.prTrigger === undefined ? null : JSON.stringify(patch.prTrigger);
   if (hasKey(patch, 'webhookTrigger')) out.webhookTrigger = patch.webhookTrigger ? JSON.stringify(patch.webhookTrigger) : null;
   if (hasKey(patch, 'source')) out.source = patch.source ?? 'user';

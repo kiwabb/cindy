@@ -434,3 +434,13 @@ describe('scheduleRunPatchToRow', () => {
     expect(scheduleRunPatchToRow({})).toEqual({});
   });
 });
+
+
+it('round trips the scheduled Codex tool policy and preserves legacy defaults', () => {
+  expect(scheduleToCamel(baseRow()).codexToolPolicy).toBeUndefined();
+  const input = baseSchedule({ codexToolPolicy: 'shell-only' });
+  const stored = scheduleCreateToRow(input).scriptConfig!;
+  expect(scheduleToCamel(baseRow({ scriptConfig: stored })).codexToolPolicy).toBe('shell-only');
+  expect(schedulePatchToRow({ name: 'new name' })).not.toHaveProperty('scriptConfig');
+  expect(schedulePatchToRow({ codexToolPolicy: undefined })).toEqual({ scriptConfig: null });
+});

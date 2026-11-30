@@ -1831,6 +1831,10 @@ export class MakerScheduleRunner implements ScheduleRunner {
       ? { workspaceKind: 'dialogue' as const, projectDir: null }
       : await projectForScheduledTask(schedule, this.deps.projectForNewTask);
     throwIfFireAborted(ctx.signal, 'session creation');
+    if (schedule.codexToolPolicy !== undefined &&
+      (schedule.codexToolPolicy !== 'shell-only' || isHeartbeat || effectiveAgentKind !== 'codex' || agentDeviceId)) {
+      throw new Error('Tool policy requires an independent local Codex schedule');
+    }
     const createSessionOpts = {
       ...membership,
       id: sessionId,
@@ -1851,7 +1855,10 @@ export class MakerScheduleRunner implements ScheduleRunner {
       resumeSessionId,
       // Explicit null means Cindy's default route for Pi.
       providerId: createProviderId,
-      vendorOptions: { source: 'scheduler' as const },
+      vendorOptions: {
+        source: 'scheduler' as const,
+        ...(schedule.codexToolPolicy === 'shell-only' ? { scheduledShellOnly: true } : {}),
+      },
     };
     let session: Awaited<ReturnType<Maker['createSession']>>;
     try {
