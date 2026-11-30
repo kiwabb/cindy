@@ -10947,6 +10947,8 @@
     "documents": {
       "title": "Companion documents",
       "hint": "Search approved Markdown and plain-text snapshots by keyword on this computer. Document text stays local.",
+      "review": "Review the exact text that will be saved on this computer.",
+      "reviewExpired": "The preview expired. Choose the file again.",
       "import": "Import .md or .txt",
       "rebuild": "Rebuild search",
       "loading": "Working…",

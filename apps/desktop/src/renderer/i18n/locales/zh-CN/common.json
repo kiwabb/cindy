@@ -10899,6 +10899,8 @@
     "documents": {
       "title": "伙伴资料",
       "hint": "在这台电脑上按关键词检索已批准的 Markdown 或纯文本快照。资料正文留在本机。",
+      "review": "请核对将保存到本机的这份正文。",
+      "reviewExpired": "预览已过期，请重新选择文件。",
       "import": "导入 .md 或 .txt",
       "rebuild": "重建检索",
       "loading": "正在处理…",

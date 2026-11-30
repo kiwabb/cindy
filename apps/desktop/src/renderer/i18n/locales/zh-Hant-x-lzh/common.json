@@ -10899,6 +10899,8 @@
     "documents": {
       "title": "夥伴文檄",
       "hint": "以辭檢此機所准 Markdown 或素文之副本，原文留於本機。",
+      "review": "請審將存於此機之原文。",
+      "reviewExpired": "預覽逾期，請復擇原件。",
       "import": "納入 .md 或 .txt",
       "rebuild": "重建檢索",
       "loading": "辦理中…",

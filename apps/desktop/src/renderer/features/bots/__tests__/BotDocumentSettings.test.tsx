@@ -29,6 +29,7 @@ function api() {
   const ports = {
     list: vi.fn<CompanionDocumentBridge['list']>().mockResolvedValue([]),
     import: vi.fn<CompanionDocumentBridge['import']>(),
+    finishImport: vi.fn<CompanionDocumentBridge['finishImport']>(),
     search: vi.fn<CompanionDocumentBridge['search']>().mockResolvedValue(found),
     open: vi.fn<CompanionDocumentBridge['open']>().mockResolvedValue({ ...hit, text: 'title\nkeyword\nend' }),
     delete: vi.fn<CompanionDocumentBridge['delete']>().mockResolvedValue(true),
@@ -48,7 +49,8 @@ afterEach(cleanup);
 
 it('drives import, same-document replacement, search, approved source, delete confirmation, and rebuild', async () => {
   const ports = api();
-  ports.import.mockResolvedValueOnce({ status: 'imported', document })
+  ports.import.mockResolvedValue({ status: 'review', reviewId: 'preview-id', filename: document.filename, text: 'previewed bytes' });
+  ports.finishImport.mockResolvedValueOnce({ status: 'imported', document })
     .mockResolvedValueOnce({ status: 'imported', document: { ...document, version: 2 } });
   ports.list.mockResolvedValueOnce([]).mockResolvedValueOnce([document])
     .mockResolvedValueOnce([{ ...document, version: 2 }]).mockResolvedValue([]);
@@ -65,6 +67,9 @@ it('drives import, same-document replacement, search, approved source, delete co
   fireEvent.click(screen.getByRole('button', { name: `${label('replaceNamed')} note.md` }));
   await screen.findByText(`${label('version')} 2`);
   expect(ports.import).toHaveBeenNthCalledWith(2, { botId: 'one', replace: { documentId: document.documentId, version: 1 } });
+  expect(ports.finishImport).toHaveBeenCalledTimes(2);
+  expect(ports.finishImport).toHaveBeenCalledWith({ botId: 'one', reviewId: 'preview-id', approved: true });
+  confirm.mockClear();
 
   const keywords = screen.getByRole('textbox', { name: label('query') });
   fireEvent.change(keywords, { target: { value: 'keyword' } });
@@ -180,4 +185,24 @@ it('rechecks access on window focus and contains a later list failure', async ()
   expect(screen.queryByText('note.md')).toBeNull();
   expect(screen.queryByText('hidden path')).toBeNull();
   expect(screen.queryByText(label('empty'))).toBeNull();
+});
+
+it('does not approve a selected snapshot until the owner confirms the displayed text', async () => {
+  const ports = api();
+  ports.import.mockResolvedValue({ status: 'review', reviewId: 'preview-id', filename: 'fixture.txt', text: '<private preview>' });
+  ports.finishImport.mockResolvedValue({ status: 'canceled' });
+  confirm.mockImplementationOnce(() => new Promise<boolean>(resolve => { finish = resolve; }));
+  let finish!: (accepted: boolean) => void;
+  render(<BotDocumentSettings botId="one" assertCurrent={current} />);
+  await screen.findByText(label('empty'));
+  fireEvent.click(button('import'));
+  await waitFor(() => expect(confirm).toHaveBeenCalledOnce());
+  const confirmation = confirm.mock.calls[0]![0];
+  const preview = render(confirmation.content);
+  expect(screen.getByText('<private preview>')).toBeTruthy();
+  expect(ports.finishImport).not.toHaveBeenCalled();
+  preview.unmount();
+  await act(async () => finish(false));
+  expect(ports.finishImport).toHaveBeenCalledWith({ botId: 'one', reviewId: 'preview-id', approved: false });
+  expect(ports.list).toHaveBeenCalledTimes(1);
 });

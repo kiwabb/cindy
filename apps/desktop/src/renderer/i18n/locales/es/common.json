@@ -11026,6 +11026,8 @@
     "documents": {
       "title": "Documentos del compañero",
       "hint": "Busca por palabras clave en copias aprobadas de Markdown o texto sin formato en este equipo. El contenido se guarda localmente.",
+      "review": "Revisa el texto exacto que se guardará en este equipo.",
+      "reviewExpired": "La vista previa ha caducado. Vuelve a elegir el archivo.",
       "import": "Importar .md o .txt",
       "rebuild": "Reconstruir la búsqueda",
       "loading": "Procesando…",

@@ -43,8 +43,17 @@ export class CompanionMemoryRuntime {
     const entry = this.selections.get(sessionId);
     const active = this.bindings.get(sessionId);
     if (!entry || !active || entry.selection.ownerId !== ownerId || entry.selection.botId !== botId) return;
-    active.assertCurrent();
-    return { authorizationEpoch: active.authorizationEpoch, assertCurrent: active.assertCurrent };
+    const isLocal = () => {
+      const session = this.deps.session(sessionId);
+      return !!session && !session.remoteHostId && !session.agentDeviceId && !entry.selection.route.agentDeviceId;
+    };
+    if (!isLocal()) return;
+    const assertCurrent = () => {
+      active.assertCurrent();
+      if (!isLocal()) throw Error('COMPANION_DOCUMENT_LOCAL_BINDING_REQUIRED');
+    };
+    assertCurrent();
+    return { authorizationEpoch: active.authorizationEpoch, assertCurrent };
   }
   ensure(sessionId: string): Promise<void> {
     if (!this.selections.has(sessionId)) return Promise.resolve();

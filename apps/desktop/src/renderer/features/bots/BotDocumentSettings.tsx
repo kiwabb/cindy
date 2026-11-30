@@ -123,9 +123,31 @@ function ScopedDocuments({ botId, assertCurrent }: Props) {
   function importDocument(previous?: CompanionDocumentSummary) {
     void run(async action => {
       const replace = previous && { documentId: previous.documentId, version: previous.version };
-      const result = await action.api.import(replace ? { botId, replace } : { botId });
+      const review = await action.api.import(replace ? { botId, replace } : { botId });
+      if (review.status === 'canceled') return;
+
+      let approved = false;
+      try {
+        action.check();
+        approved = await confirm({
+          title: review.filename,
+          description: t('bots.documents.review'),
+          content: <pre className="max-h-72 overflow-auto whitespace-pre-wrap break-words text-start text-12">{review.text}</pre>,
+          confirmText: t(previous ? 'bots.documents.replace' : 'bots.documents.import'),
+          contentSelectable: true,
+        }, action.signal);
+        action.check();
+      } catch (error) {
+        await action.api.finishImport({ botId, reviewId: review.reviewId, approved: false }).catch(() => {});
+        throw error;
+      }
+      const result = await action.api.finishImport({ botId, reviewId: review.reviewId, approved });
       action.check();
-      if (result.status === 'canceled') return;
+      if (!approved || result.status === 'canceled') return;
+      if (result.status === 'review-expired') {
+        setFeedback({ key: 'reviewExpired', error: true });
+        return;
+      }
       await refreshAfterChange(action, { key: result.status === 'stale' ? 'stale' : previous ? 'replaced' : 'imported' });
     });
   }

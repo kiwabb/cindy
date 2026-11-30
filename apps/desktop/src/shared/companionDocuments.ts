@@ -32,11 +32,16 @@ export interface CompanionDocumentSearch {
 }
 
 export type CompanionDocumentImport =
-  | { status: 'canceled' | 'stale' }
+  | { status: 'canceled' | 'stale' | 'review-expired' }
   | { status: 'imported'; document: CompanionDocumentSummary };
 
+export type CompanionDocumentReview =
+  | { status: 'canceled' }
+  | { status: 'review'; reviewId: string; filename: string; text: string };
+
 export interface CompanionDocumentBridge {
-  import(request: { botId: string; replace?: CompanionDocumentRevision }): Promise<CompanionDocumentImport>;
+  import(request: { botId: string; replace?: CompanionDocumentRevision }): Promise<CompanionDocumentReview>;
+  finishImport(request: { botId: string; reviewId: string; approved: boolean }): Promise<CompanionDocumentImport>;
   list(request: { botId: string }): Promise<CompanionDocumentSummary[]>;
   search(request: { botId: string; query: string; limit?: number }): Promise<CompanionDocumentSearch>;
   /** Returns the full approved snapshot; location highlights the cited passage in that text. */
@@ -47,6 +52,7 @@ export interface CompanionDocumentBridge {
 
 export const COMPANION_DOCUMENT_CHANNELS = {
   import: 'local-db:bots:documents:import',
+  finishImport: 'local-db:bots:documents:finish-import',
   list: 'local-db:bots:documents:list',
   search: 'local-db:bots:documents:search',
   open: 'local-db:bots:documents:open',

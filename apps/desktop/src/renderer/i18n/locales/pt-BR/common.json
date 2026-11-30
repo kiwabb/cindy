@@ -11026,6 +11026,8 @@
     "documents": {
       "title": "Documentos do companheiro",
       "hint": "Pesquise por palavras-chave em cópias aprovadas de Markdown ou texto simples neste computador. O conteúdo fica armazenado localmente.",
+      "review": "Revise o texto exato que será salvo neste computador.",
+      "reviewExpired": "A prévia expirou. Escolha o arquivo novamente.",
       "import": "Importar .md ou .txt",
       "rebuild": "Reconstruir a busca",
       "loading": "Processando…",

@@ -10899,6 +10899,8 @@
     "documents": {
       "title": "夥伴資料",
       "hint": "在此電腦上依關鍵字搜尋已核准的 Markdown 或純文字快照。資料內文留在本機。",
+      "review": "請確認將儲存到本機的這份內文。",
+      "reviewExpired": "預覽已過期，請重新選擇檔案。",
       "import": "匯入 .md 或 .txt",
       "rebuild": "重建搜尋",
       "loading": "處理中…",

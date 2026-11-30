@@ -10947,6 +10947,8 @@
     "documents": {
       "title": "Dokumente des Begleiters",
       "hint": "Freigegebene Kopien im Markdown- oder Textformat lassen sich auf diesem Computer nach Stichwörtern durchsuchen. Die Inhalte bleiben lokal.",
+      "review": "Prüfe den genauen Text, der auf diesem Computer gespeichert wird.",
+      "reviewExpired": "Die Vorschau ist abgelaufen. Wähle die Datei erneut aus.",
       "import": ".md oder .txt importieren",
       "rebuild": "Suche neu aufbauen",
       "loading": "Wird bearbeitet …",

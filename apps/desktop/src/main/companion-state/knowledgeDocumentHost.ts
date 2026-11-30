@@ -1,16 +1,36 @@
+import { realpath } from 'node:fs/promises';
 import path from 'node:path';
 import { z } from 'zod';
 import type { CompanionDocumentBridge, CompanionDocumentCitation, CompanionDocumentImport } from '../../shared/companionDocuments.js';
+import { readBoundedFileNoFollow } from '../utils/readBoundedFile.js';
 import { throwIpcError } from '../utils/ipcValidate.js';
 import { isSupportedDocumentText } from './knowledgeDocuments.js';
 import { createCompanionDocumentStore } from './knowledgeDocumentStore.js';
 
 export const MAX_COMPANION_DOCUMENT_BYTES = 512 * 1024;
 
+export async function readSelectedDocument(selectedPath: string) {
+  const selected = path.normalize(selectedPath);
+  const canonical = await realpath(selected);
+  if (path.relative(selected, canonical) !== '') return null;
+  const bytes = await readBoundedFileNoFollow(selected, MAX_COMPANION_DOCUMENT_BYTES, {
+    containWithin: path.dirname(canonical), nonBlocking: true, rejectHardLinks: true, verifyContentStability: true,
+  });
+  return path.relative(selected, await realpath(selected)) === '' ? bytes : null;
+}
+
+export interface PreparedDocumentImport {
+  botId: string;
+  preview: Readonly<{ filename: string; text: string }>;
+  assertCurrent(): void;
+  publish(): Promise<CompanionDocumentImport>;
+}
+
 const target = { botId: z.string().regex(/^[a-zA-Z0-9_-]{1,128}$/) };
 const revision = { documentId: z.uuid(), version: z.number().int().positive().max(Number.MAX_SAFE_INTEGER) };
 const schemas = {
   import: z.strictObject({ ...target, replace: z.strictObject(revision).optional() }),
+  finishImport: z.strictObject({ ...target, reviewId: z.uuid(), approved: z.boolean() }),
   list: z.strictObject(target),
   search: z.strictObject({ ...target, query: z.string().trim().min(1).max(512), limit: z.number().int().min(1).max(20).optional() }),
   open: z.strictObject({ ...target, citation: z.strictObject({ ...revision, kind: z.literal('companion-document'),
@@ -27,6 +47,10 @@ function parse<T>(schema: z.ZodType<T>, raw: unknown): T {
   return result.data;
 }
 
+export function parseDocumentReview(raw: unknown) {
+  return parse(schemas.finishImport, raw);
+}
+
 function publicCitation({ kind, documentId, version, publicationId, chunkIndex }: CompanionDocumentCitation) {
   return { kind, documentId, version, publicationId, chunkIndex };
 }
@@ -35,8 +59,8 @@ function publicCitation({ kind, documentId, version, publicationId, chunkIndex }
 export function createCompanionDocumentHost(deps: {
   resolve(botId: string): Promise<Owner>;
   read(selectedPath: string): Promise<Uint8Array | null>;
-}): Omit<{ [K in keyof CompanionDocumentBridge]: (raw: unknown) => ReturnType<CompanionDocumentBridge[K]> }, 'import'> & {
-  import(raw: unknown, choose: () => Promise<string | null>): Promise<CompanionDocumentImport>;
+}): Omit<{ [K in keyof CompanionDocumentBridge]: (raw: unknown) => ReturnType<CompanionDocumentBridge[K]> }, 'import' | 'finishImport'> & {
+  prepareImport(raw: unknown, choose: () => Promise<string | null>): Promise<PreparedDocumentImport | undefined>;
 } {
   async function access(botId: string) {
     const owner = await deps.resolve(botId);
@@ -46,12 +70,12 @@ export function createCompanionDocumentHost(deps: {
   }
 
   return {
-    async import(raw, choose) {
+    async prepareImport(raw, choose) {
       const request = parse(schemas.import, raw);
       const { owner, scope, store } = await access(request.botId);
       const selected = await choose();
       owner.assertCurrent();
-      if (selected === null) return { status: 'canceled' };
+      if (selected === null) return;
       await owner.assertAuthorized();
       owner.assertCurrent();
       const filename = path.basename(selected);
@@ -67,9 +91,15 @@ export function createCompanionDocumentHost(deps: {
       if (text.includes('\0')) throwIpcError('INVALID_PARAMS', 'The selected document must be plain text');
       await owner.assertAuthorized();
       owner.assertCurrent();
-      const document = await store.importApproved(scope, { filename, text }, request.replace);
-      owner.assertCurrent();
-      return document ? { status: 'imported', document } : { status: 'stale' };
+      const preview = Object.freeze({ filename, text });
+      return { botId: scope.botId, preview, assertCurrent: owner.assertCurrent, async publish() {
+        await owner.assertAuthorized();
+        owner.assertCurrent();
+        // Publish the approved in-memory snapshot, never reopen its former path.
+        const document = await store.importApproved(scope, preview, request.replace);
+        owner.assertCurrent();
+        return document ? { status: 'imported', document } : { status: 'stale' };
+      } };
     },
     async list(raw) {
       const { botId } = parse(schemas.list, raw);

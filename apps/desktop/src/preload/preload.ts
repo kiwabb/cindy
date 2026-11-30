@@ -6425,6 +6425,7 @@ contextBridge.exposeInMainWorld('electronAPI', {
       get: (botId: string): Promise<unknown> => ipcRenderer.invoke('local-db:bots:get', botId),
       companionDocuments: {
         import: request => ipcRenderer.invoke(COMPANION_DOCUMENT_CHANNELS.import, request),
+        finishImport: request => ipcRenderer.invoke(COMPANION_DOCUMENT_CHANNELS.finishImport, request),
         list: request => ipcRenderer.invoke(COMPANION_DOCUMENT_CHANNELS.list, request),
         search: request => ipcRenderer.invoke(COMPANION_DOCUMENT_CHANNELS.search, request),
         open: request => ipcRenderer.invoke(COMPANION_DOCUMENT_CHANNELS.open, request),

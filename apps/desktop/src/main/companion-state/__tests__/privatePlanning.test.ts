@@ -2,7 +2,7 @@ import { execFile } from 'node:child_process';
 import { once } from 'node:events';
 import { createInterface } from 'node:readline';
 import { readdirSync } from 'node:fs';
-import { mkdtemp, readdir, readFile, realpath, rm, writeFile } from 'node:fs/promises';
+import { mkdtemp, readdir, readFile, realpath, rename, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -14,7 +14,7 @@ import { companionAffectEventId, projectCompanionAffect, type CompanionAffectEve
 import { bindCompanionStateTurns, finishCompanionStateTurn, withCompanionStateTurn } from '../nativeTurns.js';
 import type { Binding, CompletedTurn } from '../types.js';
 import { createScopedStateFile } from '../store.js';
-import { createCompanionDocumentHost, MAX_COMPANION_DOCUMENT_BYTES } from '../knowledgeDocumentHost.js';
+import { createCompanionDocumentHost, MAX_COMPANION_DOCUMENT_BYTES, readSelectedDocument } from '../knowledgeDocumentHost.js';
 import { createCompanionDocumentStore } from '../knowledgeDocumentStore.js';
 import type { Deleted, LateResult, Reserved, Updated } from './fixtures/knowledgeDocumentProcess.js';
 import { prepareOriginalCompanionDraft, type OriginalOutreachReceipt } from '../../scheduler-host/companionOriginalDraft.js';
@@ -713,7 +713,12 @@ describe('companion document host', () => {
     });
     const choose = vi.fn<() => Promise<string | null>>().mockResolvedValue(path.join(root, 'note.md'));
     const read = vi.fn<(file: string) => Promise<Uint8Array | null>>().mockResolvedValue(Buffer.from('开头\nalpha beta'));
-    return { host: createCompanionDocumentHost({ resolve, read }), choose, read, resolve, assertCurrent, assertAuthorized };
+    const hosted = createCompanionDocumentHost({ resolve, read });
+    const host = { ...hosted, async import(request: unknown, picker: () => Promise<string | null>) {
+      const review = await hosted.prepareImport(request, picker);
+      return review ? review.publish() : { status: 'canceled' as const };
+    } };
+    return { host, choose, read, resolve, assertCurrent, assertAuthorized };
   }
 
   it('imports a selected snapshot, replaces by version, invalidates old citations, then deletes and rebuilds', () => fixture(async root => {
@@ -778,7 +783,7 @@ describe('companion document host', () => {
   it('does not make staged text visible if the canonical grant expires before rename', () => fixture(async root => {
     const { host, choose, assertAuthorized } = documentHost(root);
     const failures = vi.fn();
-    assertAuthorized.mockResolvedValueOnce(undefined).mockResolvedValueOnce(undefined)
+    assertAuthorized.mockResolvedValueOnce(undefined).mockResolvedValueOnce(undefined).mockResolvedValueOnce(undefined)
       .mockImplementationOnce(async () => {
         const files = await readdir(path.join(root, 'companion-state'));
         expect(files.some(file => file.endsWith('.tmp'))).toBe(true);
@@ -800,5 +805,23 @@ describe('companion document host', () => {
     await expect(host.import({ botId: 'bot' }, choose)).rejects.toThrow('COMPANION_STATE_FULL');
     expect(await host.list({ botId: 'bot' })).toEqual(before);
     expect(new Set(before.map(document => document.documentId)).size).toBe(3);
+  }));
+
+  it('shows the real same-name replacement snapshot and saves precisely the previewed bytes', () => fixture(async root => {
+    const { resolve, assertAuthorized } = documentHost(root);
+    const host = createCompanionDocumentHost({ resolve, read: readSelectedDocument });
+    const chosen = path.join(root, 'note.md');
+    const incoming = path.join(root, 'replacement.md');
+    await writeFile(chosen, 'selection-original');
+    await writeFile(incoming, 'review-approved');
+    assertAuthorized.mockImplementationOnce(async () => { await rename(incoming, chosen); });
+    const prepared = await host.prepareImport({ botId: 'bot' }, async () => chosen);
+    if (!prepared) throw Error('expected a preview');
+    expect(prepared.preview).toEqual({ filename: 'note.md', text: 'review-approved' });
+    expect(await readdir(root)).toEqual(['note.md']);
+    await writeFile(chosen, 'after-preview');
+    await prepared.publish();
+    expect((await host.search({ botId: 'bot', query: 'approved' })).hits).toHaveLength(1);
+    expect((await host.search({ botId: 'bot', query: 'after' })).hits).toHaveLength(0);
   }));
 });

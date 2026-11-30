@@ -17,7 +17,7 @@ function fixture(projectMode = true, workDir = path.join(fixtureRoot, 'bots', 'b
   const store = vi.fn(async () => ({ createFactMemory, getStorageIdentity: () => ({}) })); const refresh = vi.fn(async () => {});
   const runtime = new CompanionMemoryRuntime({ owner: () => owner, session: () => session, readBot: async () => ({ canonicalSessionId, deleting: false, projectMode }), store: store as any, state, provider: () => provider, analysis: () => ({} as any), refresh, reportFailure: vi.fn() });
   const selection = { ownerId: owner.id, botId: 'bot-fixture', sessionId: session.id, route: { providerId: 'provider-fixture', model: session.model, protocol: 'openai-responses' as const, baseUrl: 'http://127.0.0.1:1/v1' } };
-  return { runtime, selection, store, createFactMemory, queues, statuses, refresh, capability: (value:boolean) => { session.supportsHostTurnContext=value; }, moveToPi: () => { session = { ...session, agentKind: 'pi', model: 'fixture-pi', instanceId: 'pi-instance' }; provider = 'pi-chat-provider'; }, changeProvider: () => { provider = 'foreign-provider'; }, changeOwner: () => { owner = { ...owner, epoch: 'epoch2' }; }, replace: () => { session = { ...session, instanceId: 'instance2' }; } };
+  return { runtime, selection, store, createFactMemory, queues, statuses, refresh, useOpenAI: () => { provider = 'openai'; }, setDevice: (id: string) => { session.agentDeviceId = id; }, capability: (value:boolean) => { session.supportsHostTurnContext=value; }, moveToPi: () => { session = { ...session, agentKind: 'pi', model: 'fixture-pi', instanceId: 'pi-instance' }; provider = 'pi-chat-provider'; }, changeProvider: () => { provider = 'foreign-provider'; }, changeOwner: () => { owner = { ...owner, epoch: 'epoch2' }; }, replace: () => { session = { ...session, instanceId: 'instance2' }; } };
 }
 it('disabled sends do no IO; close disposes and explicit selection rebinds a new Session', async () => {
   const f = fixture(); await f.runtime.ensure(f.selection.sessionId); expect(f.store).not.toHaveBeenCalled();
@@ -127,5 +127,26 @@ it('documents require the exact active private owner and bot and lose access on 
   expect(newGrant.authorizationEpoch).not.toBe(oldGrant.authorizationEpoch);
   f.changeOwner();
   expect(() => newGrant.assertCurrent()).toThrow('STALE');
+  f.runtime.dispose();
+});
+
+it('keeps a valid remote Codex private memory binding but denies document access', async () => {
+  const f = fixture();
+  const { ownerId, botId, sessionId } = f.selection;
+  f.useOpenAI();
+  const device = 'a'.repeat(64);
+  const localRoute = { providerId: 'openai', model: f.selection.route.model, protocol: 'cindy-subscription' as const };
+  await f.runtime.activate({ ...f.selection, route: localRoute });
+  const local = f.runtime.captureDocumentAuthorization(ownerId, botId, sessionId)!;
+  f.setDevice(device);
+  expect(() => local.assertCurrent()).toThrow('STALE');
+  f.runtime.deactivate(sessionId);
+  await f.runtime.activate({
+    ...f.selection,
+    route: { ...localRoute, agentDeviceId: device },
+  });
+  expect(f.runtime.hasSelection(sessionId)).toBe(true);
+  expect(f.queues).toHaveLength(2);
+  expect(f.runtime.captureDocumentAuthorization(ownerId, botId, sessionId)).toBeUndefined();
   f.runtime.dispose();
 });

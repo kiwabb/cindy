@@ -11026,6 +11026,8 @@
     "documents": {
       "title": "Documents du compagnon",
       "hint": "Recherchez par mot-clé dans les copies approuvées de fichiers Markdown ou texte sur cet ordinateur. Le contenu reste local.",
+      "review": "Vérifiez le texte exact qui sera enregistré sur cet ordinateur.",
+      "reviewExpired": "L’aperçu a expiré. Choisissez à nouveau le fichier.",
       "import": "Importer un fichier .md ou .txt",
       "rebuild": "Reconstruire la recherche",
       "loading": "Traitement en cours…",
