@@ -66,6 +66,12 @@ it('uses only an issued owner operation, recovers the original tool row and neve
     expect(await bindPlanningResult(owner, link)).toBeUndefined();
     fixture.use = use;
     expect(await bindPlanningResult(owner, { ...link, generation: 2 })).toBeUndefined();
+    expect(await bindPlanningResult(owner, { ...link, instanceId: 'new-instance' })).toBeUndefined();
+    // Replaying the genuine operation ID in another user's result must not
+    // associate a receipt with this tool row during history recovery.
+    fixture.result = { ...result, agentMeta: JSON.stringify({ replyToClientId: 'other-user-message' }) };
+    expect(await displayClaim()).not.toHaveProperty('companionPlanningReceipt');
+    fixture.result = result;
     // Reload in the gap between committed outcome and any live binding/broadcast.
     expect((await display())[0].agentMeta).toMatchObject({ companionPlanningReceipt: 'conflict', companionMedia });
     expect(await bindPlanningResult(owner, link)).toBe('use-client');
