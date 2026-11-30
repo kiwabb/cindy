@@ -1931,12 +1931,15 @@ export function createMakerSendTransaction(deps: MakerSendTransactionDeps): Make
           }
         }
         const augmentMemory = (options: SessionSendOptions) => memoryTurn ? memoryTurn.augment(options) : options;
-        const factSource = memoryTurn?.userSource
+        const companionTurnSource = memoryTurn?.userSource
           ? { logicalTurnId: memoryTurn.logicalRequestId, userMessageId: memoryTurn.userSource.messageId,
               userText: memoryTurn.userSource.text, origin: 'user' as const }
-          : nativeFactUserSource && !assertDegradedMemoryCurrent
+          : nativeFactUserSource
             ? { logicalTurnId: nativeFactUserSource.messageId, userMessageId: nativeFactUserSource.messageId,
                 userText: nativeFactUserSource.text, origin: 'user' as const } : undefined;
+        // Optional recall failure suspends fact extraction for this turn. The
+        // original owner input still supports independently authorized observers.
+        const factSource = assertDegradedMemoryCurrent ? undefined : companionTurnSource;
         const beforeProviderStart = deps.beforeProviderStart
           ? async () => {
               so.signal?.throwIfAborted();
@@ -1948,7 +1951,7 @@ export function createMakerSendTransaction(deps: MakerSendTransactionDeps): Make
             }
           : assertAppCurrent;
         // Cross-task mail uses the session binding; question answers carry their own scoped route.
-        const sendResult = await withCompanionStateTurn(sess, factSource, companionReserved => withNativeFactMemoryTurn(sess, factSource, factReserved => withChannelTurnSource(sess.id, channelTurnSourceFor(
+        const sendResult = await withCompanionStateTurn(sess, companionTurnSource, companionReserved => withNativeFactMemoryTurn(sess, factSource, factReserved => withChannelTurnSource(sess.id, channelTurnSourceFor(
           persistUserMessage?.origin,
           persistUserMessage?.botTaskCoordination !== undefined,
         ), () => withTelegramQuestionPolicy(so[TELEGRAM_QUESTION_ORIGIN], sess, questionOptions => sess.send(outgoing as never, augmentMemory({

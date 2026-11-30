@@ -2,6 +2,14 @@ import { createChannelTurnObserver, onChannelTurn } from '../channelTurnSignal';
 import { withSharedSessionResumeRecovery, type SharedSessionResumeRecoveryDeps } from '../sharedSessionResumeRecovery.js';
 import { createAgentHandoffPendingRegistry } from '../agentHandoff.js';
 import * as nativeMemoryTurn from '../nativeMemoryTurn.js';
+import { bindNativeFactMemory } from '../nativeFactMemory.js';
+import {
+  assertCompanionCompletion,
+  bindCompanionStateTurns,
+  captureCompanionOwnerTurn,
+  finishCompanionStateTurn,
+  type CompanionTurnObserver,
+} from '../../companion-state/nativeTurns.js';
 import { MEMORY_RECOVERY } from '../memoryRecovery.js';
 import { ROUTINE_TRIGGER_DATA_LEAD } from '../../../shared/botAutonomy.js';
 import {
@@ -79,7 +87,9 @@ it('only sends an optional-memory fallback while its scope is still current', as
   const assertCurrent = vi.fn();
   const prepare = vi.fn(async () => ({ kind: 'unavailable' as const, assertCurrent }));
   const lookup = vi.spyOn(nativeMemoryTurn, 'getNativeMemoryTurnPreparation').mockReturnValue(prepare);
+  let generation = 0;
   vi.mocked(session.send).mockImplementation(async (_message, options) => {
+    options?.onTurnReserved?.(++generation);
     options?.onDispatching?.();
     return { accepted: true };
   });
@@ -96,13 +106,80 @@ it('only sends an optional-memory fallback while its scope is still current', as
     expect(prepare).toHaveBeenCalledTimes(1);
     expect(assertCurrent).toHaveBeenCalledOnce();
     expect(vi.mocked(session.send).mock.calls[0][1]?.[HOST_TURN_CONTEXT]).toBeUndefined();
+    finishCompanionStateTurn(session, 1, 'completed', 'first-assistant');
     assertCurrent.mockImplementationOnce(() => { throw Error('fixture owner changed'); });
     await expect(send('stale')).rejects.toThrow('fixture owner changed');
+    expect(captureCompanionOwnerTurn(session, 2)).toBeUndefined();
     vi.mocked(session.send).mockClear();
     lookup.mockReturnValue(undefined);
     await expect(send('forged', {})).rejects.toThrow('MEMORY_RECOVERY_UNTRUSTED');
     expect(session.send).not.toHaveBeenCalled();
   } finally {
+    lookup.mockRestore();
+  }
+});
+
+// Unit at the real send boundary. Separate observer tests cover completion
+// with recall available; an unavailable optional snapshot used to remove the
+// trusted turn even for an explicitly staged plan and a bound affect observer.
+it.each(['completed', 'failed'] as const)('preserves the companion turn on optional recall failure (%s)', async outcome => {
+  const { deps, session } = createDeps();
+  const assertCurrent = vi.fn();
+  const lookup = vi.spyOn(nativeMemoryTurn, 'getNativeMemoryTurnPreparation')
+    .mockReturnValue(async () => ({ kind: 'unavailable', assertCurrent }));
+  const binding = {
+    ownerId: 'fixture-owner', ownerEpoch: 'fixture-epoch', botId: 'fixture-bot',
+    sessionId: session.id, instanceId: session.instanceId, deviceId: 'fixture-device',
+  };
+  const affected = vi.fn<CompanionTurnObserver['completed']>(async turn => { assertCompanionCompletion(turn); });
+  const planned = vi.fn<CompanionTurnObserver['completed']>(async turn => { assertCompanionCompletion(turn); });
+  const settled = vi.fn();
+  const reportFailure = vi.fn();
+  const unbindAffect = bindCompanionStateTurns(session, {
+    binding, assertCurrent, completed: affected, reportFailure,
+  }, 'affect');
+  const prepareFact = vi.fn();
+  const unbindFacts = bindNativeFactMemory(session, {
+    prepare: prepareFact, dispose: vi.fn(), finish: vi.fn(), drain: vi.fn(),
+  } as unknown as Parameters<typeof bindNativeFactMemory>[1], assertCurrent, reportFailure);
+  const generation = 1;
+  vi.mocked(session.send).mockImplementation(async (_message, options) => {
+    options?.onTurnReserved?.(generation);
+    await options?.onAccepted?.();
+    options?.onDispatching?.();
+    return { accepted: true };
+  });
+  try {
+    const authored = 'Fixture owner input';
+    await expect(createMakerSendTransaction(deps).sendToAgentAccepted(session.id,
+      ordinaryUserMessage('Fixture provider input'), undefined, {
+        persistUserMessage: { clientId: 'fixture-user', content: authored },
+        [AUTO_REVIEW_SOURCE_CONTENT]: authored,
+      })).resolves.toMatchObject({ accepted: true });
+    expect(vi.mocked(session.send).mock.lastCall?.[1]?.[HOST_TURN_CONTEXT]).toBeUndefined();
+    const owner = captureCompanionOwnerTurn(session, generation);
+    expect(owner?.userMessageId).toBe('fixture-user');
+    owner!.stage({ binding, assertCurrent, completed: planned, settled });
+    finishCompanionStateTurn(session, generation, outcome, 'fixture-assistant', 'Fixture reply');
+    finishCompanionStateTurn(session, generation, 'completed', 'late-duplicate', 'Late duplicate');
+    if (outcome === 'completed') {
+      await vi.waitFor(() => expect(settled).toHaveBeenCalledExactlyOnceWith({ status: 'saved' }));
+      expect(planned).toHaveBeenCalledOnce();
+      expect(affected).toHaveBeenCalledExactlyOnceWith(
+        expect.objectContaining({ assistantMessageId: 'fixture-assistant', generation }),
+        expect.objectContaining({ userText: authored, userMessageId: 'fixture-user' }),
+        'Fixture reply',
+      );
+    } else {
+      expect(settled).toHaveBeenCalledExactlyOnceWith({ status: 'not_saved', reason: 'turn_failed' });
+      expect(planned).not.toHaveBeenCalled();
+      expect(affected).not.toHaveBeenCalled();
+    }
+    expect(prepareFact).not.toHaveBeenCalled();
+    expect(reportFailure).not.toHaveBeenCalled();
+  } finally {
+    unbindFacts();
+    unbindAffect();
     lookup.mockRestore();
   }
 });
