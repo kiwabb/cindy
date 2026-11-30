@@ -1,6 +1,6 @@
 import { execFile } from 'node:child_process';
 import { readdirSync } from 'node:fs';
-import { mkdtemp, readdir, readFile, realpath, rm } from 'node:fs/promises';
+import { mkdtemp, readdir, readFile, realpath, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -12,6 +12,7 @@ import { companionAffectEventId, projectCompanionAffect, type CompanionAffectEve
 import { bindCompanionStateTurns, finishCompanionStateTurn, withCompanionStateTurn } from '../nativeTurns.js';
 import type { Binding, CompletedTurn } from '../types.js';
 import { createScopedStateFile } from '../store.js';
+import { createCompanionDocumentStore } from '../knowledgeDocumentStore.js';
 import { prepareOriginalCompanionDraft, type OriginalOutreachReceipt } from '../../scheduler-host/companionOriginalDraft.js';
 import { createCompanionWishReceipts } from '../../scheduler-host/companionWishReceipts.js';
 import { CompanionOutreachLedger } from '../../scheduler-host/companionOutreachLedger.js';
@@ -524,4 +525,127 @@ it('uses an explicit relationship baseline and excludes removed or cross-scope a
   expect(projected.timeline).toHaveLength(1);
   expect(projectCompanionAffect(binding, [{ ...event, version: 2, deleted: true }, event], at, baseline).timeline).toEqual([]);
   expect(() => projectCompanionAffect(binding, [{ ...event, botId: 'other' }], at)).toThrow('COMPANION_AFFECT_SCOPE_MISMATCH');
+});
+
+// H20 local file contract, existing scoped-store fixture tier. Publication,
+// references and tombstones must survive reopening and use the real file lock.
+// The memory-core tests miss the reserve–delete–reopen–late commit sequence.
+describe('durable companion knowledge documents', () => {
+  const scope = { ownerId: 'owner', botId: 'bot' };
+  const text = (body: string) => ({ filename: '同名.md', text: body });
+  const open = (root: string, authorizationEpoch = 'auth-1', assertCurrent = () => {}) =>
+    createCompanionDocumentStore({ ownerRoot: root, scope, authorizationEpoch, assertCurrent });
+  async function publish(store: ReturnType<typeof open>, documentId: string, version: number, body: string) {
+    const ticket = await store.begin(scope, documentId, version, text(body));
+    expect(ticket).toBeDefined();
+    expect(await store.commit(ticket!, text(body))).toBe(true);
+    return ticket!;
+  }
+
+  it('rebuilds current approved text and same-name citations after reopening', () => fixture(async root => {
+    const a = open(root);
+    await publish(a, 'one', 1, 'shared first');
+    await publish(a, 'two', 1, 'shared second');
+    const reopened = open(root, 'auth-2');
+    const both = await reopened.search(scope, 'shared');
+    expect(both.mode).toBe('lexical-bm25');
+    expect(both.hits.map(hit => hit.citation.documentId)).toEqual(['one', 'two']);
+    const citation = both.hits[0]!.citation;
+    expect(await a.openCitation(scope, citation)).toMatchObject({ text: 'shared first', filename: '同名.md' });
+    const pending = await reopened.begin(scope, 'one', 2, text('updated'));
+    expect(await reopened.openCitation(scope, citation)).toMatchObject({ text: 'shared first' });
+    expect(await reopened.commit(pending!, text('unapproved substitution'))).toBe(false);
+    expect(await reopened.commit(pending!, text('updated'))).toBe(true);
+    expect(await a.openCitation(scope, citation)).toBeUndefined();
+    expect((await a.search(scope, 'shared updated')).hits.map(hit => hit.text).sort()).toEqual(['shared second', 'updated']);
+  }));
+
+  it('keeps a deleted snapshot, old citation and late commit invisible after reopening', () => fixture(async root => {
+    const a = open(root);
+    const original = await publish(a, 'doc', 1, 'originalfixture');
+    const before = (await a.search(scope, 'originalfixture')).hits[0]!.citation;
+    const late = await a.begin(scope, 'doc', 2, text('latefixture'));
+    const b = open(root);
+    expect(await b.remove(scope, 'doc', 1)).toBe(false);
+    expect(await b.remove(scope, 'doc', 2)).toBe(true);
+    const reopened = open(root);
+    expect(await reopened.commit(late!, text('latefixture'))).toBe(false);
+    expect(await reopened.commit(original, text('originalfixture'))).toBe(false);
+    expect(await reopened.begin(scope, 'doc', 2, text('originalfixture'))).toBeUndefined();
+    expect(await reopened.openCitation(scope, before)).toBeUndefined();
+    expect((await reopened.search(scope, 'originalfixture latefixture')).hits).toEqual([]);
+    const directory = path.join(root, 'companion-state');
+    const [filename] = await readdir(directory);
+    expect(await readFile(path.join(directory, filename!), 'utf8')).not.toMatch(/originalfixture|latefixture/);
+    await publish(reopened, 'doc', 3, 'newfixture');
+    expect(await reopened.openCitation(scope, before)).toBeUndefined();
+  }));
+
+  it('resolves concurrent instances under the on-disk lock and binds tickets to the captured epoch', () => fixture(async root => {
+    const a = open(root);
+    const b = open(root);
+    const [first, second] = await Promise.all([
+      a.begin(scope, 'doc', 1, text('candidatefirst')),
+      b.begin(scope, 'doc', 1, text('candidatesecond')),
+    ]);
+    expect([first, second].filter(Boolean)).toHaveLength(1);
+    const winner = first ?? second!;
+    const winnerText = text(first ? 'candidatefirst' : 'candidatesecond');
+    const newEpoch = open(root, 'auth-2');
+    expect(await newEpoch.commit(winner, winnerText)).toBe(false);
+    const outcomes = await Promise.all([a.commit(winner, winnerText), b.commit(winner, winnerText)]);
+    expect(outcomes.sort()).toEqual([false, true]);
+    expect((await newEpoch.search(scope, winnerText.text)).hits).toHaveLength(1);
+    expect((await readdir(path.join(root, 'companion-state'))).every(name => name.endsWith('.json'))).toBe(true);
+  }));
+
+  it('rejects wrong scope and a revoked owner without changing the private ledger', () => fixture(async root => {
+    let revoked = false;
+    const store = open(root, 'auth-1', () => { if (revoked) throw Error('revoked'); });
+    await publish(store, 'doc', 1, 'privatefixture');
+    const citation = (await store.search(scope, 'privatefixture')).hits[0]!.citation;
+    const pending = await store.begin(scope, 'doc', 2, text('latefixture'));
+    for (const wrong of [{ ...scope, ownerId: 'other' }, { ...scope, botId: 'other' }]) {
+      await expect(store.search(wrong, 'privatefixture')).rejects.toThrow('COMPANION_DOCUMENT_SCOPE_CHANGED');
+      await expect(store.openCitation(wrong, citation)).rejects.toThrow('COMPANION_DOCUMENT_SCOPE_CHANGED');
+      await expect(store.commit({ ...pending!, ...wrong }, text('latefixture'))).rejects.toThrow('COMPANION_DOCUMENT_SCOPE_CHANGED');
+    }
+    const directory = path.join(root, 'companion-state');
+    const [filename] = await readdir(directory);
+    const file = path.join(directory, filename!);
+    const before = await readFile(file);
+    revoked = true;
+    await expect(store.commit(pending!, text('latefixture'))).rejects.toThrow('revoked');
+    await expect(store.openCitation(scope, citation)).rejects.toThrow('revoked');
+    expect(await readFile(file)).toEqual(before);
+
+    const interrupted = open(root, 'auth-1', () => {
+      if (readdirSync(directory).some(name => name.endsWith('.tmp'))) throw Error('revoked before rename');
+    });
+    await expect(interrupted.commit(pending!, text('latefixture'))).rejects.toThrow('revoked before rename');
+    expect(await readFile(file)).toEqual(before);
+    expect(await readdir(directory)).toEqual([filename]);
+  }));
+
+  it('leaves missing roots and corrupt sidecars untouched', () => fixture(async root => {
+    const missing = path.join(root, 'missing');
+    const absent = open(missing);
+    await expect(absent.search(scope, 'word')).rejects.toThrow();
+    await expect(absent.begin(scope, 'doc', 1, text('word'))).rejects.toThrow();
+    expect(await readdir(root)).toEqual([]);
+    const store = open(root);
+    await publish(store, 'doc', 1, 'oldtext');
+    const directory = path.join(root, 'companion-state');
+    const [filename] = await readdir(directory);
+    const file = path.join(directory, filename!);
+    const valid = await readFile(file, 'utf8');
+    for (const corrupt of [Buffer.alloc(0), Buffer.from('{}'), Buffer.from(valid.replace('oldtext', 'badtext')),
+      Buffer.concat([Buffer.from(valid.split('oldtext')[0]!), Buffer.from([0xff]), Buffer.from(valid.split('oldtext')[1]!)])]) {
+      await writeFile(file, corrupt);
+      const reopened = open(root);
+      await expect(reopened.search(scope, 'word')).rejects.toThrow();
+      await expect(reopened.begin(scope, 'doc', 2, text('word'))).rejects.toThrow();
+      expect(await readFile(file)).toEqual(corrupt);
+    }
+  }));
 });

@@ -17,14 +17,18 @@ interface DocumentVersion extends Readonly<Scope> {
   readonly version: number;
 }
 
-interface DocumentCitation extends DocumentVersion {
+export interface DocumentCitation extends DocumentVersion {
   readonly kind: 'companion-document';
   readonly chunkIndex: number;
 }
 
-interface ApprovedText {
+export interface ApprovedText {
   readonly filename: string;
   readonly text: string;
+}
+
+export function isSupportedDocumentText({ filename, text }: ApprovedText): boolean {
+  return /^[^/\\:\u0000-\u001f]+\.(?:md|txt)$/i.test(filename) && !/[\uD800-\uDFFF]/u.test(text);
 }
 
 interface DocumentExcerpt {
@@ -171,7 +175,7 @@ export function createCompanionDocumentIndex(binding: Readonly<Scope>, isCurrent
   function commit(ticket: DocumentVersion, input: ApprovedText): boolean {
     if (!allows(ticket) || documents.get(ticket.documentId)?.pending !== ticket) return false;
     const { filename, text } = input;
-    if (!/^[^/\\:\u0000-\u001f]+\.(?:md|txt)$/i.test(filename) || /[\uD800-\uDFFF]/u.test(text)) return false;
+    if (!isSupportedDocumentText({ filename, text })) return false;
     const chunks = splitCompanionDocument(text).map(location => ({
       location, ...wordCounts(text.slice(location.startOffset, location.endOffset)),
     }));

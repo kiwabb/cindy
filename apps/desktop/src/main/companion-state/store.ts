@@ -30,9 +30,10 @@ export function createStateStore(ownerRoot: string, scope: Scope, assertCurrent:
 
 /** Atomically store one private, versioned document alongside the existing state file. */
 export function createScopedStateFile<T extends Scope>(ownerRoot: string, scope: Scope,
-  variant: '' | '-planning' | '-affect' | '-wish-outreach', assertCurrent: () => void, lock: TransactionLock, codec: {
+  variant: '' | '-planning' | '-affect' | '-wish-outreach' | '-knowledge-documents', assertCurrent: () => void, lock: TransactionLock, codec: {
     initial(scope: Scope): T;
     validate(value: unknown): void;
+    strictRead?: boolean;
   }) {
   scope = Object.freeze({ ownerId: scope.ownerId, botId: scope.botId });
   assertId(scope.ownerId); assertId(scope.botId);
@@ -42,23 +43,29 @@ export function createScopedStateFile<T extends Scope>(ownerRoot: string, scope:
   const file = path.join(directory, `${key}${variant}.json`);
   async function read(): Promise<T> {
     assertCurrent();
+    let fileSeen = false;
     try {
       if ((await fs.realpath(directory)) !== directory) throw new Error('COMPANION_PRIVATE_ROOT_REDIRECTED');
       const before = await fs.lstat(file);
+      fileSeen = true;
       if (before.isSymbolicLink() || !before.isFile() || before.nlink !== 1)
         throw new Error('COMPANION_STATE_INVALID_FILE');
       const bytes = await readBoundedFileNoFollow(file, MAX_BYTES, {
         containWithin: directory, nonBlocking: true, rejectHardLinks: true,
       });
       if (!bytes) throw new Error('COMPANION_STATE_INVALID_FILE');
-      const data = JSON.parse(bytes.toString('utf8')) as T;
+      const text = codec.strictRead ? new TextDecoder('utf-8', { fatal: true }).decode(bytes) : bytes.toString('utf8');
+      const data = JSON.parse(text) as T;
       codec.validate(data);
       if (data.ownerId !== scope.ownerId || data.botId !== scope.botId)
         throw new Error('COMPANION_STATE_INVALID');
       assertCurrent();
       return data;
     } catch (error) {
-      if ((error as NodeJS.ErrnoException).code === 'ENOENT') { assertCurrent(); return codec.initial(scope); }
+      if ((error as NodeJS.ErrnoException).code === 'ENOENT' && (!codec.strictRead || !fileSeen)) {
+        assertCurrent();
+        return codec.initial(scope);
+      }
       throw error; // A damaged file is never replaced with defaults.
     }
   }
