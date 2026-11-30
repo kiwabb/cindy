@@ -29,6 +29,8 @@ const h = vi.hoisted(() => ({
   mediaRefCalls: [] as Array<{ sessionId: string; role: string; content: unknown }>,
   mediaRefDbs: [] as unknown[],
   afterRestore: undefined as (() => Promise<void>) | undefined,
+  afterPreview: undefined as (() => Promise<void>) | undefined,
+  onMessageCreated: vi.fn(async () => undefined),
   nextIds: [] as string[],
   voiceEpoch: 0,
   voiceSnapshot: null as import('../../client/current').CurrentDbClientSnapshot | null,
@@ -56,8 +58,16 @@ vi.mock('../../../session-import/legacy', () => ({
   adoptLegacySessionBeforeOpen: vi.fn(async () => undefined),
 }));
 vi.mock('../../../embedders/chat-history-embedder', () => ({
-  onMessageCreated: vi.fn(async () => undefined),
+  onMessageCreated: h.onMessageCreated,
 }));
+vi.mock('../../latestMessageText', async importOriginal => {
+  const original = await importOriginal<typeof import('../../latestMessageText')>();
+  return { ...original, async latestVisiblePreviewRow(...args: Parameters<typeof original.latestVisiblePreviewRow>) {
+    const row = await original.latestVisiblePreviewRow(...args);
+    await h.afterPreview?.();
+    return row;
+  } };
+});
 vi.mock('../../../git-context/prRefsStore', () => ({
   recomputePrRefsForSession: vi.fn(async () => undefined),
   recordPrRefsForMessage: vi.fn(async () => undefined),
@@ -233,6 +243,23 @@ describe('message write paths avoid large-content readback', () => {
     } finally {
       h.client = oldClient;
       h.afterRestore = undefined;
+    }
+  });
+
+  it('does not hand an old-owner row to embedding when ownership changes during the preview read', async () => {
+    vi.mocked(ipcMain.handle).mockClear();
+    h.onMessageCreated.mockClear();
+    registerMessageIpc();
+    const create = vi.mocked(ipcMain.handle).mock.calls.find(([channel]) => channel === 'local-db:messages:create')![1];
+    const oldClient = h.client;
+    h.afterPreview = async () => { h.client = { ...oldClient }; };
+    try {
+      await expect(create({} as never, 's1', { clientId: 'old-preview', role: 'assistant', content: 'old owner' }))
+        .rejects.toThrow(/Owner scope changed/);
+      expect(h.onMessageCreated).not.toHaveBeenCalled();
+    } finally {
+      h.client = oldClient;
+      h.afterPreview = undefined;
     }
   });
 

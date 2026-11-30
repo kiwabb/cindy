@@ -223,13 +223,14 @@ function isVisibleSessionListPreviewRow(row: MessageRow): boolean {
 async function maybeBroadcastSessionListPreview(
   sessionId: string,
   row: MessageRow,
+  dbClient: DbClient,
   ownerScope?: DataOwnerBroadcastScope | null,
   isCurrent?: () => boolean,
 ): Promise<void> {
   if (isCurrent?.() === false || !isVisibleSessionListPreviewRow(row)) return;
   let latest: Awaited<ReturnType<typeof latestVisiblePreviewRow>>;
   try {
-    latest = await latestVisiblePreviewRow(sessionId);
+    latest = await latestVisiblePreviewRow(sessionId, dbClient);
   } catch (err) {
     log.warn('session list preview latest-row check failed (swallowed)', {
       sessionId,
@@ -1355,7 +1356,7 @@ export async function updateMessageContent(
         error: err instanceof Error ? err.message : String(err),
       });
     }));
-    await maybeBroadcastSessionListPreview(sessionId, row, ownerScope, finalSnapshot?.isCurrent);
+    await maybeBroadcastSessionListPreview(sessionId, row, dbClient, ownerScope, isCurrent);
   }
   // The correction already committed: settle its original publication even if
   // clear/owner changed or another deletion removed the row during readback.
@@ -1454,6 +1455,7 @@ export async function createMessage(
   const dbClient = opts?.ipcOwner?.dbClient ?? getDbClient();
   const ownerScope = opts?.ipcOwner ? opts.ipcOwner.ownerScope
     : opts?.broadcastOwnerScope === undefined ? captureOwnerBroadcastScope() : opts.broadcastOwnerScope;
+  const isCurrent = () => isOwnerBroadcastScopeCurrent(ownerScope) && opts?.ipcOwner?.isCurrent() !== false;
   opts?.ipcOwner?.assertCurrent();
   const { row, created } = await writeMessageRow(dbClient, sessionId, body, opts);
   if (!created) {
@@ -1463,7 +1465,7 @@ export async function createMessage(
   const [restoredRow] = await restoreTaskImageRows(dbClient, [row]);
   const msg = messageToCamel(restoredRow);
   opts?.ipcOwner?.assertCurrent();
-  if (!isOwnerBroadcastScopeCurrent(ownerScope)) return msg;
+  if (!isCurrent()) return msg;
   // 媒体总仓挂账钩子(规则 25):消息落库是"blob 归属本会话"的
   // 确定时点,覆盖所有落库来源(renderer IPC / hook / im / agent echo / 合成
   // tool_result)。生成产物(art/mivo/codex)入仓时零引用,在这里补挂
@@ -1501,14 +1503,16 @@ export async function createMessage(
   // 的 makerChatStore push 到 in-memory state, 让消息流实时刷新。
   // Renderer 自己调 createMessage IPC 时也会触发这个 broadcast, 但因为它已经
   // 主动 push 过, 监听端按 (sessionId, clientId) dedupe 就不会重复显示。
-  if (opts?.shouldBroadcast?.() !== false) {
+  if (isCurrent() && opts?.shouldBroadcast?.() !== false) {
     broadcastMessageRow(sessionId, msg, ownerScope);
-    await maybeBroadcastSessionListPreview(sessionId, restoredRow, ownerScope);
+    await maybeBroadcastSessionListPreview(sessionId, restoredRow, dbClient, ownerScope, isCurrent);
   }
+  opts?.ipcOwner?.assertCurrent();
+  if (!isCurrent()) return msg;
   // chat-history-embedder hook (Phase 1.2) —— fire-and-forget, 不 await。
   // 内部已有 enabled / cutoff / role / size 守卫; 关闭状态下零成本直接 return。
   // 失败仅 log warn, 绝不传播错让 createMessage 返回值受影响。
-  void onChatMessageCreatedForEmbedding(msg).catch(() => {
+  void onChatMessageCreatedForEmbedding(msg, isCurrent).catch(() => {
     // 双保险: chat-history-embedder.onMessageCreated 内部已 try/catch,
     // 此处 .catch 仅防御该函数将来被 refactor 时漏掉的异常路径。
   });

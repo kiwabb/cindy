@@ -3,6 +3,7 @@ import { viewStateSnapshot } from '../../../mcp-apps/viewState.js';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { setTimeout as delay } from 'node:timers/promises';
 
 import Database from 'better-sqlite3';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
@@ -14,6 +15,7 @@ import { computeForkSourceMessagesDigest, type ForkSourceMessage } from '../../f
 import type { DbClient } from '../DbClient.js';
 import { createDbClient } from '../DbClient.js';
 import type { SkillUsageApplyMutationArgs } from '../tx/types.js';
+import { isScenePublicationWindowCurrent } from '../../../companion-life-context/publicationWindow.js';
 
 const INIT_SQL = `
 CREATE TABLE mcp_app_view_states (
@@ -3542,6 +3544,43 @@ describe('db worker tx handlers', () => {
       await expect(client.query('SELECT id FROM messages')).resolves.toEqual([]);
       await expect(client.tx('message.insert', { ...args, sceneWindow, publication: 'discard' })).resolves.toEqual({ changes: 1 });
     }, { useInlineWorker });
+  });
+
+  // DB tier: queue a valid request behind a real SQLite writer. Checking time
+  // before waiting on the write lock would admit a now-expired scene.
+  it('rechecks scene expiry after a queued photo publish acquires the SQLite write lock', async () => {
+    await withTwoClients(async ([publisher, blocker]) => {
+      await seedSession(publisher, 'scene-queue');
+      const args = {
+        sessionId: 'scene-queue', id: 'queued-row', clientId: 'host-companion-media-queued', role: 'assistant',
+        content: 'fixture', agentKind: null, agentMeta: null, toolUseId: null, createdAt: 1, guarded: false,
+        finalAdmission: true,
+      };
+      const now = Date.now();
+      const nearMidnight = new Date(now + 5_000).getUTCDate() !== new Date(now).getUTCDate();
+      const timezone = nearMidnight ? 'Etc/GMT-8' : 'UTC';
+      const date = new Date(now + (nearMidnight ? 8 * 3_600_000 : 0)).toISOString().slice(0, 10);
+      const sceneWindow = { date, timezone, start: '00:00', end: '24:00', validUntil: now + 1_000 };
+      await publisher.tx('message.insert', { ...args, sceneWindow, publication: 'stage' });
+      await publisher.tx('message.insert', { ...args, sceneWindow, publication: 'seal' });
+      await blocker.exec('BEGIN IMMEDIATE');
+      let publishing!: Promise<{ changes: number }>;
+      try {
+        expect(isScenePublicationWindowCurrent(sceneWindow, Date.now())).toBe(true);
+        publishing = publisher.tx('message.insert', { ...args, sceneWindow, publication: 'publish' });
+        // real-wait: the real worker has its own wall clock and is waiting on the other SQLite connection.
+        const untilExpiry = delay(sceneWindow.validUntil - Date.now() + 5, 'expired');
+        const first = await Promise.race([untilExpiry, publishing.then(() => 'published', () => 'rejected')]);
+        expect(first).toBe('expired');
+        expect(Date.now()).toBeGreaterThanOrEqual(sceneWindow.validUntil);
+        expect(await blocker.query('SELECT id FROM messages')).toEqual([]);
+      } finally {
+        await blocker.exec('ROLLBACK');
+      }
+      await expect(publishing).rejects.toThrow('COMPANION_MEDIA_SCENE_EXPIRED');
+      await expect(publisher.query('SELECT id FROM messages')).resolves.toEqual([]);
+      await expect(publisher.tx('message.insert', { ...args, sceneWindow, publication: 'discard' })).resolves.toEqual({ changes: 1 });
+    });
   });
 
   it.each([false, true])('persists exactly one companion voice receipt on the original row (inline=%s)', async useInlineWorker => {
