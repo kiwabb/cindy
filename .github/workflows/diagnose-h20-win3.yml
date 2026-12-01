@@ -1,0 +1,80 @@
+name: diagnose-h20-win3
+on:
+  push:
+    branches: [codex/diag-h20-windows-shard3]
+permissions:
+  contents: read
+jobs:
+  diagnose:
+    if: github.repository == 'kiwabb/cindy' && github.actor == 'kiwabb' && github.run_attempt == 1
+    runs-on: windows-latest
+    timeout-minutes: 45
+    env:
+      XDT_UNIT_TEST_SHARD: '3/8'
+      XDT_SKIP_AGENT_BIN_INSTALL: '1'
+      ELECTRON_SKIP_BINARY_DOWNLOAD: '1'
+      ELECTRON_OVERRIDE_DIST_PATH: '${{ github.workspace }}/.electron-stub-dist'
+      NODE_OPTIONS: '--max-old-space-size=8192'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: cd48fa8f336b3f72e814cf1e00565d054edf4379
+          lfs: true
+      - name: Verify source and prepare temp
+        shell: pwsh
+        run: |
+          if ((git rev-parse HEAD).Trim() -ne 'cd48fa8f336b3f72e814cf1e00565d054edf4379') { throw 'Unexpected source' }
+          $temp = Join-Path (Split-Path -Qualifier $env:GITHUB_WORKSPACE) 'cindy-tmp'
+          New-Item -ItemType Directory -Force -Path $temp | Out-Null
+          "TEMP=$temp" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          "TMP=$temp" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+      - uses: pnpm/action-setup@0977fd99725f1db4007ccb2928dbb4e90d06cc86
+        with:
+          run_install: false
+      - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020
+        with:
+          node-version: 22
+          cache: pnpm
+          cache-dependency-path: pnpm-lock.yaml
+      - run: pnpm install --frozen-lockfile
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
+        with:
+          path: apps/ripgrep-bin
+          key: ripgrep-bin-${{ runner.os }}-${{ hashFiles('tools/ripgrep/latest.json') }}
+      - run: pnpm install:ripgrep
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+      - name: Instrument per-file reporter in runner checkout only
+        shell: pwsh
+        run: |
+          $path = 'apps/desktop/src/test/vitest/fileTimingReporter.ts'
+          $source = [IO.File]::ReadAllText($path)
+          $needle = '  onTestRunEnd(testModules: ReadonlyArray<TestModule>): void {'
+          if (-not $source.Contains($needle)) { throw 'Reporter source mismatch' }
+          $addition = @'
+          private trace(event: string, module: TestModule): void {
+            const target = process.env.XDT_DIAGNOSTIC_TRACE;
+            if (target) fs.appendFileSync(target, JSON.stringify({ event, at: new Date().toISOString(), file: path.relative(this.root, module.moduleId).replace(/\\/g, '/'), state: module.state() }) + '\n');
+          }
+          onTestModuleStart(module: TestModule): void { this.trace('start', module); }
+          onTestModuleEnd(module: TestModule): void { this.trace('end', module); }
+
+          '@
+          [IO.File]::WriteAllText($path, $source.Replace($needle, $addition + $needle))
+          git diff --stat
+      - name: Run same shard with trace
+        timeout-minutes: 33
+        env:
+          XDT_VITEST_FILE_TIMINGS: '${{ runner.temp }}/desktop-windows-shard-3.json'
+          XDT_DIAGNOSTIC_TRACE: '${{ runner.temp }}/desktop-shard-3-trace.jsonl'
+        run: pnpm run test:workspaces --tier unit
+      - name: Upload trace
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: h20-win3-file-trace-cd48
+          path: |
+            ${{ runner.temp }}/desktop-shard-3-trace.jsonl
+            ${{ runner.temp }}/desktop-windows-shard-3.json
+          if-no-files-found: warn
+          retention-days: 2
