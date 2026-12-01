@@ -104,3 +104,14 @@ export function recentAffect(events: readonly CompanionAffectEvent[], now: numbe
     .sort((a, b) => b.completedAt - a.completedAt || a.id.localeCompare(b.id))
     .map(({ id, completedAt, sentiment, intensity, topic, summary }) => ({ id, completedAt, sentiment, intensity, topic, summary }));
 }
+
+/** Aggregate only source-validated events; no match is unknown, not neutral. */
+export function affectTopic(events: readonly CompanionAffectEvent[], topic: string) {
+  const key = topic.trim().toLocaleLowerCase('und');
+  if (!key || [...key].length > 50) throw Error('COMPANION_PLANNING_INVALID_INPUT');
+  const matches = events.filter(event => event.topic.trim().toLocaleLowerCase('und') === key);
+  if (!matches.length) return { count: 0, sentiment: null, intensity: null };
+  const score = matches.reduce((sum, event) => sum + ({ positive: 1, neutral: 0, negative: -1 }[event.sentiment] * event.intensity), 0) / matches.length;
+  const intensity = Math.round(matches.reduce((sum, event) => sum + event.intensity, 0) / matches.length * 1000) / 1000;
+  return { count: matches.length, sentiment: score > .2 ? 'positive' : score < -.2 ? 'negative' : 'neutral', intensity };
+}

@@ -4,7 +4,7 @@ import type { LiziMcpSessionContext } from '../types.js';
 import { errorPayload, okPayload } from './_payload.js';
 
 export interface CompanionPlanningInput {
-  action: 'list' | 'stats' | 'upcoming' | 'elapsed' | 'letter_prepare' | 'letter_get' | 'affect_recent' | 'write';
+  action: 'list' | 'stats' | 'upcoming' | 'elapsed' | 'letter_prepare' | 'letter_get' | 'affect_recent' | 'affect_topic' | 'write';
   kind?: 'wish' | 'date' | 'bucket' | 'letter';
   offset?: number;
   days?: number;
@@ -14,6 +14,7 @@ export interface CompanionPlanningInput {
   occasion?: 'anniversary' | 'reunion' | 'comfort' | 'celebrate' | 'apology' | 'freeform';
   category?: 'general' | 'travel' | 'food' | 'experience' | 'milestone';
   status?: 'pending' | 'done' | 'dropped' | 'fulfilled' | 'dismissed';
+  topic?: string;
   urgency?: 'low' | 'medium' | 'high';
   expected_revision?: number;
   command?: unknown;
@@ -26,9 +27,9 @@ export function registerCompanionPlanningTool(registry: XdtHelperToolRegistry, c
   registry.register({
     name: 'companion_planning',
     category: 'bots',
-    description: '仅在主人明确要求查看或管理时调用。作用范围为本机伙伴主对话和这位伙伴的私有心愿、个人日期、共同清单和信件。list 按 kind（wish/date/bucket/letter）分页并返回 revision；信件须显式指定 kind=letter 才能查看，普通列表不包含信件；信件列表按新到旧返回标题、场合和80字符摘要，letter_get 指定 kind=letter 和 letter_id 读取该封完整正文；kind=bucket 时可按 category 和 status 筛选；kind=wish 时可按 status（pending/fulfilled/dismissed）和 urgency（low/medium/high）筛选，未指定筛选则保留原有全部状态；每页 5 条，使用 next_offset。upcoming 查询个人日期的近期发生时间，默认未来7天、使用本机时区，可指定 days（0–366）和 IANA timezone，分页返回。affect_recent 只在主人明确要求回看情绪记录时调用，按 days（1–90，默认7）分页读取已存在的分析记录，不作诊断或当作确定事实；没有记录即为空，不启动分析。letter_prepare 只在主人要求写信时提供场合写作提示与最近7日可用情绪；可用 date_id 指定已知日期计算经过天数，不推定关系开始日期，不生成或保存信件。elapsed 按主人指定的个人日期记录 date_id 计算至今相差天数（未来日期为负数）及原版特殊天数，不推定相识日；可指定 IANA timezone。stats 统计共同清单待完成、已完成、放弃和总数，不返回记录正文。write 需 expected_revision 和 command，支持 action:put（新增不传 id，纠正传已有 id）、patch、delete 或 status。patch 传 id 与 item（必须带原 kind 和需要修改的字段），未列出的字段保留原值；修改前会将完整结果交由主人确认。put 的 item：wish={kind,text,urgency:low/medium/high}；date={kind,label,date:YYYY-MM-DD,yearly}；bucket={kind,text,category:general/travel/food/experience/milestone,note,tags}；letter={kind,text:标题,occasion:anniversary/reunion/comfort/celebrate/apology/freeform,content:正文（最多4000字符）}。信件由伙伴按自身人设撰写，仅在主人要求时保存，不自动发送或引用；保存、修改、删除均须在命令外指定 kind=letter，并使用该信件列表的 revision。信件和其他计划存储独立。delete 传 id；status 传 id 和新状态，心愿 pending/fulfilled/dismissed，清单 pending/done/dropped；清单从 pending 改为 done 时可传 note 作为完成备注。可省略的默认值为 medium、yearly=false、general、空备注和空标签。一次主人轮次暂存一项，经 Cindy 主人确认，成功完成后才保存。返回 staged 时只说明已暂存，不能称已写入。无自动提醒。',
+    description: '仅在主人明确要求查看或管理时调用。作用范围为本机伙伴主对话和这位伙伴的私有心愿、个人日期、共同清单和信件。list 按 kind（wish/date/bucket/letter）分页并返回 revision；信件须显式指定 kind=letter 才能查看，普通列表不包含信件；信件列表按新到旧返回标题、场合和80字符摘要，letter_get 指定 kind=letter 和 letter_id 读取该封完整正文；kind=bucket 时可按 category 和 status 筛选；kind=wish 时可按 status（pending/fulfilled/dismissed）和 urgency（low/medium/high）筛选，未指定筛选则保留原有全部状态；每页 5 条，使用 next_offset。upcoming 查询个人日期的近期发生时间，默认未来7天、使用本机时区，可指定 days（0–366）和 IANA timezone，分页返回。affect_topic 只在主人要求时按 topic 精确匹配已有分析记录并概括情绪；无匹配返回空，不启动分析。affect_recent 只在主人明确要求回看情绪记录时调用，按 days（1–90，默认7）分页读取已存在的分析记录，不作诊断或当作确定事实；没有记录即为空，不启动分析。letter_prepare 只在主人要求写信时提供场合写作提示与最近7日可用情绪；可用 date_id 指定已知日期计算经过天数，不推定关系开始日期，不生成或保存信件。elapsed 按主人指定的个人日期记录 date_id 计算至今相差天数（未来日期为负数）及原版特殊天数，不推定相识日；可指定 IANA timezone。stats 统计共同清单待完成、已完成、放弃和总数，不返回记录正文。write 需 expected_revision 和 command，支持 action:put（新增不传 id，纠正传已有 id）、patch、delete 或 status。patch 传 id 与 item（必须带原 kind 和需要修改的字段），未列出的字段保留原值；修改前会将完整结果交由主人确认。put 的 item：wish={kind,text,urgency:low/medium/high}；date={kind,label,date:YYYY-MM-DD,yearly}；bucket={kind,text,category:general/travel/food/experience/milestone,note,tags}；letter={kind,text:标题,occasion:anniversary/reunion/comfort/celebrate/apology/freeform,content:正文（最多4000字符）}。信件由伙伴按自身人设撰写，仅在主人要求时保存，不自动发送或引用；保存、修改、删除均须在命令外指定 kind=letter，并使用该信件列表的 revision。信件和其他计划存储独立。delete 传 id；status 传 id 和新状态，心愿 pending/fulfilled/dismissed，清单 pending/done/dropped；清单从 pending 改为 done 时可传 note 作为完成备注。可省略的默认值为 medium、yearly=false、general、空备注和空标签。一次主人轮次暂存一项，经 Cindy 主人确认，成功完成后才保存。返回 staged 时只说明已暂存，不能称已写入。无自动提醒。',
     inputShape: {
-      action: z.enum(['list', 'stats', 'upcoming', 'elapsed', 'letter_prepare', 'letter_get', 'affect_recent', 'write']),
+      action: z.enum(['list', 'stats', 'upcoming', 'elapsed', 'letter_prepare', 'letter_get', 'affect_recent', 'affect_topic', 'write']),
       kind: z.enum(['wish', 'date', 'bucket', 'letter']).optional(),
       offset: z.number().int().min(0).optional(),
       days: z.number().int().min(0).max(366).optional(),
@@ -38,6 +39,7 @@ export function registerCompanionPlanningTool(registry: XdtHelperToolRegistry, c
       occasion: z.enum(['anniversary', 'reunion', 'comfort', 'celebrate', 'apology', 'freeform']).optional(),
       category: z.enum(['general','travel','food','experience','milestone']).optional(),
       status: z.enum(['pending','done','dropped','fulfilled','dismissed']).optional(),
+      topic: z.string().trim().min(1).max(50).optional(),
       urgency: z.enum(['low','medium','high']).optional(),
       expected_revision: z.number().int().min(0).optional(),
       command: z.record(z.string(), z.unknown()).optional(),
