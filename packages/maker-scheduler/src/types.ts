@@ -358,6 +358,8 @@ export interface Schedule {
   executionMode?: ScheduleExecutionMode;
   /** Required when executionMode is 'script'. */
   scriptConfig?: ScriptExecutionConfig;
+  /** Opt-in local Codex policy. Invalid is read-only and blocks dispatch. */
+  codexToolPolicy?: 'shell-only' | 'invalid';
   /**
    * 前置检查脚本。undefined = 未配置，完全走原有流程（零行为变化）。
    * 详见 PreRunHookConfig。
@@ -512,6 +514,7 @@ export interface CreateScheduleInput {
   executionMode?: ScheduleExecutionMode;
   /** Required when executionMode is 'script'. */
   scriptConfig?: ScriptExecutionConfig | null;
+  codexToolPolicy?: 'shell-only' | null;
   /**
    * 前置检查脚本；undefined = 不启用。详见 PreRunHookConfig。
    * update patch 里允许显式传 null = 关闭并清空（跨 JSON 边界的调用方——MCP /

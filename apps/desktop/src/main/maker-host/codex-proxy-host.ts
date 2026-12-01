@@ -4,6 +4,7 @@ import { withCopilotForwardHeaders } from './copilot-account-url.js';
 
 import { captureUsagePricing, createUsagePricingObserver } from './model-usage-pricing.js';
 import { rewriteFastModel } from './model-fast-mode.js';
+import { assertScheduledCodexToolBudget } from './scheduled-codex-tool-budget.js';
 import { clearCodexTextOnlyPolicies, codexTextOnlyRequestGuard, codexTextOnlyWebSocketTransforms, isCodexTextOnly } from './codex-text-only-policy.js';
 import {
   resolveConversationSessionHeaders,
@@ -3603,7 +3604,11 @@ async function createCodexProxyHandle(
   frozenCustomProviderRoutes?: readonly CodexCustomProviderRoute[],
   guestProviderId?: string,
   guestSessionId?: string,
+  scheduledShellOnly?: boolean,
 ): Promise<ProxyHandle> {
+  const checkScheduledTools = (body: unknown) => {
+    if (scheduledShellOnly) assertScheduledCodexToolBudget(body, tool => log.warn('Scheduled Codex tool description rejected', tool));
+  };
   const execAdapter = createCodexResponsesCompatibilityAdapter();
   let alive = true;
   const pricing: XaiRequestPricing = new Map();
@@ -3729,7 +3734,9 @@ async function createCodexProxyHandle(
         );
       }
       return reconciled;
-    }, { errorMode: 'reject-request' as const })),
+    }, { errorMode: 'reject-request' as const }), ...(scheduledShellOnly ? [
+      Object.assign((body: unknown) => { checkScheduledTools(body); return null; }, { errorMode: 'reject-request' as const }),
+    ] : [])),
     routeOpaqueRequestBody: (ctx) => isCodexCustomProviderNamespacePath(ctx.url),
     bypassRequestTransforms: (_body, ctx) => {
       const path = parseCodexCustomProviderPath(ctx.url);
@@ -3741,6 +3748,7 @@ async function createCodexProxyHandle(
     // Accepted WebSockets route exclusively to CODEX_OAUTH_UPSTREAM (see resolver below).
     webSocketTransforms: ctx => codexTextOnlyWebSocketTransforms(() => isCodexTextOnly(selectedThreadIdFromHeaders(ctx.headers)), true, (message, signal) => {
       const body: unknown = JSON.parse(message.toString('utf8'));
+      checkScheduledTools(body);
       const context = providerContextForRequest(ctx.headers, isPlainObject(body) && typeof body.model === 'string' ? body.model : '');
       const next = restrictSubscriptionRequest(body, context.sessionId ?? guestSessionId, context.providerId ?? guestProviderId ?? 'openai');
       const enriched = injectWebSocketTurnContext(next ?? body, webSocketTurnContexts.get(selectedThreadIdFromHeaders(ctx.headers) ?? ''));
@@ -3962,11 +3970,13 @@ async function createCodexProxyHandle(
   /** 供应商分享受邀者的任务：proxy 只经这个供应商出站(见 createCodexGuestRoutingGuard)。 */
   guestProviderId?: string,
   guestSessionId?: string,
+  scheduledShellOnly?: boolean,
 ): Promise<void> {
   const key = scopeKey.trim();
   if (!key) throw new Error('custom-context Codex proxy requires a scope key');
   if (guestProviderId && !guestSessionId?.trim()) throw new Error('shared-provider Codex proxy requires a guest session');
   const routeSignature = codexCustomProviderRoutesSignature(routes)
+    + (scheduledShellOnly ? '\u0000scheduled-shell' : '')
     + (guestProviderId ? `\u0000guest:${guestProviderId}\u0000session:${guestSessionId}` : '');
   const current = _customContextHandles.get(key);
   if (
@@ -3985,7 +3995,7 @@ async function createCodexProxyHandle(
   let promise!: Promise<void>;
   promise = (async () => {
     try {
-      const handle = await createCodexProxyHandle(authInjection, [...routes], guestProviderId, guestSessionId);
+      const handle = await createCodexProxyHandle(authInjection, [...routes], guestProviderId, guestSessionId, scheduledShellOnly);
       if (
         disposeGeneration !== _disposeGeneration
         || scopeGeneration !== (_customContextGenerations.get(key) ?? 0)

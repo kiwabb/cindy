@@ -74,7 +74,7 @@ export function createCodexSpawnConfig(ports: {
         // thread creation. Injecting this computer's MCPs here makes the earlier
         // process-level isolation check wait for unrelated local MCP startup.
         // Keep that check; do not provision the local connections or credentials.
-        if (!isReview && !ctx.nativeStorageOnly && !guestProviderId) {
+        if (!isReview && !ctx.nativeStorageOnly && !guestProviderId && !ctx.scheduledShellOnly) {
           try {
             const cfg = await getCodexExtraSpawnConfig({
               mcpProviders: providers,
@@ -91,7 +91,7 @@ export function createCodexSpawnConfig(ports: {
             });
           }
         }
-        const browserCompanion = isControlPlane || isReview || guestProviderId
+        const browserCompanion = isControlPlane || isReview || guestProviderId || ctx.scheduledShellOnly
           ? null
           : await prepareCodexBrowserCompanion({ codexHome: ctx.runtimeCodexHome ?? effectiveCodexHome });
         const browserCompanionSpawnConfig =
@@ -146,11 +146,14 @@ export function createCodexSpawnConfig(ports: {
             customContextProviderRoutes,
             guestProviderId,
             guestSessionId,
+            ctx.scheduledShellOnly,
           );
           // 受邀者不走「proxy 不可用时直连网关」的退路：那条路不经受邀者守门。
-          if (guestProviderId && !isCodexCustomContextProxyHandleReady(scopedProxyKey)) {
+          if ((guestProviderId || ctx.scheduledShellOnly) && !isCodexCustomContextProxyHandleReady(scopedProxyKey)) {
             await releaseCodexCustomContextProxy(scopedProxyKey);
-            const error = new Error('shared-provider Codex host requires the local proxy, but the proxy is not ready');
+            const error = new Error(ctx.scheduledShellOnly
+              ? 'Scheduled Codex host requires the local tool-budget proxy'
+              : 'shared-provider Codex host requires the local proxy, but the proxy is not ready');
             (error as { codexSpawnConfigFatal?: boolean }).codexSpawnConfigFatal = true;
             throw error;
           }

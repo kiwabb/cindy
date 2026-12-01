@@ -92,6 +92,8 @@ export function registerScheduleUpdateTool(
         .boolean()
         .optional()
         .describe('静默运行开关,语义见 schedule_create 同名字段'),
+      codexToolPolicy: z.literal('shell-only').nullable().optional()
+        .describe('仅本机独立 Codex 定时任务；排除 MCP 和 Apps，保留原有本机 shell 权限。null 清空。'),
       executionMode: z
         .enum(EXECUTION_MODE)
         .optional()
@@ -175,7 +177,8 @@ export function registerScheduleUpdateTool(
           targetInvalid = target.slice(0, split) !== device || !localId || localId.includes('::');
           if (!targetInvalid) (patch as { targetSessionId?: string }).targetSessionId = localId;
         }
-        const unsupported = bindToCurrentSession
+        const unsupported = patch.codexToolPolicy !== undefined
+          ? '工具策略只能在本机设置' : bindToCurrentSession
           ? 'bindToCurrentSession 只能绑定本机的当前任务'
           : targetInvalid
             ? 'targetSessionId 必须是目标定时任务所在电脑上的任务（deviceId::sessionId 或该电脑的任务 id）'

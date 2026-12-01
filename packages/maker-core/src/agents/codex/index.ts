@@ -162,6 +162,7 @@ import type { CodexErrorInfo } from './app-server/protocol.js';
 import {
   buildCodexBotSkillConfigOverrides,
   buildCodexBotMcpConfigOverrides,
+  buildCodexScheduledShellConfig,
   buildCodexCapabilityConfigOverrides,
   buildCodexCapabilitySkillConfigOverrides,
   buildCodexSessionCapabilityRoutingPolicy,
@@ -2557,6 +2558,7 @@ export class CodexAgent extends BaseAgent {
       /** 受邀者任务的 app-server：值是分享给它的供应商(见 prepareCodexExtraSpawnConfig)。 */
       deviceHostedGuestProviderId?: string;
       deviceHostedGuestSessionId?: string;
+      scheduledShellOnly?: boolean;
       deviceHostedGuestModelIds?: readonly string[];
     } = {},
   ): Promise<AppServerHost> {
@@ -2792,6 +2794,7 @@ assertRouteCurrent();
         opts.localToolCatalog,
         opts.customContextProviderId,
         opts.nativeSubscriptionAccount,
+        opts.scheduledShellOnly,
       ).finally(() => {
         // 成功: this.hosts 已赋值, 后续走快路径; 失败: 清掉 promise 让下次调用能重试
         const current = this.hostPromises.get(key);
@@ -3055,6 +3058,7 @@ assertRouteCurrent();
     localToolCatalog?: string,
     customContextProviderId?: string | null,
     nativeSubscriptionAccount?: NativeSubscriptionAccount,
+    scheduledShellOnly?: boolean,
   ): Promise<AppServerHost> {
     const seq = (this.createHostSeqByKey.get(key) ?? 0) + 1;
     this.createHostSeqByKey.set(key, seq);
@@ -3187,6 +3191,7 @@ assertRouteCurrent();
               // 不改写本机用户任务共用的 proxy 状态。
               ...(key.startsWith('local-account:') || nativeSubscriptionAccount || key.startsWith(LOCAL_GUEST_HOST_PREFIX) || deviceHostedGuestProviderId || localToolCatalog
                 ? { accountHostKey: `${key}:${generation}` } : {}),
+              ...(scheduledShellOnly ? { accountHostKey: `${key}:${generation}`, scheduledShellOnly } : {}),
               credentialMode: spawnCredentialMode,
               ...(localAuthPolicy === 'isolated'
                 ? { localAuthPolicy, hostScopeKey: `${key}:${generation}` }
@@ -5251,11 +5256,15 @@ assertRouteCurrent();
     // Fast mode choice made while the request was in flight.
     let serviceTierMutationGeneration = 0;
     const vo: Record<string, unknown> = { ...(opts.vendorOptions ?? {}) };
+    const scheduledShellOnly = vo.source === 'scheduler' && vo.scheduledShellOnly === true;
+    if (scheduledShellOnly && (reviewMode || opts.remoteHostId || hosted || opts.botRuntimeProfile || opts[LOCAL_AGENT_CLIENT])) {
+      throw new Error('Scheduled tool policy is only supported for independent local Codex sessions');
+    }
     const sessionDynamicTools = [
       // Windows Review requires 0.156+ and exposes flat function tools. The legacy
       // ordinary provider gate concerns namespace tools, not these scoped reads.
       ...(reviewMode && process.platform === 'win32' ? REVIEW_READ_TOOLS : []),
-      ...(!reviewMode && !opts[LOCAL_AGENT_CLIENT]?.hostToolsOnly && shouldRegisterAskUserDynamicTool(opts) ? [ASK_USER_DYNAMIC_TOOL] : []),
+      ...(!scheduledShellOnly && !reviewMode && !opts[LOCAL_AGENT_CLIENT]?.hostToolsOnly && shouldRegisterAskUserDynamicTool(opts) ? [ASK_USER_DYNAMIC_TOOL] : []),
     ];
     const accountProviderId = this.deps.isCodexAccountProvider?.(opts.providerId) ? opts.providerId! : undefined;
     const nativeSubscriptionAccount = opts[NATIVE_SUBSCRIPTION_ACCOUNT];
@@ -5360,7 +5369,8 @@ assertRouteCurrent();
       environmentIdentity: companionEnvironment?.identity,
       ...(guestCodexHome ? { guestSession: true } : {}),
     }) + (nativeSubscriptionAccount ? `:subscription:${nativeSubscriptionAccount.id}` : '')
-      + (localToolCatalog ? `:host-tools-only:${opts.model ?? ''}` : '');
+      + (localToolCatalog ? `:host-tools-only:${opts.model ?? ''}` : '')
+      + (scheduledShellOnly ? `:scheduled-shell:${sid}` : '');
     let currentHostKey = resolveSessionHostKey();
     let releaseHostBindingLease: (() => void) | null = null;
     const acquireHostBindingLeaseIfNeeded = (): void => {
@@ -5383,6 +5393,7 @@ assertRouteCurrent();
       return await this.getHost(opts.remoteHostId, credentialMode, {
         nativeSubscriptionAccount,
         ...(localToolCatalog ? {keyOverride:currentHostKey,localToolCatalog} : {}),
+        ...(scheduledShellOnly ? { keyOverride: currentHostKey, scheduledShellOnly } : {}),
         ...(companionEnvironment ? { keyOverride: currentHostKey } : {}),
         ...(accountProviderId ? { providerId: accountProviderId } : {}),
         ...(sessionSqliteHome ? { sqliteHome: sessionSqliteHome } : {}),
@@ -5843,7 +5854,7 @@ assertRouteCurrent();
         'features.image_generation': false, 'features.multi_agent': false, 'features.multi_agent_v2': false,
         'memories.generate_memories': false, 'memories.use_memories': false });
     }
-    if (!reviewMode && isolatedBotProfile(opts.botRuntimeProfile)?.mcpPolicy) {
+    if (scheduledShellOnly || !reviewMode && isolatedBotProfile(opts.botRuntimeProfile)?.mcpPolicy) {
       try {
         const response = await host.request<{ config?: Record<string, unknown> }>(
           Method.ConfigRead, { includeLayers: false },
@@ -5856,7 +5867,9 @@ assertRouteCurrent();
           const match = /^mcp_servers\.([A-Za-z0-9_-]+)\.(?:url|command)$/.exec(key);
           if (match && typeof value === 'string' && value.trim()) transports.add(match[1]);
         }
-        botMcpConfig = buildCodexBotMcpConfigOverrides(isolatedBotProfile(opts.botRuntimeProfile)!.mcpPolicy, transports);
+        botMcpConfig = scheduledShellOnly
+          ? buildCodexScheduledShellConfig(transports)
+          : buildCodexBotMcpConfigOverrides(isolatedBotProfile(opts.botRuntimeProfile)!.mcpPolicy, transports);
         // Remote daemons keep this shared transport disabled for ordinary tasks.
         if (opts.remoteHostId && transports.has('cindy_helper')) {
           botMcpConfig['mcp_servers.cindy_helper.enabled'] = true;

@@ -703,7 +703,7 @@ function parseScriptConfig(raw: string | null): ScriptExecutionConfig | undefine
   if (!raw) return undefined;
   try {
     const value = JSON.parse(raw) as Record<string, unknown>;
-    if (typeof value.command !== 'string' || !value.command.trim()) return undefined;
+    if (hasKey(value, 'agentToolPolicy') || typeof value.command !== 'string' || !value.command.trim()) return undefined;
     // 只做结构校验(string 数组),不做能力白名单过滤:白名单是引擎写入侧
     // (normalizeScriptConfig)的业务职责,mapper 复制一份必然漂移——review
     // 实锤过这里漏登记 feishu.read,导致该能力落库后每次回读被静默丢弃。
@@ -798,8 +798,31 @@ function serializeScriptConfig(config: ScriptExecutionConfig | undefined): strin
   return config ? JSON.stringify(config) : null;
 }
 
+// The existing execution-config column stores one kind at a time. Old script
+// rows keep their original shape and ordinary agent rows still store NULL.
+const SHELL_ONLY_EXECUTION_CONFIG = '{"agentToolPolicy":"shell-only"}';
+
+function readCodexToolPolicy(raw: string | null): Schedule['codexToolPolicy'] {
+  if (raw == null) return undefined;
+  try {
+    const value: unknown = JSON.parse(raw);
+    if (!value || typeof value !== 'object' || Array.isArray(value)) return 'invalid';
+    if (!Object.prototype.hasOwnProperty.call(value, 'agentToolPolicy')) return undefined;
+    return (value as { agentToolPolicy: unknown }).agentToolPolicy === 'shell-only' ? 'shell-only' : 'invalid';
+  } catch {
+    return 'invalid';
+  }
+}
+
+function serializeScheduleExecutionConfig(schedule: Pick<Schedule, 'codexToolPolicy' | 'scriptConfig'>): string | null {
+  if (schedule.codexToolPolicy === 'invalid') throw new Error('SCHEDULED_CODEX_TOOL_POLICY_INVALID');
+  return schedule.codexToolPolicy === 'shell-only'
+    ? SHELL_ONLY_EXECUTION_CONFIG : serializeScriptConfig(schedule.scriptConfig);
+}
+
 /** Schedule 行 → 内存对象。`notify` 由两列合成。 */
 export function scheduleToCamel(row: ScheduleRow): Schedule {
+  const codexToolPolicy = readCodexToolPolicy(row.scriptConfig);
   return {
     id: row.id,
     name: row.name,
@@ -808,6 +831,7 @@ export function scheduleToCamel(row: ScheduleRow): Schedule {
     jobConfig: row.jobConfig ?? undefined,
     executionMode: row.executionMode === 'script' ? 'script' : 'agent',
     scriptConfig: parseScriptConfig(row.scriptConfig),
+    ...(codexToolPolicy ? { codexToolPolicy } : {}),
     ...(row.prTrigger ? { prTrigger: parsePrTrigger(row.prTrigger) } : {}),
     webhookTrigger: parseWebhookTrigger(row.webhookTrigger),
     source: row.source === 'project' ? 'project' : row.source === 'bot' ? 'bot' : 'user',
@@ -870,7 +894,7 @@ export function scheduleCreateToRow(s: Schedule): ScheduleInsert {
     jobType: s.jobType ?? 'prompt',
     jobConfig: s.jobConfig ?? null,
     executionMode: s.executionMode ?? 'agent',
-    scriptConfig: serializeScriptConfig(s.scriptConfig),
+    scriptConfig: serializeScheduleExecutionConfig(s),
     prTrigger: s.prTrigger === undefined ? null : JSON.stringify(s.prTrigger),
     webhookTrigger: s.webhookTrigger ? JSON.stringify(s.webhookTrigger) : null,
     source: s.source ?? 'user',
@@ -931,7 +955,9 @@ export function schedulePatchToRow(patch: Partial<Schedule>): Partial<ScheduleIn
   if (hasKey(patch, 'jobType')) out.jobType = patch.jobType ?? 'prompt';
   if (hasKey(patch, 'jobConfig')) out.jobConfig = patch.jobConfig ?? null;
   if (hasKey(patch, 'executionMode')) out.executionMode = patch.executionMode ?? 'agent';
-  if (hasKey(patch, 'scriptConfig')) out.scriptConfig = serializeScriptConfig(patch.scriptConfig);
+  if (hasKey(patch, 'codexToolPolicy') || hasKey(patch, 'scriptConfig')) {
+    out.scriptConfig = serializeScheduleExecutionConfig(patch);
+  }
   if (hasKey(patch, 'prTrigger')) out.prTrigger = patch.prTrigger === undefined ? null : JSON.stringify(patch.prTrigger);
   if (hasKey(patch, 'webhookTrigger')) out.webhookTrigger = patch.webhookTrigger ? JSON.stringify(patch.webhookTrigger) : null;
   if (hasKey(patch, 'source')) out.source = patch.source ?? 'user';

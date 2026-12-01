@@ -84,6 +84,7 @@ export function mergeCodexSkillConfigOverrides(
 export function buildCodexBotMcpConfigOverrides(
   policy: BotRuntimeMcpPolicy | undefined,
   transportServerNames: ReadonlySet<string>,
+  preserveBotEssentials = true,
 ): Record<string, unknown> {
   if (!policy || policy.mode !== 'allowlist') return {};
   const result: Record<string, unknown> = {};
@@ -96,10 +97,23 @@ export function buildCodexBotMcpConfigOverrides(
     // Native Apps has no transport. A real transport with the same name must
     // still obey the allowlist (including configs inherited from CODEX_HOME).
     const restricted = ['cindy_group_history', 'cindy_orca'].includes(name);
-    if (!restricted && isBotMcpServerAllowed(policy, name)) continue;
+    if (preserveBotEssentials && !restricted && isBotMcpServerAllowed(policy, name)) continue;
     result[`mcp_servers.${renderThreadConfigKeySegment(name)}.enabled`] = false;
   }
   return result;
+}
+
+export function buildCodexScheduledShellConfig(transports: ReadonlySet<string>): Record<string, unknown> {
+  return {
+    ...buildCodexBotMcpConfigOverrides({ mode: 'allowlist', configured: [], catalog: [] }, transports, false),
+    web_search: 'disabled',
+    experimental_request_user_input_enabled: false,
+    'features.plugins': false,
+    'features.multi_agent': false,
+    'features.multi_agent_v2': false,
+    'features.view_image': false,
+    'features.image_generation': false,
+  };
 }
 
 interface CodexPluginCacheIdentity {

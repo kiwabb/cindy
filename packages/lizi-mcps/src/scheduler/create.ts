@@ -55,6 +55,8 @@ export function registerScheduleCreateTool(
         .string()
         .optional()
         .describe('触发时发给 agent 的第一条 user message。agent 模式必填（缺失报 INVALID_PARAMS）；executionMode="script" 时可省略'),
+      codexToolPolicy: z.literal('shell-only').nullable().optional()
+        .describe('仅本机独立 Codex 定时任务；排除 MCP 和 Apps，保留原有本机 shell 权限。null 清空。'),
       executionMode: z
         .enum(EXECUTION_MODE)
         .optional()
@@ -215,6 +217,7 @@ export function registerScheduleCreateTool(
       };
       if (!isLocalDevice(device)) {
         try {
+        if (rest.codexToolPolicy !== undefined) throw new Error('invalid request: 工具策略只能在本机设置');
         if (bindToCurrentSession) {
           throw new Error('invalid request: 在其它电脑上创建不能绑定当前会话');
         }
