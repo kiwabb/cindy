@@ -68,7 +68,9 @@ async function openCanonical(owner: ReceiptOwner, sessionId: string) {
       isNull(botProfiles.hiddenAt), eq(sessions.source, 'bot'), eq(sessions.status, 'active'))).limit(1);
   owner.current();
   if (!row) return;
-  return createPlanningReceiptStore(owner.root, { ownerId: owner.ownerId, botId: row.botId }, owner.current);
+  const scope = { ownerId: owner.ownerId, botId: row.botId };
+  return [createPlanningReceiptStore(owner.root, scope, owner.current),
+    createPlanningReceiptStore(owner.root, scope, owner.current, 'letters')] as const;
 }
 
 function isPlanningUse(row: Message) {
@@ -130,13 +132,21 @@ export async function projectPlanningReceipts(sessionId: string, input: Message[
     const scope = owner ?? capturePlanningReceiptOwner();
     const store = await openCanonical(scope, sessionId);
     if (!store) return rows;
-    const receipts = new Map(await store.listForSession(sessionId));
+    const receiptLists = await Promise.all(store.map(ledger => ledger.listForSession(sessionId)));
+    const entries = receiptLists.flat();
+    if (new Set(entries.map(([operationId]) => operationId)).size !== entries.length) return rows;
+    const receipts = new Map(entries);
     const recovered = await recoverReceiptRows(scope, sessionId, rows, receipts);
     scope.current();
-    const index = new Map([...receipts].map(([operationId, operation]) => [
-      operation.toolUseClientId ?? recovered.get(operationId),
-      operation.status === 'pending' && !isPendingLive(operationId) ? 'unknown' : operation.status,
-    ] as const));
+    const index = new Map<string, PlanningOperation['status']>();
+    const ambiguous = new Set<string>();
+    for (const [operationId, operation] of receipts) {
+      const clientId = operation.toolUseClientId ?? recovered.get(operationId);
+      if (!clientId) continue;
+      if (index.has(clientId)) { ambiguous.add(clientId); continue; }
+      index.set(clientId, operation.status === 'pending' && !isPendingLive(operationId) ? 'unknown' : operation.status);
+    }
+    for (const clientId of ambiguous) index.delete(clientId);
     return rows.map(row => {
       const status = isPlanningUse(row) ? index.get(row.clientId) : undefined;
       return status ? { ...row, agentMeta: { ...row.agentMeta, companionPlanningReceipt: status } } : row;
@@ -165,12 +175,15 @@ export async function bindPlanningResult(owner: ReceiptOwner, input: {
   if (uses.length !== 1) return;
   const tool = messageToCamel(uses[0]);
   if (!isPlanningUse(tool) || (parseMessageToolUse(tool).input as { action?: unknown } | null)?.action !== 'write') return;
-  const operation = await store.get(input.operationId);
+  const matches = (await Promise.all(store.map(async ledger => ({ ledger, operation: await ledger.get(input.operationId) }))))
+    .filter(entry => entry.operation);
+  if (matches.length !== 1) return;
+  const { ledger, operation } = matches[0];
   if (!operation || stored.agentMeta?.replyToClientId !== operation.userMessageId
     || tool.agentMeta?.replyToClientId !== operation.userMessageId) return;
   owner.current();
   const clientId = uses[0].clientId;
-  return await store.bind(input.operationId, input, clientId) ? clientId : undefined;
+  return await ledger.bind(input.operationId, input, clientId) ? clientId : undefined;
 }
 
 export async function readPlanningReceiptRow(owner: ReceiptOwner, sessionId: string, clientId: string) {

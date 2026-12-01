@@ -104,11 +104,15 @@ export function createDesktopPlanningTool(deps: {
     const patch = input.action === 'write' && typeof input.command === 'object' && input.command !== null
       && 'action' in input.command && input.command.action === 'patch' ? parsePlanningPatch(input.command) : undefined;
     const command = input.action === 'write' && !patch ? parsePrivatePlanningCommand(input.command) : undefined;
+    if ((patch && (patch.item.kind === 'letter') !== (input.kind === 'letter'))
+      || (command?.action === 'put' && (command.item.kind === 'letter') !== (input.kind === 'letter'))
+      || (command?.action === 'status' && input.kind === 'letter')) throw Error('COMPANION_PLANNING_INVALID_INPUT');
     const expectedRevision = input.expected_revision;
+    const namespace = input.kind === 'letter' ? 'letters' : 'planning';
     const adapters = createDesktopCompanionAdapters(binding, { assertCurrent: assertScope });
     let approved: string | undefined;
     const store = createPrivatePlanning({
-      ownerRoot: root, binding, assertCurrent: assertScope,
+      ownerRoot: root, namespace, binding, assertCurrent: assertScope,
       assertOwnerCommand() { throw Error('COMPANION_PLANNING_PRIVATE_TURN_REQUIRED'); },
       assertStagedCommand(_proof, ordinal, revision, operation) {
         if (ordinal !== 0 || approved === undefined || approved !== JSON.stringify([revision, operation]))
@@ -178,7 +182,7 @@ export function createDesktopPlanningTool(deps: {
       });
     }
 
-    if (input.date_id !== undefined || (!command && !patch) || expectedRevision === undefined || input.kind !== undefined || input.offset !== undefined || input.category !== undefined || input.status !== undefined || input.urgency !== undefined || input.days !== undefined || input.timezone !== undefined)
+    if (input.date_id !== undefined || (!command && !patch) || expectedRevision === undefined || (input.kind !== undefined && input.kind !== 'letter') || input.offset !== undefined || input.category !== undefined || input.status !== undefined || input.urgency !== undefined || input.days !== undefined || input.timezone !== undefined)
       throw Error('COMPANION_PLANNING_INVALID_INPUT');
     ownerTurn.assertCanStage();
     const preview = await store.read();
@@ -203,7 +207,7 @@ export function createDesktopPlanningTool(deps: {
     if (await readCanonical() !== botId) throw Error('COMPANION_PLANNING_SCOPE_CHANGED');
     assertToolTurn(); assertScope();
     const receiptOwner = capturePlanningReceiptOwner();
-    const receipts = createPlanningReceiptStore(root, binding, receiptOwner.current);
+    const receipts = createPlanningReceiptStore(root, binding, receiptOwner.current, namespace);
     const operationId = await receipts.issue({
       sessionId, instanceId: sessionInstanceId, generation: generation!, userMessageId: ownerTurn.userMessageId,
     }, () => { assertToolTurn(); assertScope(); ownerTurn.assertCanStage(); });

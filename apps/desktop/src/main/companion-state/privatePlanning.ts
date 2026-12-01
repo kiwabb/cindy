@@ -113,15 +113,20 @@ function apply(state: PlanningFile, input: PrivatePlanningCommand, sourceId: str
   return savedId;
 }
 
-function planningDisk(root: string, scope: Scope, current: () => void) {
+type PlanningNamespace = 'planning' | 'letters';
+function planningDisk(root: string, scope: Scope, current: () => void, namespace: PlanningNamespace = 'planning') {
   const lock: TransactionLock = (filePath, run) =>
     withCrossProcessLock(filePath, { label: 'companion-planning', waitMs: 3000 }, async status => {
       if (!status.held) throw Error('COMPANION_STATE_BUSY');
       return run();
     });
-  return createScopedStateFile<PlanningFile>(root, scope, '-planning', current, lock, {
+  return createScopedStateFile<PlanningFile>(root, scope, namespace === 'letters' ? '-letters' : '-planning', current, lock, {
     initial: scope => ({ ...scope, schema: 1, revision: 0, items: {}, tombstones: {}, receipts: {} }),
-    validate: value => { file.parse(value); },
+    validate: value => {
+        const parsed = file.parse(value);
+        if (Object.values(parsed.items).some(item => (item.kind === 'letter') !== (namespace === 'letters')))
+          throw Error('COMPANION_PLANNING_NAMESPACE_INVALID');
+      },
   });
 }
 
@@ -134,8 +139,8 @@ export function readPrivatePlanningSnapshot(root: string, scope: Scope, assertCu
   return readPlanningSnapshot(planningDisk(root, scope, assertCurrent));
 }
 
-export function createPlanningReceiptStore(root: string, scope: Scope, current: () => void) {
-  const disk = planningDisk(root, scope, current);
+export function createPlanningReceiptStore(root: string, scope: Scope, current: () => void, namespace: PlanningNamespace = 'planning') {
+  const disk = planningDisk(root, scope, current, namespace);
   return {
     async issue(input: PlanningReceiptScope, assertStage: () => void) {
       const captured = receiptScope.parse(input);
@@ -183,6 +188,7 @@ export function createPlanningReceiptStore(root: string, scope: Scope, current: 
  * The caller assigns ordinals in the original logical turn, never from model output. */
 export function createPrivatePlanning(host: {
   ownerRoot: string;
+  namespace?: PlanningNamespace;
   binding: Binding;
   assertCurrent(): void;
   assertOwnerCommand(operationId: string, expectedRevision: number, input: Readonly<PrivatePlanningCommand>): void;
@@ -192,7 +198,7 @@ export function createPrivatePlanning(host: {
   now?: () => number;
 }) {
   const binding = Object.freeze({ ...host.binding });
-  const disk = planningDisk(host.ownerRoot, binding, host.assertCurrent);
+  const disk = planningDisk(host.ownerRoot, binding, host.assertCurrent, host.namespace);
   async function commit(evidence: z.infer<typeof source>, sourceId: string, expectedRevision: number,
     inputHash: string, assertAuthorized: () => void, mutate: (state: PlanningFile, now: number) => string,
     onSaved?: (state: PlanningFile) => boolean) {
