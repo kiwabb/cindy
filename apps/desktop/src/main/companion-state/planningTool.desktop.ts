@@ -52,7 +52,8 @@ export function createDesktopPlanningTool(deps: {
   confirm(sessionId: string, tool: string, input: unknown): Promise<boolean>;
 }) {
   return async (context: LiziMcpSessionContext, input: {
-    action: 'life_today' | 'life_now' | 'photo_open' | 'photo_recap' | 'list' | 'stats' | 'upcoming' | 'elapsed' | 'letter_prepare' | 'letter_get' | 'affect_recent' | 'affect_topic' | 'affect_trend' | 'bucket_overview' | 'write'; kind?: 'wish' | 'date' | 'bucket' | 'letter'; offset?: number; category?: BucketCategory; status?: PlanningListStatus; urgency?: WishUrgency; days?: number; timezone?: string; date_id?: string; letter_id?: string; occasion?: LetterOccasion; topic?: string;
+    action: 'history_recall' | 'life_today' | 'life_now' | 'photo_open' | 'photo_recap' | 'list' | 'stats' | 'upcoming' | 'elapsed' | 'letter_prepare' | 'letter_get' | 'affect_recent' | 'affect_topic' | 'affect_trend' | 'bucket_overview' | 'write'; kind?: 'wish' | 'date' | 'bucket' | 'letter'; offset?: number; category?: BucketCategory; status?: PlanningListStatus; urgency?: WishUrgency; days?: number; timezone?: string; date_id?: string; letter_id?: string; occasion?: LetterOccasion; topic?: string;
+    history_query?: string;
     photo_message_id?: string;
     expected_revision?: number; command?: unknown;
   }, signal?: AbortSignal) => {
@@ -104,6 +105,44 @@ export function createDesktopPlanningTool(deps: {
         throw Error('COMPANION_PLANNING_SCOPE_CHANGED');
     };
     assertScope();
+
+    if (input.action === 'history_recall') {
+      const query = input.history_query?.trim();
+      if (!query || Array.from(query).length > 100 ||
+        Object.entries(input).some(([key, value]) =>
+          value !== undefined && key !== 'action' && key !== 'history_query'))
+        throw Error('COMPANION_PLANNING_INVALID_INPUT');
+
+      return withBotProfileLocks([botId], async () => {
+        if (await readCanonical() !== botId) throw Error('COMPANION_PLANNING_SCOPE_CHANGED');
+        const { buildMessagesFtsMatch, extractMessagesFtsTokens } = await import('../localDb/chatHistorySearch.pure.js');
+        const { buildSnippetFromContent, SNIPPET_SOURCE_MAX_CHARS } = await import('../localDb/cjkSeg.js');
+        const match = buildMessagesFtsMatch(query, 'AND');
+        assertToolTurn(); assertScope();
+        if (!match) throw Error('COMPANION_PLANNING_INVALID_INPUT');
+
+        const rows = await db.query<{
+          messageId: string; role: 'user' | 'assistant'; createdAt: number; content: string;
+        }>(`
+          SELECT m.id AS messageId, m.role, m.created_at AS createdAt, substr(m.content, 1, ?) AS content
+          FROM messages_fts
+          JOIN messages m ON m.id = messages_fts.message_id
+          JOIN sessions s ON s.id = m.session_id
+          WHERE messages_fts MATCH ?
+            AND m.session_id = ? AND m.role IN ('user', 'assistant')
+            AND m.rewind_at IS NULL AND m.created_at > coalesce(s.cleared_at, -1)
+            AND m.client_id <> ?
+          ORDER BY bm25(messages_fts), m.created_at DESC, m.id DESC
+          LIMIT 5
+        `, [SNIPPET_SOURCE_MAX_CHARS, match, sessionId, ownerTurn.userMessageId]);
+        if (await readCanonical() !== botId) throw Error('COMPANION_PLANNING_SCOPE_CHANGED');
+        assertToolTurn(); assertScope();
+        const tokens = extractMessagesFtsTokens(query);
+        return { items: rows.map(({ content, ...row }) => ({ ...row, excerpt: buildSnippetFromContent(content, tokens) })) };
+      });
+    }
+
+    if (input.history_query !== undefined) throw Error('COMPANION_PLANNING_INVALID_INPUT');
 
     if (input.action === 'life_today' || input.action === 'life_now' || input.action === 'photo_recap' || input.action === 'photo_open') {
       const days = input.days ?? 30;
