@@ -14,6 +14,7 @@ import { runOutsideDeviceLinkInvokeContext } from '../device-link/invoke-context
 import { runTaskActionRequest } from '../maker-ipc/taskActionAuthorization.js';
 import { getResolvedMainLocale } from '../i18n.desktop.js';
 import { tryGetDbClient } from '../localDb/client/current.js';
+import { isEndedWriteSuppressed } from '../localDb/sessionActiveTurn.js';
 import { createLogger } from '../logger.js';
 import { getAgentIslandService } from '../agent-island/service.js';
 import { showDesktopSessionEvent } from '../notificationService.js';
@@ -116,6 +117,13 @@ function createService(scope: string): DispatcherNoticeService {
       if (!row) return null;
       try { return text(record(JSON.parse(row.content))?.message) ?? text(row.content); } catch { return text(row.content); }
     },
+    async hasOutputSince(taskId, sinceMs) {
+      // 回合租约行（session:turn-lease:*）是宿主记账，不是任务的产出。
+      const row = await db().queryOne<{ found: number }>(`
+        SELECT 1 AS found FROM messages WHERE session_id = ? AND role IN ('assistant', 'tool_use') AND rewind_at IS NULL
+          AND created_at >= ? AND client_id NOT LIKE 'session:turn-lease:%' LIMIT 1`, [taskId, sinceMs]);
+      return !!row;
+    },
     async isEligibleTask(taskId) {
       const row = await db().queryOne<{ source: string; orcaRole: string | null; linked: number }>(`
         SELECT s.source AS source, s.orca_role AS orcaRole,
@@ -211,7 +219,9 @@ function guard(label: string, run: (service: DispatcherNoticeService) => Promise
 }
 
 export function dispatcherNoticeOnActivity(transition: ActivityTransition): void {
-  guard('activity', service => service.onActivity(transition));
+  // 在事件发生的这一刻判断是否正在退出：退出编排一开始就冻结「回合收尾」写入，之后关会话产生的结束不算停下。
+  const stamped: ActivityTransition = isEndedWriteSuppressed() ? { ...transition, duringShutdown: true } : transition;
+  guard('activity', service => service.onActivity(stamped));
 }
 
 /** 输入协调器投影（register.ts 的 emitProjection 里调用，高频：没有挂着的请求且没有投递失败时直接返回）。 */
@@ -224,7 +234,8 @@ function onProjection(projection: Pick<AgentInputProjection, 'sessionId' | 'erro
     agentMeta: JSON.stringify({ origin: head.origin, autoResume: head.autoResume === true, botTaskCoordination: !!head.botTaskCoordination }),
   } : null;
   if (!failedHead && !active?.service.hasOpenRequest(projection.sessionId)) return;
-  const facts: ProjectionFacts = { sessionId: projection.sessionId, error: projection.error, failedHead };
+  const facts: ProjectionFacts = { sessionId: projection.sessionId, error: projection.error, failedHead,
+    ...(isEndedWriteSuppressed() ? { duringShutdown: true } : {}) };
   guard('projection', service => service.onProjection(facts));
 }
 

@@ -235,12 +235,12 @@ describe('store', () => {
 });
 
 describe('host service (in-memory fakes)', () => {
-  type Row = { rowid: number; clientId: string; content: string; agentMeta: string | null };
+  type Row = { rowid: number; clientId: string; content: string; agentMeta: string | null; createdAt?: number };
   const botMeta = JSON.stringify({ origin: { kind: 'session', senderSessionId: 'bot-main', senderBotId: 'bot-1', displayText: 'x' } });
   const at = (phase: string, extra: Partial<ActivityState> = {}): ActivityState => ({ phase, startedAtMs: T0, currentTurnActive: false, ...extra });
   const running = at('running', { currentTurnActive: true });
 
-  function harness(options: { target?: TargetState; settled?: boolean; eligible?: boolean } = {}) {
+  function harness(options: { target?: TargetState; settled?: boolean; eligible?: boolean; output?: boolean } = {}) {
     const records = new Map<string, TaskRecord>();
     const store: DispatcherNoticeStore = {
       read: async id => records.get(id) ?? emptyRecord(id),
@@ -256,7 +256,9 @@ describe('host service (in-memory fakes)', () => {
     const delivered: Array<{ target: string; text: string; clientId: string }> = [];
     const alerts: string[] = [];
     const queuedIds = new Set<string>();
-    const state = { settled: options.settled ?? true, pending: [] as unknown[], interrupted: false };
+    const state = { settled: options.settled ?? true, pending: [] as unknown[], interrupted: false,
+      output: options.output ?? true, active: false };
+    const timers: Array<() => void> = [];
     const service = createDispatcherNoticeService({
       now: () => T0,
       store,
@@ -271,7 +273,9 @@ describe('host service (in-memory fakes)', () => {
       pendingInteractions: () => state.pending.flatMap(item => { const parsed = toPendingInteraction(item); return parsed ? [parsed] : []; }),
       isSettled: () => state.settled,
       isResumeQueued: async () => false,
-      isActive: () => false,
+      isActive: () => state.active,
+      hasOutputSince: async () => state.output,
+      later: (_ms, run) => { timers.push(run); },
       isEligibleTask: async () => options.eligible ?? true,
       turnStartedAt: () => T0,
       targetState: async () => options.target ?? 'available',
@@ -287,7 +291,7 @@ describe('host service (in-memory fakes)', () => {
       },
       alertOwner: ({ body }) => { alerts.push(body); },
     });
-    return { service, rows, delivered, alerts, queuedIds, state, records };
+    return { service, rows, delivered, alerts, queuedIds, state, records, timers };
   }
 
   it.each(['available', 'unavailable'] as const)('settled request with dispatcher %s: deliver to it or alert the owner', async (target) => {
@@ -357,6 +361,67 @@ describe('host service (in-memory fakes)', () => {
     await h.service.restartScan();
     await h.service.restartScan();
     expect(h.delivered.map(d => d.text)).toEqual([expect.stringContaining('interrupted')]);
+  });
+
+  // 2026-12-01 实报：Cindy 重启换装时两件伙伴派的任务被打断，伙伴却收到「已完成」，结论半句或为空。
+  // 根因一：退出时宿主关会话，回合被当成正常结束。最小失败输入：伙伴请求开跑 → 退出时出现「完成」边沿。
+  it('a round ended by Cindy quitting is not "done"; after restart the resumed round reports the real result', async () => {
+    const h = harness();
+    h.rows.push({ rowid: 1, clientId: 'b1', content: 'do it', agentMeta: botMeta });
+    await h.service.onActivity({ sessionId: 'task', previous: at('idle'), current: running });
+    await h.service.onActivity({ sessionId: 'task', previous: running, current: at('completed'), duringShutdown: true });
+    await h.service.onActivity({ sessionId: 'task', previous: at('completed'), current: null, duringShutdown: true });
+    await h.service.onProjection({ sessionId: 'task', error: null, failedHead: null, duringShutdown: true });
+    expect(h.delivered).toEqual([]);
+    expect(h.records.get('task')?.chain).not.toBeNull();
+    // 重启后宿主自动续跑（[UI_ACTION_TRIGGER]），这一轮结束时才通知，带真实结论。
+    h.rows.push({ rowid: 2, clientId: 'r1', content: JSON.stringify({ text: '[UI_ACTION_TRIGGER] The previous turn was interrupted' }), agentMeta: '{}' });
+    await h.service.onActivity({ sessionId: 'task', previous: null, current: at('running', { currentTurnActive: true, startedAtMs: T0 + 50 }) });
+    await h.service.onActivity({ sessionId: 'task', previous: running, current: at('completed', { startedAtMs: T0 + 50 }) });
+    expect(h.delivered.map(d => d.text)).toEqual([expect.stringContaining('All done')]);
+  });
+
+  it('a round ended by Cindy quitting with no resume is reported as interrupted by the restart scan', async () => {
+    const h = harness();
+    h.rows.push({ rowid: 1, clientId: 'b1', content: 'do it', agentMeta: botMeta });
+    await h.service.onActivity({ sessionId: 'task', previous: at('idle'), current: running });
+    await h.service.onActivity({ sessionId: 'task', previous: running, current: at('completed'), duringShutdown: true });
+    h.state.interrupted = true;
+    await h.service.restartScan();
+    expect(h.delivered.map(d => d.text)).toEqual([expect.stringContaining('interrupted')]);
+  });
+
+  // 根因二：Claude Code 续上空闲任务的会话时，先插进一小轮「上次的后台命令没跑完」并立刻结束，紧接着才处理
+  // 伙伴的消息。宿主把那一小轮的结束当成「完成」，报了空结论。最小失败输入：伙伴消息开跑 → 没有任何产出的「完成」。
+  it('a "completed" with no output since the request began is held, and the real round reports later', async () => {
+    const h = harness({ output: false });
+    h.rows.push({ rowid: 1, clientId: 'b1', content: 'do it', agentMeta: botMeta });
+    await h.service.onActivity({ sessionId: 'task', previous: at('completed', { startedAtMs: T0 - 5 }), current: running });
+    await h.service.onActivity({ sessionId: 'task', previous: running, current: at('completed') });
+    await h.service.onProjection({ sessionId: 'task', error: null, failedHead: null });
+    expect(h.delivered).toEqual([]);
+    expect(h.timers).toHaveLength(1);
+    // Agent 接着处理伙伴的消息：新一轮开始、有产出、结束，照常通知一次。
+    await h.service.onActivity({ sessionId: 'task', previous: at('completed'), current: at('running', { currentTurnActive: true, startedAtMs: T0 + 9 }) });
+    h.state.output = true;
+    await h.service.onActivity({ sessionId: 'task', previous: running, current: at('completed', { startedAtMs: T0 + 9 }) });
+    expect(h.delivered.map(d => d.text)).toEqual([expect.stringContaining('All done')]);
+    // 迟到的复核什么都不做。
+    h.timers.splice(0).forEach(run => run());
+    await h.service.idle();
+    expect(h.delivered).toHaveLength(1);
+  });
+
+  it('a request that really ends without any output is still reported once after the recheck', async () => {
+    const h = harness({ output: false });
+    h.rows.push({ rowid: 1, clientId: 'b1', content: 'do it', agentMeta: botMeta });
+    await h.service.onActivity({ sessionId: 'task', previous: at('idle'), current: running });
+    await h.service.onActivity({ sessionId: 'task', previous: running, current: at('completed') });
+    expect(h.delivered).toEqual([]);
+    h.timers.splice(0).forEach(run => run());
+    await h.service.idle();
+    expect(h.delivered.map(d => d.text)).toEqual([expect.stringContaining('finished')]);
+    expect(h.service.hasOpenRequest('task')).toBe(false);
   });
 
   // 以下几条都从「一轮刚开始」出发，不预先建立归属：归属必须在开始时就判定好。
