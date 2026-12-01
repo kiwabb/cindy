@@ -55,8 +55,9 @@ internal sealed class PinnedDirectory : IDisposable {
   internal void CreateWithWriter(string name,byte[] data,Action<FileStream,byte[]> writer) {
     Current(); Name(name); if(data.Length>Limit) throw new IOException("TOO_LARGE");
     using(SafeFileHandle h=Native.Open(root,name,0x00130116,2,0x40)) {
-      try { using(FileStream f=new FileStream(h,FileAccess.Write)) { try { writer(f,data); } catch { try { MarkDelete(h); } catch { throw new CleanupUncertainException(); } throw; } } }
-      catch(CleanupUncertainException) { throw; }
+      FileStream f;
+      try { f=new FileStream(h,FileAccess.Write); } catch { try { MarkDelete(h); } catch { throw new CleanupUncertainException(); } throw; }
+      using(f) { try { writer(f,data); } catch { try { MarkDelete(h); } catch { throw new CleanupUncertainException(); } throw; } }
     }
   }
   static void MarkDelete(SafeFileHandle h) {
