@@ -18,6 +18,22 @@ describe('scene music',()=>{
     }
     for(const args of [{mood:'invalid'},{date:'2026-02-30'},{extra:true}])expect((await call(args)).ok).toBe(false);
   });
+  it('uses the local listening hour and keeps an explicit mood', async () => {
+    const registry = new XdtHelperToolRegistry();
+    registerSceneMusicTool(registry);
+    const call = async (hour: number, mood?: string) =>
+      unpack(await registry.call('scene_music', { date: '2026-12-01', hour, mood }));
+
+    for (const [hour, slot] of [[0, 'night'], [5, 'morning'], [11, 'afternoon'], [17, 'evening'], [22, 'night']] as const) {
+      expect(await call(hour)).toMatchObject({ ok: true, hour, slot });
+    }
+    expect(await call(5)).toMatchObject({ mood: 'bright' });
+    expect(await call(17)).toMatchObject({ mood: 'reflective' });
+    expect(await call(23, 'bright')).toMatchObject({ slot: 'night', mood: 'bright' });
+    expect(await call(18)).toEqual(await call(18));
+    expect(await call(24)).toMatchObject({ ok: false });
+  });
+
   it.each(['pi','codex'] as const)('exposes helper on %s and blocks restricted surface',async agentKind=>{
     let surface:'bot-main'|'restricted'='bot-main';
     const server=createXdtHelperMcpServer({resolveSurface:async()=>surface},{agentKind,workingDir:'',sessionId:'fixture-session'});
