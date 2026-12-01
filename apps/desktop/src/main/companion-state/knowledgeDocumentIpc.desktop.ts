@@ -4,6 +4,7 @@ import path from 'node:path';
 import { BrowserWindow, dialog, ipcMain, type IpcMainInvokeEvent, type OpenDialogOptions } from 'electron';
 import { and, eq, isNull } from 'drizzle-orm';
 import { COMPANION_DOCUMENT_CHANNELS } from '../../shared/companionDocuments.js';
+import { workingDirEquals } from '../../shared/workingDir.js';
 import { isIpcError } from '../../shared/ipc-errors.js';
 import { activeOwnerScopeKey, getActiveAppSession, onAppSessionInvalidated, ownerScopedUserDataPath } from '../appSessionState.js';
 import { isDeviceLinkInvoke } from '../device-link/invoke-context.js';
@@ -113,7 +114,7 @@ export function registerCompanionDocumentIpc(captureOwner: () => { userDataDir: 
         assertLiveSession();
         const assertLocalWorkspace = (row: { workDir: string | null } | undefined) => {
           if (approval) return;
-          if (row?.workDir !== workspace || realpathSync(workspace) !== workspace)
+          if (!workingDirEquals(row?.workDir, workspace) || !workingDirEquals(realpathSync(workspace), workspace))
             throwIpcError('PERMISSION_DENIED', 'Private companion workspace required');
         };
         assertLocalWorkspace(initial[0]);

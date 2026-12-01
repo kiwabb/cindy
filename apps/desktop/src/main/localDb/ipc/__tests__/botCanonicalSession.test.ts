@@ -5816,6 +5816,22 @@ describe('registered companion document review', () => {
       setCompanionDocumentSessionReader(() => undefined);
       const request = { botId: 'bot-1' };
       await expect(invoke('local-db:bots:documents:list', request, event)).resolves.toEqual([]);
+      const stored = h.sqlite!.prepare('SELECT working_dir FROM sessions WHERE id = ?').get(canonical.canonicalSessionId) as { working_dir: string };
+      h.sqlite!.prepare('UPDATE sessions SET working_dir = ? WHERE id = ?').run(join(root, 'bots', 'another-bot', 'workspace'), canonical.canonicalSessionId);
+      await expect(invoke('local-db:bots:documents:list', request, event)).rejects.toMatchObject({ code: 'PERMISSION_DENIED' });
+      h.sqlite!.prepare('UPDATE sessions SET working_dir = ? WHERE id = ?').run(stored.working_dir, canonical.canonicalSessionId);
+      const workspace = join(root, 'bots', 'bot-1', 'workspace');
+      const savedWorkspace = `${workspace}-saved`;
+      const otherWorkspace = join(root, 'other-workspace');
+      mkdirSync(otherWorkspace, { recursive: true });
+      fs.renameSync(workspace, savedWorkspace);
+      try {
+        fs.symlinkSync(otherWorkspace, workspace, process.platform === 'win32' ? 'junction' : 'dir');
+        await expect(invoke('local-db:bots:documents:list', request, event)).rejects.toMatchObject({ code: 'PERMISSION_DENIED' });
+      } finally {
+        if (existsSync(workspace)) fs.unlinkSync(workspace);
+        fs.renameSync(savedWorkspace, workspace);
+      }
       const picked = join(root, 'local-access.txt');
       writeFileSync(picked, 'approved fixture words');
       vi.mocked(BrowserWindow.fromWebContents).mockReturnValueOnce({ isDestroyed: () => false } as BrowserWindow);
