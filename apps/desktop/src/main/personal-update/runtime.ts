@@ -81,6 +81,50 @@ export type PersonalManifestCheck =
   /** A newer revision this install already failed to prepare or apply; it is not retried automatically (exit-wait failures get one retry first). */
   | { kind: 'skipped'; manifest: PersonalManifest; reason: PersonalFailureCode };
 
+const FEED_TIMEOUT_MS = 15_000;
+const FEED_MAX_BYTES = 32 * 1024;
+/**
+ * Reads the feed with `net.request`, never `net.fetch`. Electron's fetch builds its `Response` inside the
+ * request's `response` event, so a status outside 200-599 throws there, where no caller can catch it, and
+ * the app quits on an uncaughtException (2026-12-01, twice, each right after a poll). Here the status is
+ * only ever compared as a number, and every failure rejects the returned promise.
+ */
+function readPersonalFeed(url: string): Promise<string> {
+  return new Promise((resolve, reject) => {
+    const request = net.request({ url, cache: 'no-store' });
+    const chunks: Buffer[] = [];
+    let bytes = 0;
+    let settled = false;
+    const fail = (error: Error): void => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      // An unread or unfinished Electron response keeps its native loader until the request is aborted.
+      try { request.abort(); } catch { /* already finished */ }
+      reject(error);
+    };
+    const timer = setTimeout(() => fail(new Error('PERSONAL_UPDATE_FEED_TIMEOUT')), FEED_TIMEOUT_MS);
+    request.on('response', response => {
+      response.on('error', () => fail(new Error('PERSONAL_UPDATE_FEED_UNAVAILABLE')));
+      response.on('aborted', () => fail(new Error('PERSONAL_UPDATE_FEED_UNAVAILABLE')));
+      if (response.statusCode < 200 || response.statusCode > 299) return fail(new Error('PERSONAL_UPDATE_FEED_UNAVAILABLE'));
+      response.on('data', chunk => {
+        bytes += chunk.length;
+        if (bytes > FEED_MAX_BYTES) fail(new Error('PERSONAL_UPDATE_FEED_TOO_LARGE'));
+        else if (!settled) chunks.push(chunk);
+      });
+      response.on('end', () => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        resolve(Buffer.concat(chunks).toString('utf8'));
+      });
+    });
+    request.on('error', error => fail(error));
+    request.end();
+  });
+}
+
 /**
  * `releaseRetryable`: only the updater's own check passes true. Read-only callers (the Agent's status
  * query) must not change failure markers.
@@ -89,10 +133,7 @@ export async function checkPersonalManifest(options: { releaseRetryable?: boolea
   const context = personalUpdateContext();
   if (!context) return null;
   if (fs.existsSync(path.join(context.root, 'recovery-blocked.json'))) throw new Error('PERSONAL_UPDATE_RECOVERY_BLOCKED');
-  const response = await net.fetch(context.policy.feedUrl, { signal: AbortSignal.timeout(15_000), cache: 'no-store' });
-  if (!response.ok) throw new Error('PERSONAL_UPDATE_FEED_UNAVAILABLE');
-  const text = await response.text();
-  if (text.length > 32 * 1024) throw new Error('PERSONAL_UPDATE_FEED_TOO_LARGE');
+  const text = await readPersonalFeed(context.policy.feedUrl);
   const manifest = validatePersonalManifest(JSON.parse(text), context.policy);
   if (manifest.revision <= context.identity.revision) return null;
   // The old app not quitting in time is retried once with the same verified package; see failure.ts.
