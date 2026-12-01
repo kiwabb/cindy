@@ -15,6 +15,7 @@ import { createDesktopCompanionAdapters } from './desktop.js';
 import { captureCompanionOwnerTurn } from './nativeTurns.js';
 import { broadcastLocalPlanningReceipt } from '../localDb/ipc/messages.js';
 import { capturePlanningReceiptOwner, noteLivePlanningReceipt } from './planningReceiptAccess.desktop.js';
+import { filterPlanningList, type BucketCategory, type BucketStatus } from './planningListFilter.js';
 import { createPlanningReceiptStore, createPrivatePlanning, parsePrivatePlanningCommand } from './privatePlanning.js';
 
 const log = createLogger('companion-planning');
@@ -45,7 +46,7 @@ export function createDesktopPlanningTool(deps: {
   confirm(sessionId: string, tool: string, input: unknown): Promise<boolean>;
 }) {
   return async (context: LiziMcpSessionContext, input: {
-    action: 'list' | 'write'; kind?: 'wish' | 'date' | 'bucket'; offset?: number;
+    action: 'list' | 'write'; kind?: 'wish' | 'date' | 'bucket'; offset?: number; category?: BucketCategory; status?: BucketStatus;
     expected_revision?: number; command?: unknown;
   }, signal?: AbortSignal) => {
     signal?.throwIfAborted();
@@ -119,14 +120,14 @@ export function createDesktopPlanningTool(deps: {
         if (await readCanonical() !== botId) throw Error('COMPANION_PLANNING_SCOPE_CHANGED');
         const result = await store.read();
         assertToolTurn(); assertScope();
-        const items = input.kind ? result.items.filter(item => item.kind === input.kind) : result.items;
+        const items = filterPlanningList(result.items, input);
         const offset = input.offset ?? 0;
         return { revision: result.revision, items: items.slice(offset, offset + 5).map(({ sourceId: _source, ...item }) => item),
           next_offset: offset + 5 < items.length ? offset + 5 : null };
       });
     }
 
-    if (!command || expectedRevision === undefined || input.kind !== undefined || input.offset !== undefined)
+    if (!command || expectedRevision === undefined || input.kind !== undefined || input.offset !== undefined || input.category !== undefined || input.status !== undefined)
       throw Error('COMPANION_PLANNING_INVALID_INPUT');
     ownerTurn.assertCanStage();
     const preview = await store.read();
