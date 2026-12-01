@@ -1,6 +1,7 @@
 import type { LiziMcpSessionContext } from './types.js';
 import { registerCompanionPlanningTool, type CompanionPlanningCallback } from './xdt-helper/companion_planning.js';
 import { registerRandomChoiceTool } from './xdt-helper/random_choice.js';
+import { registerTimeInZoneTool } from './xdt-helper/time_in_zone.js';
 import { registerListAvailableModelsTool, type ListAvailableModelsDeps } from './xdt-helper/list_available_models.js';
 import { registerPiRuntimeTools, type PiRuntimeCallbacks } from './xdt-helper/pi_runtime.js';
 import { registerSessionToolCatalogTools, type SessionToolCatalogCallbacks } from './xdt-helper/session_tool_catalog.js';
@@ -646,6 +647,7 @@ export function createXdtHelperMcpServer(
 
   const registry = new XdtHelperToolRegistry();
   registerRandomChoiceTool(registry);
+  registerTimeInZoneTool(registry);
   const none: HelperSurfaceAllow = { categories: new Set() };
   const allowedSurface = async (includePlanning = false): Promise<HelperSurfaceAllow> => {
     const context = resolveLiziMcpSessionContext(sessionCtx);
