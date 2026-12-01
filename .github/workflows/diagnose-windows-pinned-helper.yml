@@ -21,7 +21,7 @@ jobs:
           New-Item -ItemType Directory -Path $root,$other -Force | Out-Null
           $proc=$null
           try {
-            & "$env:WINDIR\Microsoft.NET\Framework64\v4.0.30319\csc.exe" /nologo "/out:$exe" apps/desktop/native/private-directory/PrivateDirectoryHelper.cs
+            & "$env:WINDIR\Microsoft.NET\Framework64\v4.0.30319\csc.exe" /nologo "/out:$exe" (Join-Path $env:GITHUB_WORKSPACE 'apps\desktop\native\private-directory\PrivateDirectoryHelper.cs')
             if($LASTEXITCODE -ne 0){throw 'compile failed'}
             $start=New-Object System.Diagnostics.ProcessStartInfo
             $start.FileName=$exe; $start.Arguments='"'+$root+'"'; $start.UseShellExecute=$false; $start.RedirectStandardInput=$true; $start.RedirectStandardOutput=$true; $start.RedirectStandardError=$true; $start.CreateNoWindow=$true
