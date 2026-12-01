@@ -28,6 +28,7 @@ export function expandPlanningPatch(input: ReturnType<typeof parsePlanningPatch>
 
 const byName = z.discriminatedUnion('operation', [
   z.strictObject({ action: z.literal('by_name'), operation: z.literal('delete'), kind: z.enum(['wish', 'date', 'bucket']), name: z.string().trim().min(1).max(1000) }),
+  z.strictObject({ action: z.literal('by_name'), operation: z.literal('patch'), kind: z.enum(['wish', 'date', 'bucket']), name: z.string().trim().min(1).max(1000), item: patch }),
   z.strictObject({ action: z.literal('by_name'), operation: z.literal('status'), kind: z.enum(['wish', 'bucket']), name: z.string().trim().min(1).max(1000), status: z.enum(['pending', 'fulfilled', 'dismissed', 'done', 'dropped']), note: z.string().max(1000).optional() }),
 ]);
 
@@ -35,6 +36,8 @@ export function parsePlanningByName(input: unknown) {
   const parsed = byName.safeParse(input);
   if (!parsed.success) throw Error('COMPANION_PLANNING_INVALID_INPUT');
   const value = parsed.data;
+  if (value.operation === 'patch' && (value.item.kind !== value.kind || Object.keys(value.item).length < 2))
+    throw Error('COMPANION_PLANNING_INVALID_INPUT');
   if (value.operation === 'status' && ((value.kind === 'wish' && !['pending', 'fulfilled', 'dismissed'].includes(value.status))
     || (value.kind === 'bucket' && !['pending', 'done', 'dropped'].includes(value.status))
     || (value.note !== undefined && (value.kind !== 'bucket' || value.status !== 'done'))))
@@ -48,6 +51,7 @@ export function resolvePlanningByName(input: ReturnType<typeof parsePlanningByNa
   if (!matches.length) throw Error('COMPANION_PLANNING_ITEM_MISSING');
   if (matches.length !== 1) throw Error('COMPANION_PLANNING_AMBIGUOUS');
   const item = matches[0];
+  if (input.operation === 'patch') return { item, command: expandPlanningPatch({ action: 'patch', id: item.id, item: input.item }, item) };
   if (input.operation === 'delete') return { item, command: parsePrivatePlanningCommand({ action: 'delete', id: item.id }) };
   return { item, command: parsePrivatePlanningCommand({ action: 'status', id: item.id, status: input.status, ...(input.note !== undefined ? { note: input.note } : {}) }) };
 }
