@@ -16,7 +16,7 @@ export interface DateOccurrence {
 }
 
 /** Calendar distance for an explicitly selected date; it does not establish relationship history. */
-export function elapsedCalendarDays(start: string, today: string): { days: number; landmark: boolean } {
+export function elapsedCalendarDays(start: string, today: string): { days: number; landmark: boolean; approximateAge?: { years: number; months: number; days: number } } {
   function parse(day: string): number {
     if (!/^\d{4}-\d{2}-\d{2}$/.test(day)) throw Error('COMPANION_DATE_INVALID');
     const value = Date.parse(day + 'T00:00:00Z');
@@ -24,7 +24,11 @@ export function elapsedCalendarDays(start: string, today: string): { days: numbe
     return value;
   }
   const days = (parse(today) - parse(start)) / DAY;
-  return { days, landmark: [1, 7, 30, 100, 365, 730, 1095].includes(days) };
+  const landmark = [1, 7, 30, 100, 365, 730, 1095].includes(days) || (days > 365 && days % 365 === 0);
+  if (days < 0) return { days, landmark };
+  const years = Math.floor(days / 365);
+  const remaining = days % 365;
+  return { days, landmark, approximateAge: { years, months: Math.floor(remaining / 30), days: remaining % 30 } };
 }
 
 export function upcomingPersonalDates(items: readonly PrivatePlanningItem[], today: string, days = 7): DateOccurrence[] {
