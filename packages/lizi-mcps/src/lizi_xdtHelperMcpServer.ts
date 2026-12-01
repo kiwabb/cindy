@@ -3,6 +3,7 @@ import { registerCompanionPlanningTool, type CompanionPlanningCallback } from '.
 import { registerRandomChoiceTool } from './xdt-helper/random_choice.js';
 import { registerMoodNoteTool } from './xdt-helper/mood_note.js';
 import { registerDailyFortuneTool } from './xdt-helper/daily_fortune.js';
+import { registerSceneMusicTool } from './xdt-helper/scene_music.js';
 import { registerTimeInZoneTool } from './xdt-helper/time_in_zone.js';
 import { registerListAvailableModelsTool, type ListAvailableModelsDeps } from './xdt-helper/list_available_models.js';
 import { registerPiRuntimeTools, type PiRuntimeCallbacks } from './xdt-helper/pi_runtime.js';
@@ -651,6 +652,7 @@ export function createXdtHelperMcpServer(
   registerRandomChoiceTool(registry);
   registerMoodNoteTool(registry);
   registerDailyFortuneTool(registry);
+  registerSceneMusicTool(registry);
   registerTimeInZoneTool(registry);
   const none: HelperSurfaceAllow = { categories: new Set() };
   const allowedSurface = async (includePlanning = false): Promise<HelperSurfaceAllow> => {
