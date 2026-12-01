@@ -47,6 +47,24 @@ function query(value = 'keyword') {
 
 afterEach(cleanup);
 
+it('clears an earlier search and source when the keyword is emptied', async () => {
+  const ports = api();
+  ports.list.mockResolvedValue([document]);
+  render(<BotDocumentSettings botId="one" assertCurrent={current} />);
+  await screen.findByText('note.md');
+  const input = screen.getByRole('textbox', { name: label('query') });
+  fireEvent.change(input, { target: { value: 'keyword' } });
+  fireEvent.click(button('search'));
+  fireEvent.click(await screen.findByRole('button', { name: /note.md.*line/ }));
+  await screen.findByRole('region', { name: label('source') });
+  fireEvent.change(input, { target: { value: '' } });
+  expect(screen.queryByRole('region', { name: label('source') })).toBeNull();
+  expect(screen.queryByRole('button', { name: /note.md.*line/ })).toBeNull();
+  fireEvent.focus(window);
+  await waitFor(() => expect(ports.list).toHaveBeenCalledTimes(2));
+  expect(ports.search).toHaveBeenCalledTimes(1);
+});
+
 it('drives import, same-document replacement, search, approved source, delete confirmation, and rebuild', async () => {
   const ports = api();
   ports.import.mockResolvedValue({ status: 'review', reviewId: 'preview-id', filename: document.filename, text: 'previewed bytes' });

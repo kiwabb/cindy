@@ -255,7 +255,14 @@ function ScopedDocuments({ botId, assertCurrent }: Props) {
         <div className="flex flex-wrap items-center gap-2">
           <div className="min-w-0 flex-1">
             <Input size="md" ariaLabel={t('bots.documents.query')} placeholder={t('bots.documents.query')}
-              value={query} maxLength={512} disabled={busy} onChange={setQuery}
+              value={query} maxLength={512} disabled={busy} onChange={value => {
+                setQuery(value);
+                if (!value.trim()) {
+                  lastSearch.current = '';
+                  setResults(null);
+                  setSource(null);
+                }
+              }}
               onKeyDown={event => {
                 if (event.key === 'Enter' && !event.nativeEvent.isComposing) {
                   event.preventDefault();
