@@ -74,7 +74,6 @@ function harness() {
     agentInputCoordinatorHolder: coordinator, inputCoordinator: coordinator,
     PERMISSION_INTERACTION_TIMEOUT_MS: 10 * MINUTE,
     installDesktopInteractionHandler,
-    dispatcherNoticeInterceptQuestion,
     shouldNotifyAgentIslandForSession: () => false,
     // No teammate hooks are registered here, so questions stay with the owner card as in production.
     dispatcherNoticeInterceptQuestion,
