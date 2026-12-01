@@ -18,3 +18,16 @@ export function filterPlanningList<T extends Pick<PrivatePlanningItem, 'kind' | 
     && (!filter.category || item.category === filter.category)
     && (!filter.status || item.status === filter.status));
 }
+
+/** Counts only shared-list entries, without returning their contents. */
+export function bucketStatistics(items: readonly Pick<PrivatePlanningItem, 'kind' | 'status'>[]) {
+  const stats = { pending: 0, done: 0, dropped: 0, total: 0 };
+  for (const item of items) {
+    if (item.kind !== 'bucket') continue;
+    if (item.status !== 'pending' && item.status !== 'done' && item.status !== 'dropped')
+      throw Error('COMPANION_PLANNING_INVALID_INPUT');
+    stats[item.status]++;
+    stats.total++;
+  }
+  return stats;
+}

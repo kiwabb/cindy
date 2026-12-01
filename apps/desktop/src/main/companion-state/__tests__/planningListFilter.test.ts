@@ -1,7 +1,10 @@
 import { describe, expect, it } from 'vitest';
-import { filterPlanningList } from '../planningListFilter.js';
+import { filterPlanningList, bucketStatistics } from '../planningListFilter.js';
 
 describe('planning list filter',()=>{
+  it('reports zero counts for an empty shared list',()=>{
+    expect(bucketStatistics([])).toEqual({pending:0,done:0,dropped:0,total:0});
+  });
   it('keeps an empty list empty and rejects filters without bucket scope',()=>{
     expect(filterPlanningList([],{kind:'bucket',category:'travel',status:'pending'})).toEqual([]);
     expect(()=>filterPlanningList([],{kind:'wish',category:'food'})).toThrow('COMPANION_PLANNING_INVALID_INPUT');

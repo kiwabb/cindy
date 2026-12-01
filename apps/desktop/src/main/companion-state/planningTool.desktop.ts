@@ -15,7 +15,7 @@ import { createDesktopCompanionAdapters } from './desktop.js';
 import { captureCompanionOwnerTurn } from './nativeTurns.js';
 import { broadcastLocalPlanningReceipt } from '../localDb/ipc/messages.js';
 import { capturePlanningReceiptOwner, noteLivePlanningReceipt } from './planningReceiptAccess.desktop.js';
-import { filterPlanningList, type BucketCategory, type BucketStatus } from './planningListFilter.js';
+import { bucketStatistics, filterPlanningList, type BucketCategory, type BucketStatus } from './planningListFilter.js';
 import { createPlanningReceiptStore, createPrivatePlanning, parsePrivatePlanningCommand } from './privatePlanning.js';
 
 const log = createLogger('companion-planning');
@@ -46,7 +46,7 @@ export function createDesktopPlanningTool(deps: {
   confirm(sessionId: string, tool: string, input: unknown): Promise<boolean>;
 }) {
   return async (context: LiziMcpSessionContext, input: {
-    action: 'list' | 'write'; kind?: 'wish' | 'date' | 'bucket'; offset?: number; category?: BucketCategory; status?: BucketStatus;
+    action: 'list' | 'stats' | 'write'; kind?: 'wish' | 'date' | 'bucket'; offset?: number; category?: BucketCategory; status?: BucketStatus;
     expected_revision?: number; command?: unknown;
   }, signal?: AbortSignal) => {
     signal?.throwIfAborted();
@@ -114,6 +114,16 @@ export function createDesktopPlanningTool(deps: {
 
     // Recheck the lane under the existing bot lock. Holding this lock is
     // synchronous wrt profile mutations but never spans a user interaction.
+    if (input.action === 'stats') {
+      if ((input.kind !== undefined && input.kind !== 'bucket') || input.command !== undefined || input.expected_revision !== undefined || input.offset !== undefined || input.category !== undefined || input.status !== undefined)
+        throw Error('COMPANION_PLANNING_INVALID_INPUT');
+      return withBotProfileLocks([botId], async () => {
+        if (await readCanonical() !== botId) throw Error('COMPANION_PLANNING_SCOPE_CHANGED');
+        const result = await store.read();
+        assertToolTurn(); assertScope();
+        return { revision: result.revision, ...bucketStatistics(result.items) };
+      });
+    }
     if (input.action === 'list') {
       if (input.command !== undefined || input.expected_revision !== undefined) throw Error('COMPANION_PLANNING_INVALID_INPUT');
       return withBotProfileLocks([botId], async () => {
