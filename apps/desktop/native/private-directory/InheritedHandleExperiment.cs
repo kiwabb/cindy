@@ -12,7 +12,8 @@ internal static class InheritedHandleExperiment {
   static bool Same(Native.INFO a,Native.INFO b) { return a.Volume==b.Volume && a.IndexHigh==b.IndexHigh && a.IndexLow==b.IndexLow; }
   static SafeFileHandle OpenRoot(string path) { return Native.Open(null,@"\??\"+path,0x00100081,1,1); }
   static void Send(Process p,string value) { var b=System.Text.Encoding.ASCII.GetBytes(value+"\n"); p.StandardInput.BaseStream.Write(b,0,b.Length); p.StandardInput.BaseStream.Flush(); }
-  static string Receive() { var b=new System.Text.StringBuilder(); var input=Console.OpenStandardInput(); int c; while((c=input.ReadByte())>=0 && c!=10) { if(c>127) throw new IOException("invalid byte"); b.Append((char)c); } return b.ToString(); }
+  static readonly StreamReader input=new StreamReader(Console.OpenStandardInput(),new System.Text.UTF8Encoding(false,true),true);
+  static string Receive() { return input.ReadLine(); }
   static int Worker() {
     long raw=long.Parse(Receive());
     using(var root=new SafeFileHandle(new IntPtr(raw),true)) {
