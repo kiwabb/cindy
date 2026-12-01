@@ -1,4 +1,4 @@
-import { setCompanionDocumentAuthorization } from '../companion-state/knowledgeDocumentIpc.desktop.js';
+import { setCompanionDocumentAuthorization, setCompanionDocumentSessionReader } from '../companion-state/knowledgeDocumentIpc.desktop.js';
 import { createCompanionMemoryPreview, installCompanionMemoryPreview } from './companionMemoryPreview.js';
 import { createCompanionSubscriptionPort } from '../maker-host/companion-subscription-port.js';
 import { getDeviceId as getStableCompanionDeviceId } from '../authManager.js';
@@ -6092,6 +6092,7 @@ const memoryPreview = createCompanionMemoryPreview({
 });
 installCompanionMemoryPreview(memoryPreview);
 setNativeMemorySelectionResolver(id => companionMemoryRuntime.hasSelection(id));
+setCompanionDocumentSessionReader(id => getMakerIfReady()?.getSession(id));
 setCompanionDocumentAuthorization((ownerId, botId, sessionId) =>
   companionMemoryRuntime.captureDocumentAuthorization(ownerId, botId, sessionId));
 onAppSessionInvalidated(() => { memoryPreview.dispose(); companionMemoryRuntime.dispose(); invalidateBotMemoryAccess(); });

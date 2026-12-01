@@ -2,7 +2,7 @@ import { EventEmitter } from 'node:events';
 import { syncBuiltinESMExports } from 'node:module';
 import { BrowserWindow } from 'electron';
 import * as appSessionState from '../../../appSessionState.js';
-import { setCompanionDocumentAuthorization } from '../../../companion-state/knowledgeDocumentIpc.desktop.js';
+import { setCompanionDocumentAuthorization, setCompanionDocumentSessionReader } from '../../../companion-state/knowledgeDocumentIpc.desktop.js';
 import { seedBotReadPositions, markBotReadPositions, pruneBotReadState as pruneHostBotReads } from '../../../maker-ipc/botReadStateStore';
 import { listBotDelegationHistory } from '../../../maker-ipc/botDelegationHistory';
 import { readBotResponsibilityScope } from '../../../maker-ipc/botTaskCreation';
@@ -5796,6 +5796,55 @@ it('rejects a roster read before DbClient publication instead of reporting no bu
 
 /** Real SQLite fixture and production registered document handlers. The window and grant are controlled. */
 describe('registered companion document review', () => {
+  // Existing production IPC plus the SQLite fixture: management requires a
+  // canonical local companion, but does not require a running chat binding.
+  it('lists documents without an active model binding while still rejecting a remote canonical session', async () => {
+    const before = appSessionState.getActiveAppSession();
+    const session = vi.spyOn(appSessionState, 'getActiveAppSession').mockReturnValue({ ...before, dataOwnerId: 'owner-a' });
+    const fixtureRoot = appSessionState.ownerScopedUserDataPath();
+    mkdirSync(fixtureRoot, { recursive: true });
+    const root = await fsPromises.realpath(fixtureRoot);
+    const ownerRoot = vi.spyOn(appSessionState, 'ownerScopedUserDataPath').mockImplementation((...parts) => join(root, ...parts));
+    const event = { sender: Object.assign(new EventEmitter(), { id: 112 }), senderFrame: {} };
+    try {
+      const canonical = await invoke('local-db:bots:create-canonical-session', {
+        botId: 'bot-1', expectedCanonicalSessionId: null, expectedProfileVersion: 1,
+      });
+    h.sqlite!.prepare("UPDATE bot_profile_versions SET capabilities_json = json_set(capabilities_json, '$.projectMode', json('true')) WHERE bot_id = ?").run('bot-1');
+      h.documentDbOwner = 'owner-a';
+      setCompanionDocumentAuthorization(() => undefined);
+      setCompanionDocumentSessionReader(() => undefined);
+      const request = { botId: 'bot-1' };
+      await expect(invoke('local-db:bots:documents:list', request, event)).resolves.toEqual([]);
+      const picked = join(root, 'local-access.txt');
+      writeFileSync(picked, 'approved fixture words');
+      vi.mocked(BrowserWindow.fromWebContents).mockReturnValueOnce({ isDestroyed: () => false } as BrowserWindow);
+      h.showOpenDialog.mockResolvedValueOnce({ canceled: false, filePaths: [picked] });
+      const review = await invoke('local-db:bots:documents:import', request, event);
+      expect(review).toMatchObject({ status: 'review', text: 'approved fixture words' });
+      await expect(invoke('local-db:bots:documents:finish-import', { ...request, reviewId: review.reviewId, approved: true }, event))
+        .resolves.toMatchObject({ status: 'imported' });
+      await expect(invoke('local-db:bots:documents:list', request, event)).resolves.toMatchObject([{ filename: 'local-access.txt' }]);
+      vi.mocked(BrowserWindow.fromWebContents).mockReturnValueOnce({ isDestroyed: () => false } as BrowserWindow);
+      h.showOpenDialog.mockResolvedValueOnce({ canceled: false, filePaths: [picked] });
+      const pending = await invoke('local-db:bots:documents:import', request, event);
+      h.sqlite!.prepare('UPDATE bot_profiles SET hidden_at = 1 WHERE id = ?').run('bot-1');
+      await expect(invoke('local-db:bots:documents:finish-import', { ...request, reviewId: pending.reviewId, approved: true }, event))
+        .rejects.toMatchObject({ code: 'PERMISSION_DENIED' });
+      h.sqlite!.prepare('UPDATE bot_profiles SET hidden_at = NULL WHERE id = ?').run('bot-1');
+      await expect(invoke('local-db:bots:documents:list', request, event)).resolves.toHaveLength(1);
+      setCompanionDocumentSessionReader(() => ({ remoteHostId: 'remote-host' }));
+      await expect(invoke('local-db:bots:documents:list', request, event)).rejects.toMatchObject({ code: 'PERMISSION_DENIED' });
+      setCompanionDocumentSessionReader(() => undefined);
+      h.sqlite!.prepare('UPDATE sessions SET agent_device_id = ? WHERE id = ?').run('remote-device', canonical.canonicalSessionId);
+      await expect(invoke('local-db:bots:documents:list', request, event)).rejects.toMatchObject({ code: 'PERMISSION_DENIED' });
+    } finally {
+      ownerRoot.mockRestore();
+      session.mockRestore();
+      rmSync(join(root, 'local-access.txt'), { force: true });
+      rmSync(join(root, 'companion-state'), { recursive: true, force: true });
+    }
+  });
   it.each(['hidden', 'unlinked', 'unchanged', 'expired', 'expire-in-flight', 'expire-before-rename', 'revoke-before-rename', 'cancel-in-flight'] as const)('fences publication after confirmation when canonical state is %s', async state => {
     const before = appSessionState.getActiveAppSession();
     const session = vi.spyOn(appSessionState, 'getActiveAppSession').mockReturnValue({ ...before, dataOwnerId: 'owner-a' });
@@ -5814,6 +5863,7 @@ describe('registered companion document review', () => {
     const canonical = await invoke('local-db:bots:create-canonical-session', {
       botId: 'bot-1', expectedCanonicalSessionId: null, expectedProfileVersion: 1,
     });
+    h.sqlite!.prepare("UPDATE bot_profile_versions SET capabilities_json = json_set(capabilities_json, '$.projectMode', json('true')) WHERE bot_id = ?").run('bot-1');
     setCompanionDocumentAuthorization((owner, bot, id) => owner === 'owner-a' && bot === 'bot-1' && id === canonical.canonicalSessionId
       ? { authorizationEpoch: 'test-epoch', assertCurrent: () => onGrantCheck() } : undefined);
     let onGrantCheck = () => {};

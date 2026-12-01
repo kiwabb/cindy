@@ -745,6 +745,18 @@ describe('companion document host', () => {
     expect(await host.search({ botId: 'bot', query: 'gamma' })).toEqual({ mode: 'lexical-bm25', hits: [] });
   }));
 
+  it('does not return document reads after the canonical authorization is revoked', () => fixture(async root => {
+    const { host, choose, assertAuthorized } = documentHost(root);
+    expect((await host.import({ botId: 'bot' }, choose)).status).toBe('imported');
+    const result = await host.search({ botId: 'bot', query: 'alpha' });
+    const citation = result.hits[0]!.citation;
+    assertAuthorized.mockRejectedValue(new Error('canonical revoked'));
+    await expect(host.list({ botId: 'bot' })).rejects.toThrow('canonical revoked');
+    await expect(host.search({ botId: 'bot', query: 'alpha' })).rejects.toThrow('canonical revoked');
+    await expect(host.open({ botId: 'bot', citation })).rejects.toThrow('canonical revoked');
+    await expect(host.rebuild({ botId: 'bot' })).rejects.toThrow('canonical revoked');
+  }));
+
   it('rejects injected paths and authority, wrong bots, cancellation, invalid UTF-8 and excess bytes before persistence', () => fixture(async root => {
     const { host, choose, read, resolve } = documentHost(root);
     for (const field of ['path', 'ownerRoot', 'authorizationEpoch', 'ticket']) {

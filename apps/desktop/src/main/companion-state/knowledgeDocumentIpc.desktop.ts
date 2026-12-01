@@ -1,4 +1,6 @@
 import { randomUUID } from 'node:crypto';
+import { realpathSync } from 'node:fs';
+import path from 'node:path';
 import { BrowserWindow, dialog, ipcMain, type IpcMainInvokeEvent, type OpenDialogOptions } from 'electron';
 import { and, eq, isNull } from 'drizzle-orm';
 import { COMPANION_DOCUMENT_CHANNELS } from '../../shared/companionDocuments.js';
@@ -6,8 +8,9 @@ import { isIpcError } from '../../shared/ipc-errors.js';
 import { activeOwnerScopeKey, getActiveAppSession, onAppSessionInvalidated, ownerScopedUserDataPath } from '../appSessionState.js';
 import { isDeviceLinkInvoke } from '../device-link/invoke-context.js';
 import { getCurrentDbClientSnapshot } from '../localDb/client/current.js';
-import { botProfiles, botSessionLinks, sessions } from '../localDb/schema.js';
+import { botProfiles, botProfileVersions, botSessionLinks, sessions } from '../localDb/schema.js';
 import { assertTrustedAppRendererEvent } from '../security/trustedAppRenderer.js';
+import { assertExclusiveBotWorkspace } from '../maker-ipc/botMemoryAccess.js';
 import { throwIpcError } from '../utils/ipcValidate.js';
 import { createCompanionDocumentHost, parseDocumentReview, readSelectedDocument, type PreparedDocumentImport } from './knowledgeDocumentHost.js';
 
@@ -22,6 +25,13 @@ class DocumentReviewEnded extends Error {
 type Authorization = { authorizationEpoch: string; assertCurrent(): void };
 type CapturePrivateAuthorization = (ownerId: string, botId: string, sessionId: string) => Authorization | undefined;
 let capturePrivateAuthorization: CapturePrivateAuthorization = () => undefined;
+type LocalSession = { remoteHostId?: string | null; agentDeviceId?: string | null };
+let readLiveSession: ((sessionId: string) => LocalSession | undefined) | undefined;
+/** Main-only reader; an unconfigured host cannot grant independent access. */
+export function setCompanionDocumentSessionReader(reader: (sessionId: string) => LocalSession | undefined): void {
+  readLiveSession = reader;
+}
+
 
 /** Set by the already-authorized local companion runtime, never by IPC or a model. */
 export function setCompanionDocumentAuthorization(capture: CapturePrivateAuthorization): void {
@@ -66,34 +76,75 @@ export function registerCompanionDocumentIpc(captureOwner: () => { userDataDir: 
             || activeOwnerScopeKey() !== ownerGeneration || ownerScopedUserDataPath() !== owner.userDataDir)
             throwIpcError('PRECONDITION_FAILED', 'Private companion owner changed');
         };
-        const readCanonical = () => db.client.drizzle.select({ id: sessions.id })
+        const readCanonical = () => db.client.drizzle.select({ id: sessions.id, config: botProfileVersions.capabilitiesJson, workDir: sessions.workingDir })
           .from(botProfiles)
+          .innerJoin(botProfileVersions, and(eq(botProfileVersions.botId, botProfiles.id),
+            eq(botProfileVersions.version, botProfiles.currentVersion)))
           .innerJoin(botSessionLinks, eq(botSessionLinks.botId, botProfiles.id))
           .innerJoin(sessions, eq(sessions.id, botSessionLinks.sessionId))
           .where(and(eq(botProfiles.id, botId), eq(botProfiles.status, 'active'),
             isNull(botProfiles.hiddenAt), eq(botProfiles.canonicalSessionId, sessions.id),
             eq(botSessionLinks.role, 'canonical'), isNull(botSessionLinks.archivedAt),
-            eq(sessions.source, 'bot'), eq(sessions.status, 'active'))).limit(2);
+            eq(sessions.source, 'bot'), eq(sessions.status, 'active'),
+            isNull(sessions.remoteHostId), isNull(sessions.agentDeviceId))).limit(2);
+        const isPrivateProject = (row: { config: string } | undefined) => {
+          try { return !!row && JSON.parse(row.config).projectMode === true; } catch { return false; }
+        };
         assertOwner();
         const initial = await readCanonical();
         assertOwner();
-        const sessionId = initial.length === 1 ? initial[0]!.id : undefined;
-        const approval = sessionId ? capturePrivateAuthorization(ownerId, botId, sessionId) : undefined;
-        if (!approval) throwIpcError('PERMISSION_DENIED', 'Private companion access required');
+        const sessionId = initial.length === 1 && isPrivateProject(initial[0]) ? initial[0]!.id : undefined;
+        if (!sessionId) throwIpcError('PERMISSION_DENIED', 'Private companion access required');
+        // A local settings operation has its own scope. A running memory grant,
+        // when present, remains a revocation fence but is not required to browse.
+        let approval: Authorization | undefined;
+        try { approval = capturePrivateAuthorization(ownerId, botId, sessionId); }
+        catch { /* Stale chat bindings do not grant or block independent local settings. */ }
+        const workspace = path.join(owner.userDataDir, 'bots', botId, 'workspace');
+        const sessionReader = readLiveSession;
+        if (!approval && !sessionReader) throwIpcError('PERMISSION_DENIED', 'Local session status unavailable');
+        const capturedLiveSession = sessionReader?.(sessionId);
+        const assertLiveSession = () => {
+          if (approval) return;
+          const live = sessionReader?.(sessionId);
+          if (live !== capturedLiveSession || live?.remoteHostId || live?.agentDeviceId)
+            throwIpcError('PERMISSION_DENIED', 'Local companion execution required');
+        };
+        assertLiveSession();
+        const assertLocalWorkspace = (row: { workDir: string | null } | undefined) => {
+          if (approval) return;
+          if (row?.workDir !== workspace || realpathSync(workspace) !== workspace)
+            throwIpcError('PERMISSION_DENIED', 'Private companion workspace required');
+        };
+        assertLocalWorkspace(initial[0]);
+        const assertExclusiveWorkspace = async () => {
+          if (approval) return;
+          const rows = await db.client.drizzle.select({ id: sessions.id, botId: botSessionLinks.botId,
+            workingDir: sessions.workingDir, projectDir: sessions.projectDir })
+            .from(sessions).leftJoin(botSessionLinks, eq(botSessionLinks.sessionId, sessions.id));
+          assertOwner();
+          assertExclusiveBotWorkspace(workspace, botId, rows);
+        };
+        if (!approval) { await assertExclusiveWorkspace(); assertOwner(); }
+        const authorizationEpoch = approval?.authorizationEpoch ?? randomUUID();
         const assertCurrent = () => {
           assertOwner();
-          approval.assertCurrent();
+          approval?.assertCurrent();
+          assertLiveSession();
+          assertLocalWorkspace(initial[0]);
         };
         async function assertAuthorized() {
           assertCurrent();
           const live = await readCanonical();
           assertCurrent();
-          if (live.length !== 1 || live[0]!.id !== sessionId)
+          if (live.length !== 1 || live[0]!.id !== sessionId || !isPrivateProject(live[0]))
             throwIpcError('PERMISSION_DENIED', 'The private companion is no longer current');
+          assertLocalWorkspace(live[0]);
+          if (!approval) { await assertExclusiveWorkspace(); assertCurrent(); }
         }
         assertCurrent();
         return { ownerRoot: owner.userDataDir, scope: { ownerId, botId },
-          authorizationEpoch: approval.authorizationEpoch, assertCurrent, assertAuthorized };
+          authorizationEpoch, assertCurrent, assertAuthorized };
       },
     });
   }
