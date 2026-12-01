@@ -36,10 +36,7 @@ jobs:
       - name: Checkout source
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          # Migration freezing checks compare commits and trees across history, never old
-          # file contents, so fetch every commit but only the blobs this checkout uses.
           fetch-depth: 0
-          filter: blob:none
           lfs: true
           persist-credentials: false
 

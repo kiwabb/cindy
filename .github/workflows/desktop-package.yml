@@ -27,22 +27,20 @@ jobs:
       github.repository == 'kiwabb/cindy' &&
       (github.ref == 'refs/heads/main' ||
       (github.event_name == 'workflow_dispatch' && !inputs.publish))
-    # The maintainer's Apple Silicon Mac. Hosted macOS runners have too little memory
-    # for the concurrent main and renderer bundles. This repository is public, so fork
-    # pull requests must keep requiring approval before any workflow runs.
-    runs-on: [self-hosted, macOS, ARM64, cindy-mac]
+    runs-on: macos-26
     timeout-minutes: 90
     env:
       # Installed apps fetch engines on demand. Packaging stages its own pinned ripgrep.
       XDT_SKIP_AGENT_BIN_INSTALL: '1'
+      # Hosted macOS runners have 7 GB of memory. Bundling every Vite target at once
+      # pushes them into swap, so this runner builds the targets one after another.
+      CINDY_PACKAGE_SERIAL_BUNDLES: '1'
     steps:
       - name: Checkout source
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          # Migration freezing checks compare commits and trees across history, never old
-          # file contents, so fetch every commit but only the blobs this checkout uses.
+          # Migration freezing checks need their historical baseline commit.
           fetch-depth: 0
-          filter: blob:none
           lfs: true
           persist-credentials: false
 
@@ -54,8 +52,9 @@ jobs:
       - name: Setup Node.js
         uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
         with:
-          # The pnpm store stays on this machine between runs.
           node-version: 24
+          cache: pnpm
+          cache-dependency-path: pnpm-lock.yaml
 
       - name: Check native Apple Silicon runner
         run: node -e 'if (process.platform !== "darwin" || process.arch !== "arm64") process.exit(1)'
@@ -77,7 +76,11 @@ jobs:
           GITHUB_TOKEN: ${{ github.token }}
         # Keep the official 0.0.0 sentinel. The signed personal identity carries its own revision.
         # The existing packager applies ad-hoc signing and retains its packaged smoke test.
-        run: pnpm release:package --platform darwin --arch arm64 --region global --no-sign
+        run: |
+          # TRIAL ONLY: sample memory while packaging.
+          sysctl hw.memsize hw.ncpu
+          (while :; do echo "[mem] $(date +%T) $(memory_pressure | tail -1) swap: $(sysctl -n vm.swapusage)"; sleep 30; done) &
+          pnpm release:package --platform darwin --arch arm64 --region global --no-sign
 
       - name: Create and verify installation DMG
         working-directory: apps/desktop/release/artifacts/global/unversioned/darwin-arm64

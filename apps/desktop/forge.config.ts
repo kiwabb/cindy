@@ -2238,8 +2238,9 @@ const config: ForgeConfig = {
     ...(usePrebuiltPersonalInterface ? [] : [new VitePlugin({
       // Dev keeps all watcher targets in one process. Build them serially at
       // startup so the initial graph does not multiply the same high baseline;
-      // packaged builds retain Forge's normal concurrency.
-      concurrent: isDev ? false : true,
+      // packaged builds retain Forge's normal concurrency unless the host asks
+      // for one target at a time (CI runners with little memory).
+      concurrent: isDev || process.env.CINDY_PACKAGE_SERIAL_BUNDLES === '1' ? false : true,
       build: [
         {
           entry: 'src/main/index.ts',
