@@ -4,9 +4,11 @@ import type { LiziMcpSessionContext } from '../types.js';
 import { errorPayload, okPayload } from './_payload.js';
 
 export interface CompanionPlanningInput {
-  action: 'list' | 'stats' | 'write';
+  action: 'list' | 'stats' | 'upcoming' | 'write';
   kind?: 'wish' | 'date' | 'bucket';
   offset?: number;
+  days?: number;
+  timezone?: string;
   category?: 'general' | 'travel' | 'food' | 'experience' | 'milestone';
   status?: 'pending' | 'done' | 'dropped';
   expected_revision?: number;
@@ -20,11 +22,13 @@ export function registerCompanionPlanningTool(registry: XdtHelperToolRegistry, c
   registry.register({
     name: 'companion_planning',
     category: 'bots',
-    description: '仅在主人明确要求查看或管理时调用。作用范围为本机伙伴主对话和这位伙伴的私有心愿、个人日期、共同清单。list 按 kind（wish/date/bucket）分页并返回 revision；kind=bucket 时可按 category 和 status 筛选，未指定筛选则保留原有全部状态；每页 5 条，使用 next_offset。stats 统计共同清单待完成、已完成、放弃和总数，不返回记录正文。write 需 expected_revision 和 command，支持 action:put（新增不传 id，纠正传已有 id）、delete 或 status。put 的 item：wish={kind,text,urgency:low/medium/high}；date={kind,label,date:YYYY-MM-DD,yearly}；bucket={kind,text,category:general/travel/food/experience/milestone,note,tags}。delete 传 id；status 传 id 和新状态，心愿 pending/fulfilled/dismissed，清单 pending/done/dropped；清单从 pending 改为 done 时可传 note 作为完成备注。可省略的默认值为 medium、yearly=false、general、空备注和空标签。一次主人轮次暂存一项，经 Cindy 主人确认，成功完成后才保存。返回 staged 时只说明已暂存，不能称已写入。无自动提醒。',
+    description: '仅在主人明确要求查看或管理时调用。作用范围为本机伙伴主对话和这位伙伴的私有心愿、个人日期、共同清单。list 按 kind（wish/date/bucket）分页并返回 revision；kind=bucket 时可按 category 和 status 筛选，未指定筛选则保留原有全部状态；每页 5 条，使用 next_offset。upcoming 查询个人日期的近期发生时间，默认未来7天、使用本机时区，可指定 days（0–366）和 IANA timezone，分页返回。stats 统计共同清单待完成、已完成、放弃和总数，不返回记录正文。write 需 expected_revision 和 command，支持 action:put（新增不传 id，纠正传已有 id）、delete 或 status。put 的 item：wish={kind,text,urgency:low/medium/high}；date={kind,label,date:YYYY-MM-DD,yearly}；bucket={kind,text,category:general/travel/food/experience/milestone,note,tags}。delete 传 id；status 传 id 和新状态，心愿 pending/fulfilled/dismissed，清单 pending/done/dropped；清单从 pending 改为 done 时可传 note 作为完成备注。可省略的默认值为 medium、yearly=false、general、空备注和空标签。一次主人轮次暂存一项，经 Cindy 主人确认，成功完成后才保存。返回 staged 时只说明已暂存，不能称已写入。无自动提醒。',
     inputShape: {
-      action: z.enum(['list', 'stats', 'write']),
+      action: z.enum(['list', 'stats', 'upcoming', 'write']),
       kind: z.enum(['wish', 'date', 'bucket']).optional(),
       offset: z.number().int().min(0).optional(),
+      days: z.number().int().min(0).max(366).optional(),
+      timezone: z.string().trim().min(1).max(80).optional(),
       category: z.enum(['general','travel','food','experience','milestone']).optional(),
       status: z.enum(['pending','done','dropped']).optional(),
       expected_revision: z.number().int().min(0).optional(),

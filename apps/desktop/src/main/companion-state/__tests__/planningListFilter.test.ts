@@ -19,3 +19,9 @@ it('appends completion notes without exceeding the stored note limit', async()=>
   expect(appendCompletionNote('a','')).toBe('a');
   expect(()=>appendCompletionNote('x'.repeat(1000),'b')).toThrow('COMPANION_PLANNING_INVALID_INPUT');
 });
+
+it('computes an empty upcoming date window and rejects invalid windows', async()=>{
+  const { upcomingPersonalDates } = await import('../originalOutreach.js');
+  expect(upcomingPersonalDates([], '2026-01-01', 7)).toEqual([]);
+  expect(()=>upcomingPersonalDates([], '2026-01-01', 367)).toThrow('COMPANION_DATE_WINDOW_INVALID');
+});

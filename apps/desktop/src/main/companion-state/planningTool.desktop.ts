@@ -16,6 +16,8 @@ import { captureCompanionOwnerTurn } from './nativeTurns.js';
 import { broadcastLocalPlanningReceipt } from '../localDb/ipc/messages.js';
 import { capturePlanningReceiptOwner, noteLivePlanningReceipt } from './planningReceiptAccess.desktop.js';
 import { appendCompletionNote, bucketStatistics, filterPlanningList, type BucketCategory, type BucketStatus } from './planningListFilter.js';
+import { localClock } from './planning.js';
+import { upcomingPersonalDates } from './originalOutreach.js';
 import { createPlanningReceiptStore, createPrivatePlanning, parsePrivatePlanningCommand } from './privatePlanning.js';
 
 const log = createLogger('companion-planning');
@@ -46,7 +48,7 @@ export function createDesktopPlanningTool(deps: {
   confirm(sessionId: string, tool: string, input: unknown): Promise<boolean>;
 }) {
   return async (context: LiziMcpSessionContext, input: {
-    action: 'list' | 'stats' | 'write'; kind?: 'wish' | 'date' | 'bucket'; offset?: number; category?: BucketCategory; status?: BucketStatus;
+    action: 'list' | 'stats' | 'upcoming' | 'write'; kind?: 'wish' | 'date' | 'bucket'; offset?: number; category?: BucketCategory; status?: BucketStatus; days?: number; timezone?: string;
     expected_revision?: number; command?: unknown;
   }, signal?: AbortSignal) => {
     signal?.throwIfAborted();
@@ -114,8 +116,24 @@ export function createDesktopPlanningTool(deps: {
 
     // Recheck the lane under the existing bot lock. Holding this lock is
     // synchronous wrt profile mutations but never spans a user interaction.
+    if (input.action === 'upcoming') {
+      if ((input.kind !== undefined && input.kind !== 'date') || input.command !== undefined || input.expected_revision !== undefined || input.category !== undefined || input.status !== undefined)
+        throw Error('COMPANION_PLANNING_INVALID_INPUT');
+      return withBotProfileLocks([botId], async () => {
+        if (await readCanonical() !== botId) throw Error('COMPANION_PLANNING_SCOPE_CHANGED');
+        const result = await store.read();
+        assertToolTurn(); assertScope();
+        const timezone = input.timezone ?? Intl.DateTimeFormat().resolvedOptions().timeZone;
+        let today: string;
+        try { today = localClock(Date.now(), timezone).day; }
+        catch { throw Error('COMPANION_PLANNING_INVALID_INPUT'); }
+        const occurrences = upcomingPersonalDates(result.items, today, input.days ?? 7);
+        const offset = input.offset ?? 0;
+        return { revision: result.revision, timezone, today, items: occurrences.slice(offset, offset + 5), next_offset: offset + 5 < occurrences.length ? offset + 5 : null };
+      });
+    }
     if (input.action === 'stats') {
-      if ((input.kind !== undefined && input.kind !== 'bucket') || input.command !== undefined || input.expected_revision !== undefined || input.offset !== undefined || input.category !== undefined || input.status !== undefined)
+      if ((input.kind !== undefined && input.kind !== 'bucket') || input.command !== undefined || input.expected_revision !== undefined || input.offset !== undefined || input.category !== undefined || input.status !== undefined || input.days !== undefined || input.timezone !== undefined)
         throw Error('COMPANION_PLANNING_INVALID_INPUT');
       return withBotProfileLocks([botId], async () => {
         if (await readCanonical() !== botId) throw Error('COMPANION_PLANNING_SCOPE_CHANGED');
@@ -125,7 +143,7 @@ export function createDesktopPlanningTool(deps: {
       });
     }
     if (input.action === 'list') {
-      if (input.command !== undefined || input.expected_revision !== undefined) throw Error('COMPANION_PLANNING_INVALID_INPUT');
+      if (input.command !== undefined || input.expected_revision !== undefined || input.days !== undefined || input.timezone !== undefined) throw Error('COMPANION_PLANNING_INVALID_INPUT');
       return withBotProfileLocks([botId], async () => {
         if (await readCanonical() !== botId) throw Error('COMPANION_PLANNING_SCOPE_CHANGED');
         const result = await store.read();
@@ -137,7 +155,7 @@ export function createDesktopPlanningTool(deps: {
       });
     }
 
-    if (!command || expectedRevision === undefined || input.kind !== undefined || input.offset !== undefined || input.category !== undefined || input.status !== undefined)
+    if (!command || expectedRevision === undefined || input.kind !== undefined || input.offset !== undefined || input.category !== undefined || input.status !== undefined || input.days !== undefined || input.timezone !== undefined)
       throw Error('COMPANION_PLANNING_INVALID_INPUT');
     ownerTurn.assertCanStage();
     const preview = await store.read();
