@@ -12,11 +12,11 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
-          ref: d9ff2bd8031c24e6eb28f8099e128d8cfeffb5f5
+          ref: f43d4d4694af8b86156a8fffb0af217815bca032
       - name: Compile and exercise persistent helper
         shell: pwsh
         run: |
-          if ((git rev-parse HEAD).Trim() -ne 'd9ff2bd8031c24e6eb28f8099e128d8cfeffb5f5') { throw 'wrong commit' }
+          if ((git rev-parse HEAD).Trim() -ne 'f43d4d4694af8b86156a8fffb0af217815bca032') { throw 'wrong commit' }
           $base=Join-Path $env:RUNNER_TEMP 'cindy-pinned-helper'; $root=Join-Path $base 'workspace'; $other=Join-Path $base 'other'; $exe=Join-Path $base 'helper.exe'
           New-Item -ItemType Directory -Path $root,$other -Force | Out-Null
           $proc=$null
@@ -35,8 +35,24 @@ jobs:
             $proc.StandardInput.WriteLine('CREATE item.txt Zml4dHVyZQ=='); if($proc.StandardOutput.ReadLine() -ne 'CREATED'){throw 'create failed'}
             $proc.StandardInput.WriteLine('READ item.txt'); if($proc.StandardOutput.ReadLine() -ne 'DATA Zml4dHVyZQ=='){throw 'read mismatch'}
             if(-not (Test-Path (Join-Path ($root+'-moved') 'item.txt')) -or (Test-Path (Join-Path $other 'item.txt'))){throw 'wrong directory'}
-            foreach($bad in @('READ ../escape','READ missing','CREATE AUX.txt Zg==','CREATE item.txt Zg==','RENAME item.txt x')) { $proc.StandardInput.WriteLine($bad); if($proc.StandardOutput.ReadLine() -ne 'ERROR'){throw "request not rejected: $bad"} }
+            foreach($bad in @('READ ../escape','READ missing','CREATE AUX.txt Zg==','CREATE item.txt Zg==','RENAME item.txt ../escape')) { $proc.StandardInput.WriteLine($bad); if($proc.StandardOutput.ReadLine() -ne 'ERROR'){throw "request not rejected: $bad"} }
+            $proc.StandardInput.WriteLine('CREATE occupied.txt eA=='); if($proc.StandardOutput.ReadLine() -ne 'CREATED'){throw 'target create failed'}
+            $proc.StandardInput.WriteLine('RENAME item.txt occupied.txt'); if($proc.StandardOutput.ReadLine() -ne 'ERROR'){throw 'overwrite accepted'}
+            $proc.StandardInput.WriteLine('READ item.txt'); if($proc.StandardOutput.ReadLine() -ne 'DATA Zml4dHVyZQ=='){throw 'source changed after collision'}
+            $proc.StandardInput.WriteLine('RENAME item.txt renamed.txt'); if($proc.StandardOutput.ReadLine() -ne 'RENAMED'){throw 'rename failed'}
+            $proc.StandardInput.WriteLine('READ renamed.txt'); if($proc.StandardOutput.ReadLine() -ne 'DATA Zml4dHVyZQ=='){throw 'renamed read failed'}
+            if(-not (Test-Path (Join-Path ($root+'-moved') 'renamed.txt')) -or (Test-Path (Join-Path $other 'renamed.txt'))){throw 'rename escaped pinned directory'}
+            $proc.StandardInput.WriteLine('REMOVE renamed.txt'); if($proc.StandardOutput.ReadLine() -ne 'REMOVED'){throw 'remove failed'}
+            foreach($bad in @('READ renamed.txt','REMOVE missing','REMOVE ../escape')) { $proc.StandardInput.WriteLine($bad); if($proc.StandardOutput.ReadLine() -ne 'ERROR'){throw "request not rejected: $bad"} }
             $proc.StandardInput.WriteLine('CLOSE'); if($proc.StandardOutput.ReadLine() -ne 'CLOSED'){throw 'close failed'}
             if(-not $proc.WaitForExit(5000) -or $proc.ExitCode -ne 0){throw 'helper not closed'}
-            Write-Output 'compile=true create=true read=true replacement_fenced=true invalid_rejected=true close=true'
+            $start.Arguments='"'+($root+'-moved')+'"'; $proc=[System.Diagnostics.Process]::Start($start)
+            if($proc.StandardOutput.ReadLine() -ne 'READY'){throw 'EOF test open failed'}
+            $proc.StandardInput.Close(); if(-not $proc.WaitForExit(5000) -or $proc.ExitCode -ne 0){throw 'EOF did not close'}
+            $proc=[System.Diagnostics.Process]::Start($start)
+            if($proc.StandardOutput.ReadLine() -ne 'READY'){throw 'limit test open failed'}
+            try { $proc.StandardInput.WriteLine(('X' * 5592601)); $proc.StandardInput.Close() } catch [System.IO.IOException] { }
+            if(-not $proc.WaitForExit(15000) -or $proc.ExitCode -eq 0){throw 'oversize did not fail closed'}
+            Write-Output 'compile=true create=true read=true rename=true remove=true replacement_fenced=true collision_rejected=true eof_closed=true oversize_rejected=true'
+
           } finally { if($proc -and -not $proc.HasExited){$proc.Kill();$proc.WaitForExit()}; Remove-Item -LiteralPath $base -Recurse -Force -ErrorAction SilentlyContinue }
