@@ -54,6 +54,7 @@ export function createDesktopPlanningTool(deps: {
   return async (context: LiziMcpSessionContext, input: {
     action: 'history_recall' | 'life_today' | 'life_now' | 'photo_open' | 'photo_recap' | 'list' | 'stats' | 'upcoming' | 'elapsed' | 'letter_prepare' | 'letter_get' | 'affect_recent' | 'affect_topic' | 'affect_trend' | 'bucket_overview' | 'write'; kind?: 'wish' | 'date' | 'bucket' | 'letter'; offset?: number; category?: BucketCategory; status?: PlanningListStatus; urgency?: WishUrgency; days?: number; timezone?: string; date_id?: string; letter_id?: string; occasion?: LetterOccasion; topic?: string;
     history_query?: string;
+    history_scope?: 'current' | 'previous';
     photo_message_id?: string;
     expected_revision?: number; command?: unknown;
   }, signal?: AbortSignal) => {
@@ -108,9 +109,10 @@ export function createDesktopPlanningTool(deps: {
 
     if (input.action === 'history_recall') {
       const query = input.history_query?.trim();
-      if (!query || Array.from(query).length > 100 ||
+      const scope = input.history_scope ?? 'current';
+      if (!query || Array.from(query).length > 100 || (scope !== 'current' && scope !== 'previous') ||
         Object.entries(input).some(([key, value]) =>
-          value !== undefined && key !== 'action' && key !== 'history_query'))
+          value !== undefined && key !== 'action' && key !== 'history_query' && key !== 'history_scope'))
         throw Error('COMPANION_PLANNING_INVALID_INPUT');
 
       return withBotProfileLocks([botId], async () => {
@@ -121,28 +123,45 @@ export function createDesktopPlanningTool(deps: {
         assertToolTurn(); assertScope();
         if (!match) throw Error('COMPANION_PLANNING_INVALID_INPUT');
 
+        // Archiving a bot can relabel non-canonical links as history too.
+        // Require a recorded canonical creation or replacement for old chats.
+        const sessionFilter = scope === 'previous' ? `
+          s.id <> ?
+          AND s.source = 'bot' AND s.status = 'archived'
+          AND s.remote_host_id IS NULL AND s.agent_device_id IS NULL
+          AND EXISTS (
+            SELECT 1 FROM bot_session_links l
+            WHERE l.session_id = s.id AND l.bot_id = ? AND l.role = 'history'
+          )
+          AND EXISTS (
+            SELECT 1 FROM bot_lifecycle_events e
+            WHERE e.session_id = s.id AND e.bot_id = ?
+              AND e.event_type IN ('canonical-created', 'canonical-recovered')
+          )` : 's.id = ?';
+        const sessionArgs = scope === 'previous' ? [sessionId, botId, botId] : [sessionId];
         const rows = await db.query<{
-          messageId: string; role: 'user' | 'assistant'; createdAt: number; content: string;
+          messageId: string; sessionId: string; role: 'user' | 'assistant'; createdAt: number; content: string;
         }>(`
-          SELECT m.id AS messageId, m.role, m.created_at AS createdAt, substr(m.content, 1, ?) AS content
+          SELECT m.id AS messageId, s.id AS sessionId, m.role, m.created_at AS createdAt,
+            substr(m.content, 1, ?) AS content
           FROM messages_fts
           JOIN messages m ON m.id = messages_fts.message_id
           JOIN sessions s ON s.id = m.session_id
           WHERE messages_fts MATCH ?
-            AND m.session_id = ? AND m.role IN ('user', 'assistant')
+            AND (${sessionFilter}) AND m.role IN ('user', 'assistant')
             AND m.rewind_at IS NULL AND m.created_at > coalesce(s.cleared_at, -1)
-            AND m.client_id <> ?
+            AND (s.id <> ? OR m.client_id <> ?)
           ORDER BY bm25(messages_fts), m.created_at DESC, m.id DESC
           LIMIT 5
-        `, [SNIPPET_SOURCE_MAX_CHARS, match, sessionId, ownerTurn.userMessageId]);
+        `, [SNIPPET_SOURCE_MAX_CHARS, match, ...sessionArgs, sessionId, ownerTurn.userMessageId]);
         if (await readCanonical() !== botId) throw Error('COMPANION_PLANNING_SCOPE_CHANGED');
         assertToolTurn(); assertScope();
         const tokens = extractMessagesFtsTokens(query);
-        return { items: rows.map(({ content, ...row }) => ({ ...row, excerpt: buildSnippetFromContent(content, tokens) })) };
+        return { scope, items: rows.map(({ content, ...row }) => ({ ...row, excerpt: buildSnippetFromContent(content, tokens) })) };
       });
     }
 
-    if (input.history_query !== undefined) throw Error('COMPANION_PLANNING_INVALID_INPUT');
+    if (input.history_query !== undefined || input.history_scope !== undefined) throw Error('COMPANION_PLANNING_INVALID_INPUT');
 
     if (input.action === 'life_today' || input.action === 'life_now' || input.action === 'photo_recap' || input.action === 'photo_open') {
       const days = input.days ?? 30;
