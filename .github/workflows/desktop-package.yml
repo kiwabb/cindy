@@ -44,16 +44,17 @@ jobs:
           lfs: true
           persist-credentials: false
 
-      - name: Setup pnpm
-        uses: pnpm/action-setup@0977fd99725f1db4007ccb2928dbb4e90d06cc86 # v6
-        with:
-          run_install: false
-
       - name: Setup Node.js
         uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
         with:
-          # The pnpm store stays on this machine between runs.
           node-version: 24
+
+      # Corepack ships with Node and keeps the pnpm release pinned in package.json on
+      # this machine, so nothing is reinstalled or downloaded on later runs.
+      - name: Enable the pinned pnpm
+        run: |
+          corepack enable pnpm
+          pnpm --version
 
       - name: Check native Apple Silicon runner
         run: node -e 'if (process.platform !== "darwin" || process.arch !== "arm64") process.exit(1)'
@@ -66,8 +67,7 @@ jobs:
           console.log(`CINDY_PERSONAL_UPDATE_REVISION=${personalRevisionForRun(process.env.GITHUB_RUN_ID, process.env.GITHUB_RUN_ATTEMPT)}`);
           JS
 
-      # The pnpm action reinstalls pnpm on every run and its default store sits inside
-      # that folder, so every run would download all packages again.
+      # A store of its own, apart from the maintainer's everyday one.
       - name: Keep the pnpm store between runs
         run: echo "pnpm_config_store_dir=$RUNNER_TOOL_CACHE/pnpm-store" >> "$GITHUB_ENV"
 
