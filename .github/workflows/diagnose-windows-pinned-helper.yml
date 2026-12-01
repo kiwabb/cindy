@@ -51,11 +51,29 @@ jobs:
             if(-not $proc.WaitForExit(5000) -or $proc.ExitCode -ne 0){throw 'helper not closed'}
             $start.Arguments='"'+($root+'-moved')+'"'; $proc=[System.Diagnostics.Process]::Start($start)
             if($proc.StandardOutput.ReadLine() -ne 'READY'){throw 'EOF test open failed'}
+            $proc.StandardInput.WriteLine(('X' * 5592600)); if($proc.StandardOutput.ReadLine() -ne 'ERROR'){throw 'exact ASCII bound rejected'}
             $proc.StandardInput.Close(); if(-not $proc.WaitForExit(5000) -or $proc.ExitCode -ne 0){throw 'EOF did not close'}
             $proc=[System.Diagnostics.Process]::Start($start)
             if($proc.StandardOutput.ReadLine() -ne 'READY'){throw 'limit test open failed'}
             try { $proc.StandardInput.WriteLine(('é' * 2796301)); $proc.StandardInput.Close() } catch [System.IO.IOException] { }
             if(-not $proc.WaitForExit(15000) -or $proc.ExitCode -eq 0){throw 'oversize did not fail closed'}
+            $harness=Join-Path $base 'FailureHarness.cs'; $testExe=Join-Path $base 'failure-test.exe'
+            @'
+          using System;
+          using System.IO;
+          internal static class FailureHarness {
+            public static int Main(string[] args) {
+              using(var root=new PinnedDirectory(args[0])) {
+                try { root.CreateWithWriter("partial.txt", new byte[] {1,2,3}, (stream,bytes)=>{stream.Write(bytes,0,bytes.Length); throw new IOException("injected");}); return 1; } catch(IOException) { }
+                if(File.Exists(Path.Combine(args[0],"partial.txt"))) return 2;
+              }
+              return 0;
+            }
+          }
+          '@ | Set-Content -Encoding UTF8 $harness
+            & "$env:WINDIR\Microsoft.NET\Framework64\v4.0.30319\csc.exe" /nologo /main:FailureHarness "/out:$testExe" (Join-Path $env:GITHUB_WORKSPACE 'apps\desktop\native\private-directory\PrivateDirectoryHelper.cs') $harness
+            if($LASTEXITCODE -ne 0){throw 'failure harness compile failed'}
+            & $testExe ($root+'-moved'); if($LASTEXITCODE -ne 0){throw "failure cleanup failed: $LASTEXITCODE"}
             Write-Output 'compile=true create=true read=true rename=true remove=true replacement_fenced=true collision_rejected=true eof_closed=true oversize_rejected=true'
 
           } finally { if($proc -and -not $proc.HasExited){$proc.Kill();$proc.WaitForExit()}; Remove-Item -LiteralPath $base -Recurse -Force -ErrorAction SilentlyContinue }
