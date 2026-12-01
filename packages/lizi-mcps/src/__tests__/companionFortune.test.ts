@@ -10,9 +10,10 @@ describe('daily fortune', () => {
     const registry = new XdtHelperToolRegistry(); registerDailyFortuneTool(registry);
     const call = async (args:object) => unpack(await registry.call('daily_fortune',args));
     for (const culture of ['cn','en','jp','in']) {
-      const args={culture,date:'2026-12-01',sign:'test-sign'};
+      const sign=({cn:'兔',en:'aries',jp:'牡羊座',in:'mesha'} as Record<string,string>)[culture];
+      const args={culture,date:'2026-12-01',sign};
       const result=await call(args);
-      expect(result).toMatchObject({ok:true,kind:'entertainment',culture,date:'2026-12-01',sign:'test-sign'});
+      expect(result).toMatchObject({ok:true,kind:'entertainment',culture,date:'2026-12-01',sign});
       expect(result.text.length).toBeGreaterThan(0);
       expect(await call(args)).toEqual(result);
     }
@@ -30,5 +31,21 @@ describe('daily fortune', () => {
       expect(unpack(await call())).toMatchObject({ok:true,kind:'entertainment'});
       surface='restricted';expect(unpack(await call()).ok).toBe(false);
     } finally {await client.close();await server.close();}
+  });
+});
+
+describe('culture-specific fortune details', () => {
+  it('validates explicit signs and returns bounded playful culture-specific details', async () => {
+    const registry=new XdtHelperToolRegistry();registerDailyFortuneTool(registry);
+    const call=async (args:object)=>unpack(await registry.call('daily_fortune',args));
+    expect(await call({culture:'cn',sign:'兔',date:'2026-12-01'})).toMatchObject({ok:true,kind:'entertainment',sign:'兔',suggested_activity:expect.any(String),suggested_pause:expect.any(String)});
+    const jp=await call({culture:'jp',sign:'牡羊座',date:'2026-12-01'});
+    expect(jp).toMatchObject({ok:true,sign:'牡羊座',lucky_item:expect.any(String)});
+    expect(jp.rank).toBeGreaterThanOrEqual(1);expect(jp.rank).toBeLessThanOrEqual(12);
+    expect(await call({culture:'en',sign:'ARIES',date:'2026-12-01'})).toMatchObject({ok:true,sign:'aries'});
+    expect(await call({culture:'in',sign:'mesha',date:'2026-12-01'})).toMatchObject({ok:true,sign:'mesha'});
+    expect((await call({culture:'cn',sign:'aries'})).ok).toBe(false);
+    expect((await call({culture:'jp',sign:'test-sign'})).ok).toBe(false);
+    expect(await call({culture:'jp',date:'2026-12-01'})).toMatchObject({ok:true,sign:null,rank:null});
   });
 });
