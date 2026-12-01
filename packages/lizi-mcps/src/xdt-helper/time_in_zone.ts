@@ -16,23 +16,51 @@ function parseInstant(input: string): Date | undefined {
   return Number.isFinite(time) ? new Date(time) : undefined;
 }
 
+/** Resolve local wall time only when a single matching instant exists. */
+function resolveWallTime(input: string, zone: string): Date | undefined {
+  if (!/^\d{4}-\d{2}-\d{2} \d{2}:\d{2}(?::\d{2})?$/.test(input)) return undefined;
+  const normalized = input.length === 16 ? `${input}:00` : input;
+  const year = Number(normalized.slice(0, 4));
+  if (year < 1970 || year > 2100) return undefined;
+  const nominal = parseInstant(`${normalized.replace(' ', 'T')}Z`);
+  if (!nominal) return undefined;
+  const fmt = new Intl.DateTimeFormat('en-GB', {timeZone:zone,year:'numeric',month:'2-digit',day:'2-digit',hour:'2-digit',minute:'2-digit',second:'2-digit',hourCycle:'h23'});
+  const localAt = (ms: number) => {
+    const p = Object.fromEntries(fmt.formatToParts(new Date(ms)).map(part => [part.type, part.value]));
+    return `${p.year}-${p.month}-${p.day} ${p.hour}:${p.minute}:${p.second}`;
+  };
+  const offsets = new Set<number>();
+  for (let hours = -48; hours <= 48; hours++) {
+    const probe = nominal.getTime() + hours * 3_600_000;
+    const rendered = parseInstant(`${localAt(probe).replace(' ', 'T')}Z`);
+    if (rendered) offsets.add(rendered.getTime() - probe);
+  }
+  const matches = [...offsets].map(offset => nominal.getTime() - offset).filter(ms => localAt(ms) === normalized);
+  return matches.length === 1 ? new Date(matches[0]!) : undefined;
+}
+
 /** Local clock and timezone conversion; no network, shell, persistence or model call. */
 export function registerTimeInZoneTool(registry: XdtHelperToolRegistry): void {
   registry.register({
     name: 'time_in_zone', category: 'cindy',
-    description: '读取当前时间，或将带明确 UTC 偏移的时间转换到指定 IANA 时区。未指定时区使用本机时区。',
+    description: '读取当前时间或转换 IANA 时区；可提供带 UTC 偏移的时刻，或提供 local_time 与 from_timezone 转换当地时间。',
     inputShape: {
       timezone: z.string().trim().min(1).max(128).optional(),
       instant: z.string().max(40).optional(),
+      local_time: z.string().max(19).optional(),
+      from_timezone: z.string().trim().min(1).max(128).optional(),
     },
-    handler: async ({timezone, instant}) => {
-      const date = instant === undefined ? new Date() : parseInstant(instant);
-      if (!date) return errorPayload('INVALID_INSTANT', '时间须是有效的 RFC 3339 格式，并包含 Z 或明确的 UTC 偏移。');
+    handler: async ({timezone, instant, local_time, from_timezone}) => {
+      if ((local_time === undefined) !== (from_timezone === undefined) || (instant !== undefined && local_time !== undefined)) return errorPayload('INVALID_ARGS', '当地时间和来源时区需同时提供，且不能与 instant 同时使用。');
+      let date: Date | undefined;
+      try { date = local_time !== undefined ? resolveWallTime(local_time, from_timezone!) : instant === undefined ? new Date() : parseInstant(instant); }
+      catch (error) { if (error instanceof RangeError) return errorPayload('INVALID_TIME_ZONE', '来源时区无效，请使用 IANA 时区名称。'); throw error; }
+      if (!date) return errorPayload('INVALID_INSTANT', '时间无效、超出支持范围，或当地时间因夏令时不存在或不唯一。');
       const zone = timezone ?? Intl.DateTimeFormat().resolvedOptions().timeZone;
       try {
         const formatter = new Intl.DateTimeFormat('en-GB', {timeZone:zone,year:'numeric',month:'2-digit',day:'2-digit',hour:'2-digit',minute:'2-digit',second:'2-digit',hourCycle:'h23',timeZoneName:'longOffset'});
         const parts = Object.fromEntries(formatter.formatToParts(date).map(p => [p.type,p.value]));
-        return okPayload({kind:instant === undefined ? 'current' : 'provided',timezone:formatter.resolvedOptions().timeZone,instant_utc:date.toISOString(),unix_seconds:Math.floor(date.getTime()/1000),local:`${parts.year}-${parts.month}-${parts.day} ${parts.hour}:${parts.minute}:${parts.second}`,utc_offset:parts.timeZoneName});
+        return okPayload({kind:instant === undefined && local_time === undefined ? 'current' : 'provided',timezone:formatter.resolvedOptions().timeZone,instant_utc:date.toISOString(),unix_seconds:Math.floor(date.getTime()/1000),local:`${parts.year}-${parts.month}-${parts.day} ${parts.hour}:${parts.minute}:${parts.second}`,utc_offset:parts.timeZoneName});
       } catch (error) {
         if (error instanceof RangeError) return errorPayload('INVALID_TIME_ZONE', '时区无效，请使用 IANA 时区名称。');
         throw error;
