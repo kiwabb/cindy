@@ -15,6 +15,18 @@ export interface DateOccurrence {
   daysUntil: number;
 }
 
+/** Calendar distance for an explicitly selected date; it does not establish relationship history. */
+export function elapsedCalendarDays(start: string, today: string): { days: number; landmark: boolean } {
+  function parse(day: string): number {
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(day)) throw Error('COMPANION_DATE_INVALID');
+    const value = Date.parse(day + 'T00:00:00Z');
+    if (!Number.isFinite(value) || new Date(value).toISOString().slice(0, 10) !== day) throw Error('COMPANION_DATE_INVALID');
+    return value;
+  }
+  const days = (parse(today) - parse(start)) / DAY;
+  return { days, landmark: [1, 7, 30, 100, 365, 730, 1095].includes(days) };
+}
+
 export function upcomingPersonalDates(items: readonly PrivatePlanningItem[], today: string, days = 7): DateOccurrence[] {
   const base = Date.parse(today + 'T00:00:00Z');
   if (!Number.isFinite(base) || new Date(base).toISOString().slice(0, 10) !== today
