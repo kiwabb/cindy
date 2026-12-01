@@ -5805,15 +5805,25 @@ describe('registered companion document review', () => {
     const root = await fsPromises.realpath(fixtureRoot);
     const ownerRoot = vi.spyOn(appSessionState, 'ownerScopedUserDataPath').mockImplementation((...parts) => join(root, ...parts));
     const event = { sender: Object.assign(new EventEmitter(), { id: 113 }), senderFrame: {} };
+    const parent = join(root, 'bots', 'bot-1');
+    const backup = join(root, 'bots', 'bot-1-fixture-backup');
+    const hadParent = existsSync(parent);
+    let backedUp = false;
+    let createdParent = false;
     try {
+      mkdirSync(join(root, 'bots'), { recursive: true });
+      if (hadParent) { fs.renameSync(parent, backup); backedUp = true; }
+      mkdirSync(parent);
+      createdParent = true;
+      // Enable on an empty directory: Windows cannot reliably change this
+      // attribute after child files and directories have been created.
+      try { execFileSync('fsutil', ['file', 'setCaseSensitiveInfo', parent, 'enable'], { stdio: 'ignore' }); }
+      catch { ctx.skip(); return; }
       const canonical = await invoke('local-db:bots:create-canonical-session', { botId: 'bot-1', expectedCanonicalSessionId: null, expectedProfileVersion: 1 });
       h.sqlite!.prepare("UPDATE bot_profile_versions SET capabilities_json = json_set(capabilities_json, '$.projectMode', json('true')) WHERE bot_id = ?").run('bot-1');
       h.documentDbOwner = 'owner-a';
       setCompanionDocumentAuthorization(() => undefined);
       setCompanionDocumentSessionReader(() => undefined);
-      const parent = join(root, 'bots', 'bot-1');
-      try { execFileSync('fsutil', ['file', 'setCaseSensitiveInfo', parent, 'enable'], { stdio: 'ignore' }); }
-      catch { ctx.skip(); return; }
       const workspace = join(parent, 'workspace');
       const saved = join(parent, 'workspace-saved');
       const target = join(parent, 'WORKSPACE');
@@ -5837,7 +5847,11 @@ describe('registered companion document review', () => {
         fs.renameSync(saved, workspace);
       }
       expect(canonical.canonicalSessionId).toBeTruthy();
-    } finally { session.mockRestore(); ownerRoot.mockRestore(); }
+    } finally {
+      if (createdParent) rmSync(parent, { recursive: true, force: true });
+      if (backedUp) fs.renameSync(backup, parent);
+      session.mockRestore(); ownerRoot.mockRestore();
+    }
   });
   // Existing production IPC plus the SQLite fixture: management requires a
   // canonical local companion, but does not require a running chat binding.
