@@ -1,0 +1,46 @@
+name: diagnose-h20-handle-lock
+on:
+  push:
+    branches: [codex/diag-h20-ntfs-capability]
+permissions:
+  contents: read
+jobs:
+  probe:
+    if: github.repository == 'kiwabb/cindy' && github.actor == 'kiwabb' && github.run_attempt == 1
+    runs-on: windows-2022
+    timeout-minutes: 8
+    steps:
+      - name: Hold directory handle while child attempts replacement
+        shell: pwsh
+        run: |
+          Add-Type -TypeDefinition @'
+          using System;
+          using System.Runtime.InteropServices;
+          using Microsoft.Win32.SafeHandles;
+          public static class ProbeHandle {
+            [DllImport("kernel32.dll", CharSet=CharSet.Unicode, SetLastError=true)]
+            public static extern SafeFileHandle CreateFile(string path, uint access, uint share, IntPtr security, uint creation, uint flags, IntPtr template);
+          }
+          '@
+          $root = Join-Path $env:RUNNER_TEMP 'cindy-handle-probe'
+          $dir = Join-Path $root 'workspace'
+          $other = Join-Path $root 'other'
+          New-Item -ItemType Directory -Path $dir,$other -Force | Out-Null
+          try {
+            # Share read/write, deliberately exclude FILE_SHARE_DELETE.
+            # BACKUP_SEMANTICS opens a directory, OPEN_REPARSE_POINT opens the link itself.
+            $h = [ProbeHandle]::CreateFile($dir,0x80,3,[IntPtr]::Zero,3,0x02200000,[IntPtr]::Zero)
+            if ($h.IsInvalid) { throw "CreateFile failed: $([Runtime.InteropServices.Marshal]::GetLastWin32Error())" }
+            $env:PROBE_DIR = $dir; $env:PROBE_OTHER = $other
+            @'
+          const fs=require('node:fs');
+          try { fs.renameSync(process.env.PROBE_DIR, process.env.PROBE_DIR+'-moved'); console.log('whileHeld=renamed'); }
+          catch(e) { console.log('whileHeld=blocked code='+e.code); }
+          '@ | node
+            $h.Dispose()
+            @'
+          const fs=require('node:fs');
+          try { fs.renameSync(process.env.PROBE_DIR, process.env.PROBE_DIR+'-moved'); console.log('afterClose=renamed'); }
+          catch(e) { console.log('afterClose=blocked code='+e.code); }
+          '@ | node
+          } finally { if ($h) { $h.Dispose() }; Remove-Item -LiteralPath $root -Recurse -Force -ErrorAction SilentlyContinue }
