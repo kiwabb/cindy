@@ -17,9 +17,12 @@ import { broadcastLocalPlanningReceipt } from '../localDb/ipc/messages.js';
 import { capturePlanningReceiptOwner, noteLivePlanningReceipt } from './planningReceiptAccess.desktop.js';
 import { appendCompletionNote, bucketStatistics, filterPlanningList, type BucketCategory, type PlanningListStatus, type WishUrgency } from './planningListFilter.js';
 import { localClock } from './planning.js';
+import { prepareLetterBrief, type LetterOccasion } from './letterBrief.js';
+import { readPrivateAffectEvents } from './affectAnalysis.js';
+import { projectCompanionAffect } from './affectTimeline.js';
 import { parsePlanningPatch, expandPlanningPatch } from './planningPatch.js';
 import { elapsedCalendarDays, upcomingPersonalDates } from './originalOutreach.js';
-import { createPlanningReceiptStore, createPrivatePlanning, parsePrivatePlanningCommand } from './privatePlanning.js';
+import { createPlanningReceiptStore, createPrivatePlanning, parsePrivatePlanningCommand, readPrivatePlanningSnapshot } from './privatePlanning.js';
 
 const log = createLogger('companion-planning');
 
@@ -49,7 +52,7 @@ export function createDesktopPlanningTool(deps: {
   confirm(sessionId: string, tool: string, input: unknown): Promise<boolean>;
 }) {
   return async (context: LiziMcpSessionContext, input: {
-    action: 'list' | 'stats' | 'upcoming' | 'elapsed' | 'write'; kind?: 'wish' | 'date' | 'bucket' | 'letter'; offset?: number; category?: BucketCategory; status?: PlanningListStatus; urgency?: WishUrgency; days?: number; timezone?: string; date_id?: string;
+    action: 'list' | 'stats' | 'upcoming' | 'elapsed' | 'letter_prepare' | 'write'; kind?: 'wish' | 'date' | 'bucket' | 'letter'; offset?: number; category?: BucketCategory; status?: PlanningListStatus; urgency?: WishUrgency; days?: number; timezone?: string; date_id?: string; occasion?: LetterOccasion;
     expected_revision?: number; command?: unknown;
   }, signal?: AbortSignal) => {
     signal?.throwIfAborted();
@@ -123,8 +126,37 @@ export function createDesktopPlanningTool(deps: {
 
     // Recheck the lane under the existing bot lock. Holding this lock is
     // synchronous wrt profile mutations but never spans a user interaction.
+    if (input.action === 'letter_prepare') {
+      if ((input.kind !== undefined && input.kind !== 'letter') || !input.occasion
+        || !['anniversary', 'reunion', 'comfort', 'celebrate', 'apology', 'freeform'].includes(input.occasion)
+        || input.command !== undefined || input.expected_revision !== undefined || input.offset !== undefined
+        || input.category !== undefined || input.status !== undefined || input.urgency !== undefined || input.days !== undefined
+        || (input.date_id !== undefined && !/^[a-f0-9]{64}$/.test(input.date_id)))
+        throw Error('COMPANION_PLANNING_INVALID_INPUT');
+      return withBotProfileLocks([botId], async () => {
+        if (await readCanonical() !== botId) throw Error('COMPANION_PLANNING_SCOPE_CHANGED');
+        const now = Date.now();
+        const timezone = input.timezone ?? Intl.DateTimeFormat().resolvedOptions().timeZone;
+        let today: string;
+        try { today = localClock(now, timezone).day; }
+        catch { throw Error('COMPANION_PLANNING_INVALID_INPUT'); }
+        const events = await readPrivateAffectEvents(root, binding, assertScope);
+        assertToolTurn(); assertScope();
+        let elapsedDays: number | undefined;
+        if (input.date_id) {
+          const snapshot = await readPrivatePlanningSnapshot(root, binding, assertScope);
+          assertToolTurn(); assertScope();
+          const date = snapshot.items.find(item => item.id === input.date_id && item.kind === 'date');
+          if (!date || date.kind !== 'date') throw Error('COMPANION_PLANNING_ITEM_MISSING');
+          elapsedDays = elapsedCalendarDays(date.date, today).days;
+        }
+        if (await readCanonical() !== botId) throw Error('COMPANION_PLANNING_SCOPE_CHANGED');
+        assertToolTurn(); assertScope();
+        return { timezone, ...prepareLetterBrief(input.occasion!, today, now, projectCompanionAffect(binding, events, now).timeline, elapsedDays) };
+      });
+    }
     if (input.action === 'elapsed') {
-      if (!input.date_id || !/^[a-f0-9]{64}$/.test(input.date_id)
+      if (input.occasion !== undefined || !input.date_id || !/^[a-f0-9]{64}$/.test(input.date_id)
         || (input.kind !== undefined && input.kind !== 'date') || input.command !== undefined
         || input.expected_revision !== undefined || input.offset !== undefined || input.category !== undefined
         || input.status !== undefined || input.urgency !== undefined || input.days !== undefined)
@@ -144,7 +176,7 @@ export function createDesktopPlanningTool(deps: {
       });
     }
     if (input.action === 'upcoming') {
-      if (input.date_id !== undefined || (input.kind !== undefined && input.kind !== 'date') || input.command !== undefined || input.expected_revision !== undefined || input.category !== undefined || input.status !== undefined || input.urgency !== undefined)
+      if (input.occasion !== undefined || input.date_id !== undefined || (input.kind !== undefined && input.kind !== 'date') || input.command !== undefined || input.expected_revision !== undefined || input.category !== undefined || input.status !== undefined || input.urgency !== undefined)
         throw Error('COMPANION_PLANNING_INVALID_INPUT');
       return withBotProfileLocks([botId], async () => {
         if (await readCanonical() !== botId) throw Error('COMPANION_PLANNING_SCOPE_CHANGED');
@@ -160,7 +192,7 @@ export function createDesktopPlanningTool(deps: {
       });
     }
     if (input.action === 'stats') {
-      if (input.date_id !== undefined || (input.kind !== undefined && input.kind !== 'bucket') || input.command !== undefined || input.expected_revision !== undefined || input.offset !== undefined || input.category !== undefined || input.status !== undefined || input.urgency !== undefined || input.days !== undefined || input.timezone !== undefined)
+      if (input.occasion !== undefined || input.date_id !== undefined || (input.kind !== undefined && input.kind !== 'bucket') || input.command !== undefined || input.expected_revision !== undefined || input.offset !== undefined || input.category !== undefined || input.status !== undefined || input.urgency !== undefined || input.days !== undefined || input.timezone !== undefined)
         throw Error('COMPANION_PLANNING_INVALID_INPUT');
       return withBotProfileLocks([botId], async () => {
         if (await readCanonical() !== botId) throw Error('COMPANION_PLANNING_SCOPE_CHANGED');
@@ -170,7 +202,7 @@ export function createDesktopPlanningTool(deps: {
       });
     }
     if (input.action === 'list') {
-      if (input.date_id !== undefined || input.command !== undefined || input.expected_revision !== undefined || input.days !== undefined || input.timezone !== undefined) throw Error('COMPANION_PLANNING_INVALID_INPUT');
+      if (input.occasion !== undefined || input.date_id !== undefined || input.command !== undefined || input.expected_revision !== undefined || input.days !== undefined || input.timezone !== undefined) throw Error('COMPANION_PLANNING_INVALID_INPUT');
       return withBotProfileLocks([botId], async () => {
         if (await readCanonical() !== botId) throw Error('COMPANION_PLANNING_SCOPE_CHANGED');
         const result = await store.read();
@@ -182,7 +214,7 @@ export function createDesktopPlanningTool(deps: {
       });
     }
 
-    if (input.date_id !== undefined || (!command && !patch) || expectedRevision === undefined || (input.kind !== undefined && input.kind !== 'letter') || input.offset !== undefined || input.category !== undefined || input.status !== undefined || input.urgency !== undefined || input.days !== undefined || input.timezone !== undefined)
+    if (input.occasion !== undefined || input.date_id !== undefined || (!command && !patch) || expectedRevision === undefined || (input.kind !== undefined && input.kind !== 'letter') || input.offset !== undefined || input.category !== undefined || input.status !== undefined || input.urgency !== undefined || input.days !== undefined || input.timezone !== undefined)
       throw Error('COMPANION_PLANNING_INVALID_INPUT');
     ownerTurn.assertCanStage();
     const preview = await store.read();
