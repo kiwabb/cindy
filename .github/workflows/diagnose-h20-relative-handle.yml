@@ -24,6 +24,8 @@ jobs:
             [StructLayout(LayoutKind.Sequential)] public struct OA { public int Length; public IntPtr RootDirectory; public IntPtr ObjectName; public uint Attributes; public IntPtr SecurityDescriptor; public IntPtr SecurityQualityOfService; }
             [StructLayout(LayoutKind.Sequential)] public struct IOSB { public IntPtr Status; public IntPtr Information; }
             [DllImport("kernel32.dll",CharSet=CharSet.Unicode,SetLastError=true)] public static extern SafeFileHandle CreateFile(string name,uint access,uint share,IntPtr sa,uint disposition,uint flags,IntPtr template);
+            [StructLayout(LayoutKind.Sequential)] public struct TAG { public uint Attributes; public uint ReparseTag; }
+            [DllImport("kernel32.dll",SetLastError=true)] public static extern bool GetFileInformationByHandleEx(SafeFileHandle handle,int infoClass,out TAG info,uint length);
             [DllImport("ntdll.dll")] public static extern int NtCreateFile(out SafeFileHandle file,uint access,ref OA attrs,out IOSB iosb,IntPtr allocation,uint fileAttributes,uint share,uint disposition,uint options,IntPtr ea,uint eaLength);
             [DllImport("ntdll.dll")] public static extern int NtSetInformationFile(SafeFileHandle file,out IOSB iosb,IntPtr info,uint length,uint infoClass);
             public static void RenameRelative(SafeFileHandle file, SafeFileHandle root, string name) {
@@ -53,24 +55,39 @@ jobs:
           console.log('replacement=done');
           '@ | node
             if($LASTEXITCODE -ne 0){throw 'replacement failed'}
+            $pre=[RelativeProbe]::CreateFile($root,0x80,7,[IntPtr]::Zero,3,0x02200000,[IntPtr]::Zero)
+            if($pre.IsInvalid){throw 'opening replaced path failed unexpectedly'}
+            $tag=New-Object RelativeProbe+TAG
+            if(-not [RelativeProbe]::GetFileInformationByHandleEx($pre,9,[ref]$tag,8)){throw 'query reparse tag failed'}
+            if(($tag.Attributes -band 0x400) -eq 0){throw 'opening-after-replacement failed to identify reparse point'}
+            $pre.Dispose(); if(-not $pre.IsClosed){throw 'precheck handle remained open'}
+            Write-Output 'openingAfterReplacement=reparse-detected'
             $file=[RelativeProbe]::OpenRelative($h,'relative.txt')
             $stream=[System.IO.FileStream]::new($file,[System.IO.FileAccess]::ReadWrite)
             $bytes=[System.Text.Encoding]::UTF8.GetBytes('fixture'); $stream.Write($bytes,0,$bytes.Length); $stream.Flush(); $stream.Position=0
-            $read=New-Object byte[] 7; $n=$stream.Read($read,0,7); Write-Output "readback=$([System.Text.Encoding]::UTF8.GetString($read,0,$n))"
+            $read=New-Object byte[] 7; $n=$stream.Read($read,0,7); $value=[System.Text.Encoding]::UTF8.GetString($read,0,$n); if($value -ne 'fixture'){throw "wrong readback: $value"}; Write-Output "readback=$value"
             [RelativeProbe]::RenameRelative($file,$h,'renamed.txt'); $stream.Dispose()
-            Write-Output "renamedInOriginal=$([System.IO.File]::Exists((Join-Path $moved 'renamed.txt')))"
-            Write-Output "renamedInReplacement=$([System.IO.File]::Exists((Join-Path $other 'renamed.txt')))"
+            if(-not [System.IO.File]::Exists((Join-Path $moved 'renamed.txt'))){throw 'relative rename missing from original'}
+            Write-Output 'renamedInOriginal=True'
+            if([System.IO.File]::Exists((Join-Path $other 'renamed.txt'))){throw 'relative rename escaped to replacement'}
+            Write-Output 'renamedInReplacement=False'
             $env:PROBE_MOVED=$moved
             @'
           require('node:fs').symlinkSync(process.env.PROBE_OTHER, require('node:path').join(process.env.PROBE_MOVED,'nested'), 'junction');
           '@ | node
             if($LASTEXITCODE -ne 0){throw 'nested junction failed'}
-            try { $escape=[RelativeProbe]::OpenRelative($h,'nested\escape.txt'); $escape.Dispose(); Write-Output 'nestedReparse=ALLOWED' }
-            catch { Write-Output "nestedReparse=REJECTED $($_.Exception.Message)" }
-            Write-Output "escapeInReplacement=$([System.IO.File]::Exists((Join-Path $other 'escape.txt')))"
+            $rejected=$false
+            try { $escape=[RelativeProbe]::OpenRelative($h,'nested\escape.txt'); $escape.Dispose() }
+            catch { if($_.Exception.Message -notmatch 'C000050B'){throw}; $rejected=$true }
+            if(-not $rejected){throw 'nested reparse was not rejected'}
+            Write-Output 'nestedReparse=REJECTED C000050B'
+            if([System.IO.File]::Exists((Join-Path $other 'escape.txt'))){throw 'nested path escaped'}
+            Write-Output 'escapeInReplacement=False'
             Write-Output "relativeInOriginal=$([System.IO.File]::Exists((Join-Path $moved 'relative.txt')))"
             Write-Output "relativeInReplacement=$([System.IO.File]::Exists((Join-Path $other 'relative.txt')))"
             Set-Content -LiteralPath (Join-Path $root 'path-control.txt') -Value 'fixture'
-            Write-Output "pathControlInReplacement=$([System.IO.File]::Exists((Join-Path $other 'path-control.txt')))"
-            $h.Dispose()
+            if(-not [System.IO.File]::Exists((Join-Path $other 'path-control.txt'))){throw 'path control failed'}
+            Write-Output 'pathControlInReplacement=True'
+            $h.Dispose(); if(-not $h.IsClosed){throw 'root handle remained open'}
+            Write-Output 'rootHandleClosed=True'
           } finally { if($h){$h.Dispose()}; Remove-Item -LiteralPath $base -Recurse -Force -ErrorAction SilentlyContinue }
