@@ -52,7 +52,7 @@ export function createDesktopPlanningTool(deps: {
   confirm(sessionId: string, tool: string, input: unknown): Promise<boolean>;
 }) {
   return async (context: LiziMcpSessionContext, input: {
-    action: 'life_now' | 'photo_open' | 'photo_recap' | 'list' | 'stats' | 'upcoming' | 'elapsed' | 'letter_prepare' | 'letter_get' | 'affect_recent' | 'affect_topic' | 'affect_trend' | 'bucket_overview' | 'write'; kind?: 'wish' | 'date' | 'bucket' | 'letter'; offset?: number; category?: BucketCategory; status?: PlanningListStatus; urgency?: WishUrgency; days?: number; timezone?: string; date_id?: string; letter_id?: string; occasion?: LetterOccasion; topic?: string;
+    action: 'life_today' | 'life_now' | 'photo_open' | 'photo_recap' | 'list' | 'stats' | 'upcoming' | 'elapsed' | 'letter_prepare' | 'letter_get' | 'affect_recent' | 'affect_topic' | 'affect_trend' | 'bucket_overview' | 'write'; kind?: 'wish' | 'date' | 'bucket' | 'letter'; offset?: number; category?: BucketCategory; status?: PlanningListStatus; urgency?: WishUrgency; days?: number; timezone?: string; date_id?: string; letter_id?: string; occasion?: LetterOccasion; topic?: string;
     photo_message_id?: string;
     expected_revision?: number; command?: unknown;
   }, signal?: AbortSignal) => {
@@ -105,7 +105,7 @@ export function createDesktopPlanningTool(deps: {
     };
     assertScope();
 
-    if (input.action === 'life_now' || input.action === 'photo_recap' || input.action === 'photo_open') {
+    if (input.action === 'life_today' || input.action === 'life_now' || input.action === 'photo_recap' || input.action === 'photo_open') {
       const days = input.days ?? 30;
       const allowed = input.action === 'photo_recap' ? 'days'
         : input.action === 'photo_open' ? 'photo_message_id' : undefined;
@@ -124,11 +124,12 @@ export function createDesktopPlanningTool(deps: {
           isCurrent() { assertToolTurn(); assertScope(); return true; },
         });
         if (!media) throw Error('COMPANION_PLANNING_SCOPE_CHANGED');
-        if (input.action === 'life_now') {
-          const life = await media.readLifeState(signal);
+        if (input.action === 'life_today' || input.action === 'life_now') {
+          const plan = input.action === 'life_today' ? await media.readLifeDay(signal)
+            : (await media.readLifeState(signal))?.plan;
           if (await readCanonical() !== botId) throw Error('COMPANION_PLANNING_SCOPE_CHANGED');
           assertToolTurn(); assertScope();
-          return { kind: 'fictional', plan: life?.plan ?? null };
+          return { kind: 'fictional', plan: plan ?? null };
         }
         if (input.action === 'photo_open' && input.photo_message_id) {
           const image = await media.reopenAlbumPhoto(input.photo_message_id, signal);

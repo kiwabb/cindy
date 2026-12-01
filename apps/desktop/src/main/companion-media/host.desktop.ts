@@ -11,15 +11,13 @@ import { getDbClient } from '../localDb/client/current.js';
 import { createMessage } from '../localDb/ipc/messages.js';
 import { botProfiles, botProfileVersions, botSessionLinks, mediaBlobs, mediaRefs, sessions } from '../localDb/schema.js';
 import { botProfileDir } from '../maker-ipc/botProfileFolder.js';
-import { createCompanionLifeScheduleReader } from '../maker-ipc/companionLifeSchedule.js';
+import { createCompanionLifeDayReader, createCompanionLifeScheduleReader } from '../maker-ipc/companionLifeSchedule.js';
 import type { ReadCompanionScheduleScene } from '../companion-life-context/scheduleAdapter.js';
 import { withBotProfileLocks } from '../maker-ipc/botProfileLock.js';
 import { getSessionRewindGeneration, withSendToSessionLock } from '../maker-ipc/sendToSessionLock.js';
 import { createCompanionPhotoRows } from './photoRows.js';
 import type { CompanionLifeSlot } from './index.js';
-import {
-  createNativeCompanionMedia,
-} from './nativeHost.js';
+import { createNativeCompanionMedia, type NativeTarget } from './nativeHost.js';
 
 interface DesktopMediaBinding {
   botId: string;
@@ -56,30 +54,32 @@ export function bindDesktopCompanionMedia(binding: DesktopMediaBinding) {
   };
   const photoRows = createCompanionPhotoRows(db, sessionId);
 
+  async function readTarget(): Promise<NativeTarget | undefined> {
+    const [row] = await db.select({
+      generation: botProfileVersions.version, soul: botProfileVersions.identitySource,
+      clearBoundary: sessions.clearedAt, agentKind: sessions.agentKind,
+      agentDeviceId: sessions.agentDeviceId, remoteHostId: sessions.remoteHostId,
+    }).from(botSessionLinks)
+      .innerJoin(botProfiles, eq(botProfiles.id, botSessionLinks.botId))
+      .innerJoin(sessions, eq(sessions.id, botSessionLinks.sessionId))
+      .innerJoin(botProfileVersions, and(eq(botProfileVersions.botId, botProfiles.id),
+        eq(botProfileVersions.version, botSessionLinks.profileVersion)))
+      .where(and(eq(botProfiles.id, botId), eq(botProfiles.status, 'active'),
+        isNull(botProfiles.hiddenAt), eq(botProfiles.canonicalSessionId, sessionId), eq(sessions.id, sessionId),
+        eq(botSessionLinks.role, 'canonical'), isNull(botSessionLinks.archivedAt),
+        eq(sessions.source, 'bot'), eq(sessions.status, 'active')))
+      .limit(1);
+    if (!row || row.remoteHostId || row.agentDeviceId || !isCurrent()) return;
+    const { generation, soul, clearBoundary, agentKind } = row;
+    if (agentKind !== 'cc' && agentKind !== 'codex' && agentKind !== 'pi') return;
+    return { ownerId, botId, sessionId, generation, soul, clearBoundary, agentKind,
+      rewindGeneration: getSessionRewindGeneration(sessionId) };
+  }
+
   const host = createNativeCompanionMedia({
     isCurrent,
     now: () => new Date(),
-    async readTarget() {
-      const [row] = await db.select({
-        generation: botProfileVersions.version, soul: botProfileVersions.identitySource,
-        clearBoundary: sessions.clearedAt, agentKind: sessions.agentKind,
-        agentDeviceId: sessions.agentDeviceId, remoteHostId: sessions.remoteHostId,
-      }).from(botSessionLinks)
-        .innerJoin(botProfiles, eq(botProfiles.id, botSessionLinks.botId))
-        .innerJoin(sessions, eq(sessions.id, botSessionLinks.sessionId))
-        .innerJoin(botProfileVersions, and(eq(botProfileVersions.botId, botProfiles.id),
-          eq(botProfileVersions.version, botSessionLinks.profileVersion)))
-        .where(and(eq(botProfiles.id, botId), eq(botProfiles.status, 'active'),
-          eq(botProfiles.canonicalSessionId, sessionId), eq(sessions.id, sessionId),
-          eq(botSessionLinks.role, 'canonical'), isNull(botSessionLinks.archivedAt),
-          eq(sessions.source, 'bot'), eq(sessions.status, 'active')))
-        .limit(1);
-      if (!row || row.remoteHostId || row.agentDeviceId || !isCurrent()) return;
-      const { generation, soul, clearBoundary, agentKind } = row;
-      if (agentKind !== 'cc' && agentKind !== 'codex' && agentKind !== 'pi') return;
-      return { ownerId, botId, sessionId, generation, soul, clearBoundary, agentKind,
-        rewindGeneration: getSessionRewindGeneration(sessionId) };
-    },
+    readTarget,
     async readLifeSchedule(soul, at) {
       const factory = binding.readScene ? createCompanionLifeScheduleReader : binding.createLifeScheduleReader;
       return factory?.({
@@ -139,6 +139,22 @@ export function bindDesktopCompanionMedia(binding: DesktopMediaBinding) {
   return {
     prepare: host.prepare,
     readLifeState: host.readLifeState,
+    async readLifeDay(signal?: AbortSignal) {
+      signal?.throwIfAborted();
+      const target = await readTarget();
+      if (!target) return;
+      const read = createCompanionLifeDayReader({
+        ownerRoot, botHome: botProfileDir(ownerRoot, botId),
+        isCurrent: () => !signal?.aborted && isCurrent(),
+      });
+      const plan = await read(target.soul);
+      if (!plan) return;
+      const latest = await readTarget();
+      signal?.throwIfAborted();
+      if (!latest || latest.generation !== target.generation || latest.soul !== target.soul) return;
+      const today = new Intl.DateTimeFormat('sv-SE', { timeZone: plan.timezone }).format(new Date());
+      if (today === plan.date && isCurrent()) return plan;
+    },
     readAlbum: host.readAlbum,
     reopenAlbumPhoto: host.reopenAlbumPhoto,
     findPublishedPhoto: host.findPublishedPhoto,

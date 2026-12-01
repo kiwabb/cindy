@@ -53,14 +53,16 @@ function record(value: unknown): Record<string, unknown> | null {
 }
 
 /** No per-turn model/tool calls. The caller binds the owner and managed Bot Home. */
-export function createCompanionLifeScheduleReader(input: {
+interface ScheduleReaderOptions {
   ownerRoot: string;
   botHome: string;
   isCurrent(): boolean;
   now?: () => Date;
   readScene?: ReadCompanionScheduleScene;
-}) {
-  return async (soul: string): Promise<CompanionLifeScheduleSlot | undefined> => {
+}
+
+function createValidatedScheduleReader(input: ScheduleReaderOptions) {
+  return async (soul: string) => {
     if (!soul.trim() || !input.isCurrent()) return;
     const now = (input.now ?? (() => new Date()))();
     try {
@@ -89,6 +91,7 @@ export function createCompanionLifeScheduleReader(input: {
           !Array.isArray(plan.activities) || plan.activities.length < 2 || plan.activities.length > 24) return;
       let previousEnd = '00:00';
       let current: CompanionLifeScheduleSlot | undefined;
+      const activities: CompanionLifeScheduleSlot[] = [];
       for (const raw of plan.activities) {
         const slot = record(raw);
         if (typeof slot?.start !== 'string' || typeof slot.end !== 'string' ||
@@ -104,24 +107,48 @@ export function createCompanionLifeScheduleReader(input: {
           if (typeof value !== 'string' || /[\u0000-\u001f\u007f]/.test(value) || !value.trim() || value.trim().length > 120) return;
           optional[field] = value.trim();
         }
-        if (slot.start <= time && time < slot.end) current = { date, timezone, start: slot.start, end: slot.end, activity, ...optional };
+        const entry = { date, timezone, start: slot.start, end: slot.end, activity, ...optional };
+        activities.push(entry);
+        if (slot.start <= time && time < slot.end) current = entry;
         previousEnd = slot.end;
       }
       if (previousEnd !== '24:00' || !current || !input.isCurrent()) return;
-      if (!input.readScene) return current;
-      try {
-        const owner = { ownerRoot: root, botHome: home };
-        const request = { soulSha256, slot: current, at: now.getTime() };
-        const scene = input.readScene({ ...owner, ...request });
-        if (!input.isCurrent()) return;
-        return scene && isCurrentCompanionScene(scene, request, owner) ? { ...current, scene } : current;
-      } catch {
-        // Losing optional context does not turn off the validated fictional plan.
-        return input.isCurrent() ? current : undefined;
-      }
+      return { current, activities, owner: { ownerRoot: root, botHome: home }, soulSha256, now };
     } catch {
       // Optional data: stale, missing, unreadable or malformed plans never block a send.
       return;
     }
+  };
+}
+
+export function createCompanionLifeScheduleReader(input: ScheduleReaderOptions) {
+  const read = createValidatedScheduleReader(input);
+  return async (soul: string): Promise<CompanionLifeScheduleSlot | undefined> => {
+    const snapshot = await read(soul);
+    if (!snapshot || !input.isCurrent()) return;
+    const { current, owner, soulSha256, now } = snapshot;
+    if (!input.readScene) return current;
+    try {
+      const request = { soulSha256, slot: current, at: now.getTime() };
+      const scene = input.readScene({ ...owner, ...request });
+      if (!input.isCurrent()) return;
+      return scene && isCurrentCompanionScene(scene, request, owner) ? { ...current, scene } : current;
+    } catch {
+      return input.isCurrent() ? current : undefined;
+    }
+  };
+}
+
+export function createCompanionLifeDayReader(input: Omit<ScheduleReaderOptions, 'readScene'>) {
+  const read = createValidatedScheduleReader(input);
+  return async (soul: string) => {
+    const snapshot = await read(soul);
+    if (!snapshot || !input.isCurrent()) return;
+    const { date, timezone } = snapshot.current;
+    return {
+      date, timezone,
+      activities: snapshot.activities.map(({ start, end, activity, outfit, location }) =>
+        ({ start, end, activity, outfit, location })),
+    };
   };
 }
