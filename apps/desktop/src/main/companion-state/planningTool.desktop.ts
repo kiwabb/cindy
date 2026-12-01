@@ -15,7 +15,7 @@ import { createDesktopCompanionAdapters } from './desktop.js';
 import { captureCompanionOwnerTurn } from './nativeTurns.js';
 import { broadcastLocalPlanningReceipt } from '../localDb/ipc/messages.js';
 import { capturePlanningReceiptOwner, noteLivePlanningReceipt } from './planningReceiptAccess.desktop.js';
-import { appendCompletionNote, bucketStatistics, filterPlanningList, type BucketCategory, type BucketStatus } from './planningListFilter.js';
+import { appendCompletionNote, bucketStatistics, filterPlanningList, type BucketCategory, type PlanningListStatus } from './planningListFilter.js';
 import { localClock } from './planning.js';
 import { upcomingPersonalDates } from './originalOutreach.js';
 import { createPlanningReceiptStore, createPrivatePlanning, parsePrivatePlanningCommand } from './privatePlanning.js';
@@ -48,7 +48,7 @@ export function createDesktopPlanningTool(deps: {
   confirm(sessionId: string, tool: string, input: unknown): Promise<boolean>;
 }) {
   return async (context: LiziMcpSessionContext, input: {
-    action: 'list' | 'stats' | 'upcoming' | 'write'; kind?: 'wish' | 'date' | 'bucket'; offset?: number; category?: BucketCategory; status?: BucketStatus; days?: number; timezone?: string;
+    action: 'list' | 'stats' | 'upcoming' | 'write'; kind?: 'wish' | 'date' | 'bucket'; offset?: number; category?: BucketCategory; status?: PlanningListStatus; days?: number; timezone?: string;
     expected_revision?: number; command?: unknown;
   }, signal?: AbortSignal) => {
     signal?.throwIfAborted();
