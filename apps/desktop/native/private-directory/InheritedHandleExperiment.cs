@@ -41,7 +41,7 @@ internal static class InheritedHandleExperiment {
       using(var child=Process.Start(start)) {
         IntPtr transferred;
         if(!DuplicateHandle(GetCurrentProcess(),expected,child.Handle,out transferred,0,false,2)) return 13;
-        child.StandardInput.WriteLine(transferred.ToInt64()); if(child.StandardOutput.ReadLine()!="READY") return 14;
+        var bytes=System.Text.Encoding.ASCII.GetBytes(transferred.ToInt64().ToString()+"\n"); child.StandardInput.BaseStream.Write(bytes,0,bytes.Length); child.StandardInput.BaseStream.Flush(); if(child.StandardOutput.ReadLine()!="READY") return 14;
         object fence=new object(); bool revoked=false, writeStarted=false, revocationReturned=false;
         var entered=new ManualResetEvent(false); var allow=new ManualResetEvent(false);
         var writer=new Thread(()=>{ lock(fence) { if(revoked) return; writeStarted=true; entered.Set(); allow.WaitOne(); child.StandardInput.WriteLine("WRITE"); if(child.StandardOutput.ReadLine()!="SAVED") throw new Exception("worker write failed"); } });
