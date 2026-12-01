@@ -101,10 +101,10 @@ export function registerTimeInZoneTool(registry: XdtHelperToolRegistry): void {
       const zone = timezone ?? Intl.DateTimeFormat().resolvedOptions().timeZone;
       try {
         const offset = fixedOffsetMinutes(zone);
-        const formatter = new Intl.DateTimeFormat('en-GB', {timeZone:offset === undefined ? zone : 'UTC',year:'numeric',month:'2-digit',day:'2-digit',hour:'2-digit',minute:'2-digit',second:'2-digit',hourCycle:'h23',timeZoneName:'longOffset'});
+        const formatter = new Intl.DateTimeFormat('en-GB', {timeZone:offset === undefined ? zone : 'UTC',year:'numeric',month:'2-digit',day:'2-digit',weekday:'long',hour:'2-digit',minute:'2-digit',second:'2-digit',hourCycle:'h23',timeZoneName:'longOffset'});
         const displayDate = offset === undefined ? date : new Date(date.getTime() + offset * 60_000);
         const parts = Object.fromEntries(formatter.formatToParts(displayDate).map(p => [p.type,p.value]));
-        return okPayload({kind:instant === undefined && local_time === undefined ? 'current' : 'provided',timezone:offset === undefined ? formatter.resolvedOptions().timeZone : offsetLabel(offset, 'UTC'),instant_utc:date.toISOString(),unix_seconds:Math.floor(date.getTime()/1000),local:`${parts.year}-${parts.month}-${parts.day} ${parts.hour}:${parts.minute}:${parts.second}`,utc_offset:offset === undefined ? parts.timeZoneName : offsetLabel(offset, 'GMT')});
+        return okPayload({kind:instant === undefined && local_time === undefined ? 'current' : 'provided',timezone:offset === undefined ? formatter.resolvedOptions().timeZone : offsetLabel(offset, 'UTC'),instant_utc:date.toISOString(),unix_seconds:Math.floor(date.getTime()/1000),date:`${parts.year}-${parts.month}-${parts.day}`,time:`${parts.hour}:${parts.minute}:${parts.second}`,weekday:parts.weekday,local:`${parts.year}-${parts.month}-${parts.day} ${parts.hour}:${parts.minute}:${parts.second}`, utc_offset:offset === undefined ? parts.timeZoneName : offsetLabel(offset, 'GMT')});
       } catch (error) {
         if (error instanceof RangeError) return errorPayload('INVALID_TIME_ZONE', '时区无效，请使用 IANA 时区名称。');
         throw error;

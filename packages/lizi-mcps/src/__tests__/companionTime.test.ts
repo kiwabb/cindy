@@ -18,6 +18,13 @@ describe('companion time', () => {
     const before = Math.floor(Date.now()/1000); const now = unpack(await registry.call('time_in_zone',{}));
     expect(now).toMatchObject({ok:true,kind:'current'}); expect(now.unix_seconds).toBeGreaterThanOrEqual(before); expect(now.unix_seconds).toBeLessThanOrEqual(Math.floor(Date.now()/1000));
   });
+  it('reports local date, time and weekday across a timezone date boundary', async () => {
+    const registry = new XdtHelperToolRegistry(); registerTimeInZoneTool(registry);
+    const call = async (timezone: string) => unpack(await registry.call('time_in_zone', {timezone,instant:'2026-01-01T00:30:00Z'}));
+    expect(await call('Asia/Shanghai')).toMatchObject({ok:true,date:'2026-01-01',time:'08:30:00',weekday:'Thursday'});
+    expect(await call('America/New_York')).toMatchObject({ok:true,date:'2025-12-31',time:'19:30:00',weekday:'Wednesday'});
+    expect(await call('-3.5')).toMatchObject({ok:true,date:'2025-12-31',time:'21:00:00',weekday:'Wednesday'});
+  });
   it('supports original numeric UTC offsets without treating them as named zones', async () => {
     const registry = new XdtHelperToolRegistry(); registerTimeInZoneTool(registry);
     const call = async (args: object) => unpack(await registry.call('time_in_zone', args));
