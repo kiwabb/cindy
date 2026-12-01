@@ -5,7 +5,7 @@ export type BucketStatus = 'pending' | 'done' | 'dropped';
 export type WishUrgency = 'low' | 'medium' | 'high';
 export type PlanningListStatus = BucketStatus | 'fulfilled' | 'dismissed';
 export interface PlanningListFilter {
-  kind?: 'wish' | 'date' | 'bucket';
+  kind?: 'wish' | 'date' | 'bucket' | 'letter';
   category?: BucketCategory;
   status?: PlanningListStatus;
   urgency?: WishUrgency;
@@ -21,7 +21,7 @@ export function filterPlanningList<T extends Pick<PrivatePlanningItem, 'kind' | 
     || (filter.kind === 'bucket' && filter.status !== undefined && !['pending', 'done', 'dropped'].includes(filter.status))
     || (filter.kind === 'wish' && filter.status !== undefined && !['pending', 'fulfilled', 'dismissed'].includes(filter.status)))
     throw Error('COMPANION_PLANNING_INVALID_INPUT');
-  return items.filter(item => (!filter.kind || item.kind === filter.kind)
+  return items.filter(item => (filter.kind ? item.kind === filter.kind : item.kind !== 'letter')
     && (!filter.category || item.category === filter.category)
     && (!filter.status || item.status === filter.status)
     && (!filter.urgency || item.urgency === filter.urgency));

@@ -49,7 +49,7 @@ export function createDesktopPlanningTool(deps: {
   confirm(sessionId: string, tool: string, input: unknown): Promise<boolean>;
 }) {
   return async (context: LiziMcpSessionContext, input: {
-    action: 'list' | 'stats' | 'upcoming' | 'elapsed' | 'write'; kind?: 'wish' | 'date' | 'bucket'; offset?: number; category?: BucketCategory; status?: PlanningListStatus; urgency?: WishUrgency; days?: number; timezone?: string; date_id?: string;
+    action: 'list' | 'stats' | 'upcoming' | 'elapsed' | 'write'; kind?: 'wish' | 'date' | 'bucket' | 'letter'; offset?: number; category?: BucketCategory; status?: PlanningListStatus; urgency?: WishUrgency; days?: number; timezone?: string; date_id?: string;
     expected_revision?: number; command?: unknown;
   }, signal?: AbortSignal) => {
     signal?.throwIfAborted();

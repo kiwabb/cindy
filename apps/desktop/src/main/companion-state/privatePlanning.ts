@@ -19,12 +19,18 @@ const bucket = z.strictObject({
   kind: z.literal('bucket'), text, category: z.enum(['general', 'travel', 'food', 'experience', 'milestone']).default('general'),
   note: z.string().max(1000).default(''), tags: z.array(z.string().trim().min(1).max(80)).max(16).default([]),
 });
-const itemInput = z.discriminatedUnion('kind', [wish, personalDate, bucket]);
+const letter = z.strictObject({
+  kind: z.literal('letter'), text: text.max(160),
+  occasion: z.enum(['anniversary', 'reunion', 'comfort', 'celebrate', 'apology', 'freeform']),
+  content: z.string().trim().min(1).refine(value => [...value].length <= 4000),
+});
+const itemInput = z.discriminatedUnion('kind', [wish, personalDate, bucket, letter]);
 const common = { id: digest, createdAt: clock, updatedAt: clock, closedAt: clock.optional(), sourceId: digest };
 const item = z.discriminatedUnion('kind', [
   wish.extend({ ...common, status: z.enum(['pending', 'fulfilled', 'dismissed']), lastSurfacedAt: clock.optional(), surfaceCount: revision.optional() }),
   personalDate.extend({ ...common, status: z.literal('pending') }),
   bucket.extend({ ...common, status: z.enum(['pending', 'done', 'dropped']) }),
+  letter.extend({ ...common, status: z.literal('pending') }),
 ]);
 export type PrivatePlanningItem = z.infer<typeof item>;
 const source = z.discriminatedUnion('kind', [
@@ -84,7 +90,7 @@ function apply(state: PlanningFile, input: PrivatePlanningCommand, sourceId: str
     return itemId;
   }
   if (input.action === 'status') {
-    if (!existing || existing.kind === 'date') throw Error('COMPANION_PLANNING_STATUS_INVALID');
+    if (!existing || existing.kind === 'date' || existing.kind === 'letter') throw Error('COMPANION_PLANNING_STATUS_INVALID');
     const allowed = existing.kind === 'wish' ? ['pending', 'fulfilled', 'dismissed'] : ['pending', 'done', 'dropped'];
     if (!allowed.includes(input.status)) throw Error('COMPANION_PLANNING_STATUS_INVALID');
     if (input.note !== undefined && (existing.kind !== 'bucket' || existing.status !== 'pending' || input.status !== 'done')) throw Error('COMPANION_PLANNING_INVALID_INPUT');
