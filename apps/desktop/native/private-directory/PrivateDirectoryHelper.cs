@@ -13,6 +13,7 @@ internal static class Native {
   [StructLayout(LayoutKind.Sequential)] internal struct FILETIME { internal uint Low, High; }
   [StructLayout(LayoutKind.Sequential)] internal struct INFO { internal uint Attributes; internal FILETIME Creation, Access, Write; internal uint Volume, SizeHigh, SizeLow, Links, IndexHigh, IndexLow; }
   [DllImport("ntdll.dll")] internal static extern int NtCreateFile(out SafeFileHandle h,uint access,ref OA attrs,out IOSB io,IntPtr allocation,uint fileAttrs,uint share,uint disposition,uint options,IntPtr ea,uint eaLen);
+  [DllImport("ntdll.dll")] internal static extern int NtSetInformationFile(SafeFileHandle h,out IOSB io,IntPtr info,uint length,uint infoClass);
   [DllImport("kernel32.dll",SetLastError=true)] internal static extern bool GetFileInformationByHandle(SafeFileHandle h,out INFO info);
   internal static SafeFileHandle Open(SafeFileHandle root,string name,uint access,uint disposition,uint options) {
     if (name.Length == 0 || name.Length > 32760) throw new IOException("INVALID_NAME");
@@ -53,19 +54,42 @@ internal sealed class PinnedDirectory : IDisposable {
     Current(); Name(name); if(data.Length>Limit) throw new IOException("TOO_LARGE");
     using(SafeFileHandle h=Native.Open(root,name,0x00120116,2,0x40)) using(FileStream f=new FileStream(h,FileAccess.Write)) { f.Write(data,0,data.Length); f.Flush(true); }
   }
+  SafeFileHandle MutationFile(string name) {
+    Current(); Name(name); SafeFileHandle h=Native.Open(root,name,0x00110080,1,0x40);
+    try { Native.INFO i=Native.Identity(h); if((i.Attributes & 0x410)!=0 || i.Links!=1) throw new IOException("INVALID_FILE"); return h; }
+    catch { h.Dispose(); throw; }
+  }
+  internal void Rename(string source,string target) {
+    Name(target); using(SafeFileHandle h=MutationFile(source)) {
+      byte[] n=Encoding.Unicode.GetBytes(target); int offset=IntPtr.Size==8?20:12; IntPtr b=Marshal.AllocHGlobal(offset+n.Length);
+      try { for(int i=0;i<offset+n.Length;i++) Marshal.WriteByte(b,i,0); Marshal.WriteIntPtr(b,IntPtr.Size==8?8:4,root.DangerousGetHandle()); Marshal.WriteInt32(b,IntPtr.Size==8?16:8,n.Length); Marshal.Copy(n,0,IntPtr.Add(b,offset),n.Length); Native.IOSB io; int status=Native.NtSetInformationFile(h,out io,b,(uint)(offset+n.Length),10); if(status<0) throw new IOException("NT_STATUS_"+status.ToString("X8")); }
+      finally { Marshal.FreeHGlobal(b); }
+    }
+  }
+  internal void Remove(string name) {
+    using(SafeFileHandle h=MutationFile(name)) { IntPtr b=Marshal.AllocHGlobal(1); try { Marshal.WriteByte(b,1); Native.IOSB io; int status=Native.NtSetInformationFile(h,out io,b,1,13); if(status<0) throw new IOException("NT_STATUS_"+status.ToString("X8")); } finally { Marshal.FreeHGlobal(b); } }
+  }
   public void Dispose(){ if(root!=null){root.Dispose();root=null;} }
 }
 internal static class Program {
+  const int MaxLine=5592600;
+  static string BoundedLine() {
+    StringBuilder b=new StringBuilder(); int c;
+    while((c=Console.In.Read())!=-1){ if(c=='\n') return b.ToString().TrimEnd('\r'); if(b.Length>=MaxLine) throw new IOException("INPUT_TOO_LARGE"); b.Append((char)c); }
+    if(b.Length!=0) throw new IOException("INCOMPLETE_INPUT"); return null;
+  }
   static int Main(string[] args) {
     if(args.Length!=1){Console.Error.WriteLine("INVALID_ARGUMENTS");return 2;}
     try { using(PinnedDirectory d=new PinnedDirectory(args[0])) {
       Console.WriteLine("READY"); string line;
-      while((line=Console.ReadLine())!=null) {
+      while((line=BoundedLine())!=null) {
         try {
           string[] x=line.Split(' ');
           if(x.Length==1 && x[0]=="CLOSE"){Console.WriteLine("CLOSED");return 0;}
           if(x.Length==2 && x[0]=="READ"){Console.WriteLine("DATA "+Convert.ToBase64String(d.Read(x[1])));continue;}
           if(x.Length==3 && x[0]=="CREATE" && x[2].Length<=5592408){d.Create(x[1],Convert.FromBase64String(x[2]));Console.WriteLine("CREATED");continue;}
+          if(x.Length==3 && x[0]=="RENAME"){d.Rename(x[1],x[2]);Console.WriteLine("RENAMED");continue;}
+          if(x.Length==2 && x[0]=="REMOVE"){d.Remove(x[1]);Console.WriteLine("REMOVED");continue;}
           throw new IOException("UNSUPPORTED");
         } catch { Console.WriteLine("ERROR"); }
       }
