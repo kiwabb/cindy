@@ -3,9 +3,30 @@ import os from 'node:os';
 import path from 'node:path';
 import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 
-const fixture = vi.hoisted(() => ({ root: '', fetch: vi.fn() }));
-vi.mock('electron', () => ({ app: { isPackaged: true, getPath: (name: string) => name === 'exe'
-  ? path.join(fixture.root, 'install', 'Cindy.exe') : path.join(fixture.root, 'user-data') }, net: { fetch: fixture.fetch }, utilityProcess: {} }));
+type FeedReply = { status: number; body: string } | { error: string } | 'silent';
+const fixture = vi.hoisted(() => ({ root: '', replies: [] as FeedReply[], aborts: 0 }));
+// A stand-in for Electron's ClientRequest: one queued reply per request, delivered after `end()`. The body
+// events follow every status, as the real response keeps emitting after the reader has given up.
+vi.mock('electron', async () => {
+  const { EventEmitter } = await import('node:events');
+  const request = () => {
+    const outgoing = Object.assign(new EventEmitter(), {
+      abort: () => { fixture.aborts += 1; },
+      end: () => queueMicrotask(() => {
+        const reply = fixture.replies.shift() ?? { error: 'net::ERR_FAILED' };
+        if (reply === 'silent') return;
+        if ('error' in reply) { outgoing.emit('error', new Error(reply.error)); return; }
+        const response = Object.assign(new EventEmitter(), { statusCode: reply.status });
+        outgoing.emit('response', response);
+        response.emit('data', Buffer.from(reply.body));
+        response.emit('end');
+      }),
+    });
+    return outgoing;
+  };
+  return { app: { isPackaged: true, getPath: (name: string) => name === 'exe'
+    ? path.join(fixture.root, 'install', 'Cindy.exe') : path.join(fixture.root, 'user-data') }, net: { request }, utilityProcess: {} };
+});
 import { checkPersonalManifest, personalUpdateContext, readPreparedPersonalUpdate, notePersonalRendererCommitted, notePersonalStorageOpened,
   reconcileWindowsPersonalUpdate } from '../runtime';
 
@@ -65,7 +86,7 @@ describe('Windows personal update context', () => {
 describe('Windows personal update feed check', () => {
   const feed = (revision: number, storageIdentity: string) => JSON.stringify({ ...identity, revision, storageIdentity,
     asset: { url: `https://github.com/kiwabb/cindy/releases/download/personal-windows-x64-r${revision}/app.zip`, sha256: 'c'.repeat(64), size: 100 } });
-  const serve = (text: string) => fixture.fetch.mockResolvedValueOnce({ ok: true, text: async () => text });
+  const serve = (text: string) => { fixture.replies.push({ status: 200, body: text }); };
 
   it('offers a manual install for a newer release with another storage identity, and nothing for an older one', async () => {
     fs.writeFileSync(optIn(), '{"enabled":true}');
@@ -78,6 +99,37 @@ describe('Windows personal update feed check', () => {
     await expect(checkPersonalManifest()).resolves.toBeNull();
     serve(feed(41, 'd'.repeat(64)));
     await expect(checkPersonalManifest()).resolves.toBeNull();
+  });
+
+  // Regression (2026-12-01, personal Mac): a feed reply whose status Electron's own fetch cannot represent
+  // (outside 200-599) threw inside Electron's response event and quit the app twice. Every feed failure
+  // must instead reject this check, which the updater logs before trying again at the next poll.
+  it.each([
+    ['a status below 200', { status: 103, body: '' }, 'PERSONAL_UPDATE_FEED_UNAVAILABLE'],
+    ['a status above 599', { status: 999, body: 'blocked' }, 'PERSONAL_UPDATE_FEED_UNAVAILABLE'],
+    ['a missing asset', { status: 404, body: 'Not Found' }, 'PERSONAL_UPDATE_FEED_UNAVAILABLE'],
+    ['a feed over 32 KB', { status: 200, body: 'x'.repeat(32 * 1024 + 1) }, 'PERSONAL_UPDATE_FEED_TOO_LARGE'],
+    ['a network error', { error: 'net::ERR_NAME_NOT_RESOLVED' }, 'net::ERR_NAME_NOT_RESOLVED'],
+  ] as const)('rejects the check instead of throwing elsewhere for %s', async (_label, reply, message) => {
+    fs.writeFileSync(optIn(), '{"enabled":true}');
+    fixture.replies.push(reply);
+    await expect(checkPersonalManifest()).rejects.toThrow(message);
+    // The same process keeps checking: the next poll reads a healthy feed.
+    serve(feed(43, identity.storageIdentity));
+    await expect(checkPersonalManifest()).resolves.toMatchObject({ kind: 'install' });
+  });
+
+  it('gives up on a feed that never answers and aborts the request', async () => {
+    fs.writeFileSync(optIn(), '{"enabled":true}');
+    vi.useFakeTimers();
+    try {
+      fixture.replies.push('silent');
+      const aborts = fixture.aborts;
+      const check = expect(checkPersonalManifest()).rejects.toThrow('PERSONAL_UPDATE_FEED_TIMEOUT');
+      await vi.advanceTimersByTimeAsync(15_000);
+      await check;
+      expect(fixture.aborts).toBe(aborts + 1);
+    } finally { vi.useRealTimers(); }
   });
 
   // Regression: a revision with a failure marker used to come back as "no update", so the user saw nothing.
