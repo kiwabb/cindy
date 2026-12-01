@@ -11,6 +11,9 @@ describe('random choice', () => {
     const registry = new XdtHelperToolRegistry(); registerRandomChoiceTool(registry);
     const int = unpack(await registry.call('random_choice', { kind: 'integer', min: -2, max: 2 }));
     expect(int.ok).toBe(true); expect(int.value).toBeGreaterThanOrEqual(-2); expect(int.value).toBeLessThanOrEqual(2);
+    expect(unpack(await registry.call('random_choice', { kind:'items', items:['甲'] }))).toMatchObject({ok:true,items:['甲']});
+    expect(unpack(await registry.call('random_choice', { kind:'items', items:['甲'], count:5 }))).toMatchObject({ok:true,items:['甲']});
+    expect(unpack(await registry.call('random_choice', { kind:'items', items:['甲'], count:0 }))).toMatchObject({ok:true,items:[]});
     const selected = unpack(await registry.call('random_choice', { kind: 'items', items: ['甲','乙','丙'], count: 3 }));
     expect(selected.ok).toBe(true); expect(new Set(selected.items)).toEqual(new Set(['甲','乙','丙']));
     const fractional = unpack(await registry.call('random_choice', { kind:'float', min:-1.25, max:2.75 }));
@@ -20,7 +23,7 @@ describe('random choice', () => {
     expect(unpack(await registry.call('random_choice', { kind:'float',min:3,max:3 })).ok).toBe(false);
     expect(unpack(await registry.call('random_choice', { kind:'uuid',min:1 })).ok).toBe(false);
     expect(unpack(await registry.call('random_choice', { kind:'integer',min:0.5,max:1 })).ok).toBe(false);
-    for (const args of [{kind:'integer',min:3,max:2},{kind:'integer',min:0,max:9999999999999},{kind:'items',items:['甲'],count:2},{kind:'items',items:[],count:1},{kind:'integer',min:1,max:2,extra:true}])
+    for (const args of [{kind:'integer',min:3,max:2},{kind:'integer',min:0,max:9999999999999},{kind:'items',items:[],count:1},{kind:'integer',min:1,max:2,extra:true}])
       expect(unpack(await registry.call('random_choice', args)).ok).toBe(false);
   });
   it.each(['pi','codex'] as const)('exposes the same registry call for %s and blocks restricted surface', async (agentKind) => {
