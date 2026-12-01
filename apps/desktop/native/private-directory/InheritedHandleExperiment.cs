@@ -11,6 +11,7 @@ internal static class InheritedHandleExperiment {
   [DllImport("kernel32.dll",SetLastError=true)] static extern bool DuplicateHandle(IntPtr src,SafeFileHandle h,IntPtr dst,out IntPtr copy,uint access,bool inherit,uint options);
   static bool Same(Native.INFO a,Native.INFO b) { return a.Volume==b.Volume && a.IndexHigh==b.IndexHigh && a.IndexLow==b.IndexLow; }
   static SafeFileHandle OpenRoot(string path) { return Native.Open(null,@"\??\"+path,0x00100081,1,1); }
+  static void Send(Process p,string value) { var b=System.Text.Encoding.ASCII.GetBytes(value+"\n"); p.StandardInput.BaseStream.Write(b,0,b.Length); p.StandardInput.BaseStream.Flush(); }
   static int Worker() {
     long raw=long.Parse(Console.ReadLine());
     using(var root=new SafeFileHandle(new IntPtr(raw),true)) {
@@ -41,17 +42,17 @@ internal static class InheritedHandleExperiment {
       using(var child=Process.Start(start)) {
         IntPtr transferred;
         if(!DuplicateHandle(GetCurrentProcess(),expected,child.Handle,out transferred,0,false,2)) return 13;
-        var bytes=System.Text.Encoding.ASCII.GetBytes(transferred.ToInt64().ToString()+"\n"); child.StandardInput.BaseStream.Write(bytes,0,bytes.Length); child.StandardInput.BaseStream.Flush(); if(child.StandardOutput.ReadLine()!="READY") return 14;
+        Send(child,transferred.ToInt64().ToString()); if(child.StandardOutput.ReadLine()!="READY") return 14;
         object fence=new object(); bool revoked=false, writeStarted=false, revocationReturned=false;
         var entered=new ManualResetEvent(false); var allow=new ManualResetEvent(false);
-        var writer=new Thread(()=>{ lock(fence) { if(revoked) return; writeStarted=true; entered.Set(); allow.WaitOne(); child.StandardInput.WriteLine("WRITE"); if(child.StandardOutput.ReadLine()!="SAVED") throw new Exception("worker write failed"); } });
+        var writer=new Thread(()=>{ lock(fence) { if(revoked) return; writeStarted=true; entered.Set(); allow.WaitOne(); Send(child,"WRITE"); if(child.StandardOutput.ReadLine()!="SAVED") throw new Exception("worker write failed"); } });
         writer.Start(); if(!entered.WaitOne(5000)) return 15;
         var revoker=new Thread(()=>{ lock(fence) { revoked=true; revocationReturned=true; } }); revoker.Start();
         Thread.Sleep(100); if(revocationReturned || !writeStarted) return 16;
         allow.Set(); if(!writer.Join(5000) || !revoker.Join(5000) || !revoked) return 17;
         bool staleAccepted=false; lock(fence) { if(!revoked) staleAccepted=true; }
         if(staleAccepted) return 18;
-        child.StandardInput.WriteLine("CLOSE"); if(!child.WaitForExit(5000) || child.ExitCode!=0) return 19;
+        Send(child,"CLOSE"); if(!child.WaitForExit(5000) || child.ExitCode!=0) return 19;
       }
       if(!File.Exists(Path.Combine(moved,"bound.txt")) || File.Exists(Path.Combine(other,"bound.txt"))) return 20;
     }
