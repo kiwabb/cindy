@@ -15,7 +15,7 @@ import { createDesktopCompanionAdapters } from './desktop.js';
 import { captureCompanionOwnerTurn } from './nativeTurns.js';
 import { broadcastLocalPlanningReceipt } from '../localDb/ipc/messages.js';
 import { capturePlanningReceiptOwner, noteLivePlanningReceipt } from './planningReceiptAccess.desktop.js';
-import { appendCompletionNote, bucketStatistics, filterPlanningList, type BucketCategory, type PlanningListStatus } from './planningListFilter.js';
+import { appendCompletionNote, bucketStatistics, filterPlanningList, type BucketCategory, type PlanningListStatus, type WishUrgency } from './planningListFilter.js';
 import { localClock } from './planning.js';
 import { upcomingPersonalDates } from './originalOutreach.js';
 import { createPlanningReceiptStore, createPrivatePlanning, parsePrivatePlanningCommand } from './privatePlanning.js';
@@ -48,7 +48,7 @@ export function createDesktopPlanningTool(deps: {
   confirm(sessionId: string, tool: string, input: unknown): Promise<boolean>;
 }) {
   return async (context: LiziMcpSessionContext, input: {
-    action: 'list' | 'stats' | 'upcoming' | 'write'; kind?: 'wish' | 'date' | 'bucket'; offset?: number; category?: BucketCategory; status?: PlanningListStatus; days?: number; timezone?: string;
+    action: 'list' | 'stats' | 'upcoming' | 'write'; kind?: 'wish' | 'date' | 'bucket'; offset?: number; category?: BucketCategory; status?: PlanningListStatus; urgency?: WishUrgency; days?: number; timezone?: string;
     expected_revision?: number; command?: unknown;
   }, signal?: AbortSignal) => {
     signal?.throwIfAborted();
@@ -117,7 +117,7 @@ export function createDesktopPlanningTool(deps: {
     // Recheck the lane under the existing bot lock. Holding this lock is
     // synchronous wrt profile mutations but never spans a user interaction.
     if (input.action === 'upcoming') {
-      if ((input.kind !== undefined && input.kind !== 'date') || input.command !== undefined || input.expected_revision !== undefined || input.category !== undefined || input.status !== undefined)
+      if ((input.kind !== undefined && input.kind !== 'date') || input.command !== undefined || input.expected_revision !== undefined || input.category !== undefined || input.status !== undefined || input.urgency !== undefined)
         throw Error('COMPANION_PLANNING_INVALID_INPUT');
       return withBotProfileLocks([botId], async () => {
         if (await readCanonical() !== botId) throw Error('COMPANION_PLANNING_SCOPE_CHANGED');
@@ -133,7 +133,7 @@ export function createDesktopPlanningTool(deps: {
       });
     }
     if (input.action === 'stats') {
-      if ((input.kind !== undefined && input.kind !== 'bucket') || input.command !== undefined || input.expected_revision !== undefined || input.offset !== undefined || input.category !== undefined || input.status !== undefined || input.days !== undefined || input.timezone !== undefined)
+      if ((input.kind !== undefined && input.kind !== 'bucket') || input.command !== undefined || input.expected_revision !== undefined || input.offset !== undefined || input.category !== undefined || input.status !== undefined || input.urgency !== undefined || input.days !== undefined || input.timezone !== undefined)
         throw Error('COMPANION_PLANNING_INVALID_INPUT');
       return withBotProfileLocks([botId], async () => {
         if (await readCanonical() !== botId) throw Error('COMPANION_PLANNING_SCOPE_CHANGED');
@@ -155,7 +155,7 @@ export function createDesktopPlanningTool(deps: {
       });
     }
 
-    if (!command || expectedRevision === undefined || input.kind !== undefined || input.offset !== undefined || input.category !== undefined || input.status !== undefined || input.days !== undefined || input.timezone !== undefined)
+    if (!command || expectedRevision === undefined || input.kind !== undefined || input.offset !== undefined || input.category !== undefined || input.status !== undefined || input.urgency !== undefined || input.days !== undefined || input.timezone !== undefined)
       throw Error('COMPANION_PLANNING_INVALID_INPUT');
     ownerTurn.assertCanStage();
     const preview = await store.read();

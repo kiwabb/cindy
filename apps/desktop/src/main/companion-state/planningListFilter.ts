@@ -2,25 +2,29 @@ import type { PrivatePlanningItem } from './privatePlanning.js';
 
 export type BucketCategory = 'general' | 'travel' | 'food' | 'experience' | 'milestone';
 export type BucketStatus = 'pending' | 'done' | 'dropped';
+export type WishUrgency = 'low' | 'medium' | 'high';
 export type PlanningListStatus = BucketStatus | 'fulfilled' | 'dismissed';
 export interface PlanningListFilter {
   kind?: 'wish' | 'date' | 'bucket';
   category?: BucketCategory;
   status?: PlanningListStatus;
+  urgency?: WishUrgency;
 }
 
 /** Filter before pagination; never change or expose the host-owned scope. */
-export function filterPlanningList<T extends Pick<PrivatePlanningItem, 'kind' | 'status'> & Partial<{category: BucketCategory}>>(
+export function filterPlanningList<T extends Pick<PrivatePlanningItem, 'kind' | 'status'> & Partial<{category: BucketCategory; urgency: WishUrgency}>>(
   items: readonly T[], filter: PlanningListFilter,
 ): T[] {
-  if ((filter.category !== undefined && filter.kind !== 'bucket')
+  if ((filter.urgency !== undefined && (filter.kind !== 'wish' || !['low', 'medium', 'high'].includes(filter.urgency)))
+    || (filter.category !== undefined && filter.kind !== 'bucket')
     || (filter.status !== undefined && filter.kind !== 'bucket' && filter.kind !== 'wish')
     || (filter.kind === 'bucket' && filter.status !== undefined && !['pending', 'done', 'dropped'].includes(filter.status))
     || (filter.kind === 'wish' && filter.status !== undefined && !['pending', 'fulfilled', 'dismissed'].includes(filter.status)))
     throw Error('COMPANION_PLANNING_INVALID_INPUT');
   return items.filter(item => (!filter.kind || item.kind === filter.kind)
     && (!filter.category || item.category === filter.category)
-    && (!filter.status || item.status === filter.status));
+    && (!filter.status || item.status === filter.status)
+    && (!filter.urgency || item.urgency === filter.urgency));
 }
 
 /** Counts only shared-list entries, without returning their contents. */

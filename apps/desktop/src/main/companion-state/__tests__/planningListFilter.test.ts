@@ -8,6 +8,9 @@ describe('planning list filter',()=>{
   it('keeps an empty list empty and rejects filters without bucket scope',()=>{
     expect(filterPlanningList([],{kind:'bucket',category:'travel',status:'pending'})).toEqual([]);
     expect(filterPlanningList([],{kind:'wish',status:'pending'})).toEqual([]);
+    expect(filterPlanningList([],{kind:'wish',urgency:'high'})).toEqual([]);
+    expect(()=>filterPlanningList([],{kind:'bucket',urgency:'high'})).toThrow('COMPANION_PLANNING_INVALID_INPUT');
+    expect(()=>filterPlanningList([],{urgency:'high'})).toThrow('COMPANION_PLANNING_INVALID_INPUT');
     expect(filterPlanningList([],{kind:'wish',status:'fulfilled'})).toEqual([]);
     expect(()=>filterPlanningList([],{kind:'wish',status:'done'})).toThrow('COMPANION_PLANNING_INVALID_INPUT');
     expect(()=>filterPlanningList([],{kind:'bucket',status:'fulfilled'})).toThrow('COMPANION_PLANNING_INVALID_INPUT');
