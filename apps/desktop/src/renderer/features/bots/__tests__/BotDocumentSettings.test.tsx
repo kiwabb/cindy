@@ -47,6 +47,23 @@ function query(value = 'keyword') {
 
 afterEach(cleanup);
 
+it('lets the user clear a search with the button or Escape', async () => {
+  const ports = api();
+  ports.list.mockResolvedValue([document]);
+  render(<BotDocumentSettings botId="one" assertCurrent={current} />);
+  await screen.findByText('note.md');
+  const input = screen.getByRole<HTMLInputElement>('textbox', { name: label('query') });
+  fireEvent.change(input, { target: { value: 'keyword' } });
+  fireEvent.click(button('search'));
+  await screen.findByRole('button', { name: /note.md.*line/ });
+  fireEvent.click(screen.getByRole('button', { name: 'settings.search.clear' }));
+  expect(input.value).toBe('');
+  expect(screen.queryByRole('button', { name: /note.md.*line/ })).toBeNull();
+  fireEvent.change(input, { target: { value: 'again' } });
+  fireEvent.keyDown(input, { key: 'Escape' });
+  expect(input.value).toBe('');
+});
+
 it('clears an earlier search and source when the keyword is emptied', async () => {
   const ports = api();
   ports.list.mockResolvedValue([document]);

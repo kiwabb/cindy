@@ -186,6 +186,13 @@ function ScopedDocuments({ botId, assertCurrent }: Props) {
     });
   }
 
+  function clearSearch() {
+    setQuery('');
+    lastSearch.current = '';
+    setResults(null);
+    setSource(null);
+  }
+
   function open(citation: CompanionDocumentCitation) {
     void run(async action => {
       setSource(null);
@@ -264,6 +271,11 @@ function ScopedDocuments({ botId, assertCurrent }: Props) {
                 }
               }}
               onKeyDown={event => {
+                if (event.key === 'Escape' && !event.nativeEvent.isComposing) {
+                  event.preventDefault();
+                  clearSearch();
+                  return;
+                }
                 if (event.key === 'Enter' && !event.nativeEvent.isComposing) {
                   event.preventDefault();
                   search();
@@ -273,6 +285,9 @@ function ScopedDocuments({ botId, assertCurrent }: Props) {
           <Button variant="secondary" size="sm" disabled={busy || !query.trim()} onClick={search}>
             <Search size={14} aria-hidden="true" /> {t('bots.documents.search')}
           </Button>
+          {query ? <Button variant="secondary" tone="quiet" size="sm" disabled={busy} onClick={clearSearch}>
+            {t('settings.search.clear')}
+          </Button> : null}
         </div>
         {results && (results.hits.length ? <ul className="flex flex-col gap-2">
           {results.hits.map(hit => <li key={`${hit.citation.publicationId}:${hit.citation.chunkIndex}`}>
