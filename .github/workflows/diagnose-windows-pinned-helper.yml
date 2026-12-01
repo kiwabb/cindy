@@ -44,6 +44,9 @@ jobs:
             if(-not (Test-Path (Join-Path ($root+'-moved') 'renamed.txt')) -or (Test-Path (Join-Path $other 'renamed.txt'))){throw 'rename escaped pinned directory'}
             $proc.StandardInput.WriteLine('REMOVE renamed.txt'); if($proc.StandardOutput.ReadLine() -ne 'REMOVED'){throw 'remove failed'}
             foreach($bad in @('READ renamed.txt','REMOVE missing','REMOVE ../escape')) { $proc.StandardInput.WriteLine($bad); if($proc.StandardOutput.ReadLine() -ne 'ERROR'){throw "request not rejected: $bad"} }
+            & fsutil hardlink create (Join-Path ($root+'-moved') 'linked.txt') (Join-Path ($root+'-moved') 'occupied.txt') | Out-Null
+            if($LASTEXITCODE -ne 0){throw 'hardlink creation failed'}
+            foreach($bad in @('READ linked.txt','RENAME linked.txt other.txt','REMOVE linked.txt')) { $proc.StandardInput.WriteLine($bad); if($proc.StandardOutput.ReadLine() -ne 'ERROR'){throw "hardlink accepted: $bad"} }
             $proc.StandardInput.WriteLine('CLOSE'); if($proc.StandardOutput.ReadLine() -ne 'CLOSED'){throw 'close failed'}
             if(-not $proc.WaitForExit(5000) -or $proc.ExitCode -ne 0){throw 'helper not closed'}
             $start.Arguments='"'+($root+'-moved')+'"'; $proc=[System.Diagnostics.Process]::Start($start)
@@ -51,7 +54,7 @@ jobs:
             $proc.StandardInput.Close(); if(-not $proc.WaitForExit(5000) -or $proc.ExitCode -ne 0){throw 'EOF did not close'}
             $proc=[System.Diagnostics.Process]::Start($start)
             if($proc.StandardOutput.ReadLine() -ne 'READY'){throw 'limit test open failed'}
-            try { $proc.StandardInput.WriteLine(('X' * 5592601)); $proc.StandardInput.Close() } catch [System.IO.IOException] { }
+            try { $proc.StandardInput.WriteLine(('é' * 2796301)); $proc.StandardInput.Close() } catch [System.IO.IOException] { }
             if(-not $proc.WaitForExit(15000) -or $proc.ExitCode -eq 0){throw 'oversize did not fail closed'}
             Write-Output 'compile=true create=true read=true rename=true remove=true replacement_fenced=true collision_rejected=true eof_closed=true oversize_rejected=true'
 
