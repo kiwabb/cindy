@@ -22,8 +22,8 @@ export function registerRandomChoiceTool(registry: XdtHelperToolRegistry): void 
         return okPayload({ kind, value: randomUUID() });
       }
       if (kind === 'float') {
-        if (min === undefined || max === undefined || min >= max || items !== undefined || count !== undefined)
-          return errorPayload('INVALID_ARGS', '浮点数模式需要 min 小于 max。');
+        if (min === undefined || max === undefined || items !== undefined || count !== undefined)
+          return errorPayload('INVALID_ARGS', '浮点数模式需要 min 和 max。');
         const fraction = randomBytes(6).readUIntBE(0, 6) / 2 ** 48;
         return okPayload({ kind, value: min + (max - min) * fraction, min, max });
       }

@@ -20,7 +20,9 @@ describe('random choice', () => {
     expect(fractional.ok).toBe(true); expect(fractional.value).toBeGreaterThanOrEqual(-1.25); expect(fractional.value).toBeLessThanOrEqual(2.75);
     const uuid = unpack(await registry.call('random_choice', { kind:'uuid' }));
     expect(uuid.ok).toBe(true); expect(uuid.value).toMatch(/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/);
-    expect(unpack(await registry.call('random_choice', { kind:'float',min:3,max:3 })).ok).toBe(false);
+    expect(unpack(await registry.call('random_choice', { kind:'float',min:3,max:3 }))).toMatchObject({ok:true,value:3});
+    const reversed=unpack(await registry.call('random_choice', { kind:'float',min:3,max:-2 }));
+    expect(reversed.ok).toBe(true); expect(reversed.value).toBeGreaterThanOrEqual(-2); expect(reversed.value).toBeLessThanOrEqual(3);
     expect(unpack(await registry.call('random_choice', { kind:'uuid',min:1 })).ok).toBe(false);
     expect(unpack(await registry.call('random_choice', { kind:'integer',min:0.5,max:1 })).ok).toBe(false);
     for (const args of [{kind:'integer',min:3,max:2},{kind:'integer',min:0,max:9999999999999},{kind:'items',items:[],count:1},{kind:'integer',min:1,max:2,extra:true}])
