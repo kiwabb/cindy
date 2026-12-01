@@ -12,11 +12,11 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
-          ref: f2c041fc6d221023c35dc938dafc9fba859b0b2a
+          ref: cb74cd13961a59c0b05a8c25a0398d2e899702a5
       - name: Compile and exercise persistent helper
         shell: pwsh
         run: |
-          if ((git rev-parse HEAD).Trim() -ne 'f2c041fc6d221023c35dc938dafc9fba859b0b2a') { throw 'wrong commit' }
+          if ((git rev-parse HEAD).Trim() -ne 'cb74cd13961a59c0b05a8c25a0398d2e899702a5') { throw 'wrong commit' }
           $base=Join-Path $env:RUNNER_TEMP 'cindy-pinned-helper'; $root=Join-Path $base 'workspace'; $other=Join-Path $base 'other'; $exe=Join-Path $base 'helper.exe'
           New-Item -ItemType Directory -Path $root,$other -Force | Out-Null
           $proc=$null
@@ -82,6 +82,14 @@ jobs:
             & "$env:WINDIR\Microsoft.NET\Framework64\v4.0.30319\csc.exe" /nologo /main:InheritedHandleExperiment "/out:$handoffExe" (Join-Path $env:GITHUB_WORKSPACE 'apps\desktop\native\private-directory\PrivateDirectoryHelper.cs') (Join-Path $env:GITHUB_WORKSPACE 'apps\desktop\native\private-directory\InheritedHandleExperiment.cs')
             if($LASTEXITCODE -ne 0){throw 'handoff compile failed'}
             & $handoffExe $root2 $other2; if($LASTEXITCODE -ne 0){throw "handoff test failed: $LASTEXITCODE"}
+            $addon=Join-Path $env:GITHUB_WORKSPACE 'apps\desktop\native\private-directory\bridge-experiment'
+            Push-Location $addon
+            try {
+              npm exec --yes --package=node-gyp@11 -- node-gyp rebuild
+              if($LASTEXITCODE -ne 0){throw 'Node addon compile failed'}
+              node bridge-test.cjs $handoffExe
+              if($LASTEXITCODE -ne 0){throw 'Node handoff test failed'}
+            } finally { Pop-Location }
             Write-Output 'compile=true create=true read=true rename=true remove=true replacement_fenced=true collision_rejected=true eof_closed=true oversize_rejected=true'
 
           } finally { if($proc -and -not $proc.HasExited){$proc.Kill();$proc.WaitForExit()}; Remove-Item -LiteralPath $base -Recurse -Force -ErrorAction SilentlyContinue }
