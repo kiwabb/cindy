@@ -21,7 +21,7 @@ import { prepareLetterBrief, letterIndex, type LetterOccasion } from './letterBr
 import { readPrivateAffectEvents } from './affectAnalysis.js';
 import { projectCompanionAffect, recentAffect, affectTopic, affectTrend } from './affectTimeline.js';
 import { parsePlanningPatch, expandPlanningPatch, parsePlanningByName, resolvePlanningByName } from './planningPatch.js';
-import { elapsedCalendarDays, upcomingPersonalDates } from './originalOutreach.js';
+import { elapsedCalendarDays, nextCompanionMilestone, upcomingPersonalDates } from './originalOutreach.js';
 import { createPlanningReceiptStore, createPrivatePlanning, parsePrivatePlanningCommand, readPrivatePlanningSnapshot } from './privatePlanning.js';
 
 const log = createLogger('companion-planning');
@@ -52,7 +52,7 @@ export function createDesktopPlanningTool(deps: {
   confirm(sessionId: string, tool: string, input: unknown): Promise<boolean>;
 }) {
   return async (context: LiziMcpSessionContext, input: {
-    action: 'history_open' | 'history_recall' | 'life_today' | 'life_now' | 'photo_open' | 'photo_recap' | 'list' | 'stats' | 'upcoming' | 'elapsed' | 'letter_prepare' | 'letter_get' | 'affect_recent' | 'affect_topic' | 'affect_trend' | 'bucket_overview' | 'write'; kind?: 'wish' | 'date' | 'bucket' | 'letter'; offset?: number; category?: BucketCategory; status?: PlanningListStatus; urgency?: WishUrgency; days?: number; timezone?: string; date_id?: string; letter_id?: string; occasion?: LetterOccasion; topic?: string;
+    action: 'history_open' | 'history_recall' | 'life_today' | 'life_now' | 'photo_open' | 'photo_recap' | 'list' | 'stats' | 'upcoming' | 'elapsed' | 'milestone_next' | 'letter_prepare' | 'letter_get' | 'affect_recent' | 'affect_topic' | 'affect_trend' | 'bucket_overview' | 'write'; kind?: 'wish' | 'date' | 'bucket' | 'letter'; offset?: number; category?: BucketCategory; status?: PlanningListStatus; urgency?: WishUrgency; days?: number; timezone?: string; date_id?: string; letter_id?: string; occasion?: LetterOccasion; topic?: string;
     history_query?: string;
     history_message_id?: string;
     history_scope?: 'current' | 'previous';
@@ -385,7 +385,7 @@ export function createDesktopPlanningTool(deps: {
         return { timezone, ...prepareLetterBrief(input.occasion!, today, now, projectCompanionAffect(binding, events, now).timeline, elapsedDays) };
       });
     }
-    if (input.action === 'elapsed') {
+    if (input.action === 'elapsed' || input.action === 'milestone_next') {
       if (input.letter_id !== undefined || input.occasion !== undefined || !input.date_id || !/^[a-f0-9]{64}$/.test(input.date_id)
         || (input.kind !== undefined && input.kind !== 'date') || input.command !== undefined
         || input.expected_revision !== undefined || input.offset !== undefined || input.category !== undefined
@@ -402,7 +402,8 @@ export function createDesktopPlanningTool(deps: {
         try { today = localClock(Date.now(), timezone).day; }
         catch { throw Error('COMPANION_PLANNING_INVALID_INPUT'); }
         return { revision: result.revision, id: date.id, label: date.label, date: date.date, timezone, today,
-          ...elapsedCalendarDays(date.date, today) };
+          ...(input.action === 'milestone_next' ? nextCompanionMilestone(date.date, today)
+            : elapsedCalendarDays(date.date, today)) };
       });
     }
     if (input.action === 'upcoming') {

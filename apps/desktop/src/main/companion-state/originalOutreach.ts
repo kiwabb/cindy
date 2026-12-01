@@ -3,6 +3,7 @@ import type { PrivatePlanningItem } from './privatePlanning.js';
 
 const HOUR = 3600_000;
 const DAY = 24 * HOUR;
+const MILESTONE_DAYS = [1, 7, 30, 100, 365, 730, 1095];
 export const WISH_OUTREACH_COOLDOWN_MS = 12 * HOUR;
 const urgency = { low: .3, medium: .6, high: 1 } as const;
 type Wish = Extract<PrivatePlanningItem, { kind: 'wish' }>;
@@ -24,11 +25,21 @@ export function elapsedCalendarDays(start: string, today: string): { days: numbe
     return value;
   }
   const days = (parse(today) - parse(start)) / DAY;
-  const landmark = [1, 7, 30, 100, 365, 730, 1095].includes(days) || (days > 365 && days % 365 === 0);
+  const landmark = MILESTONE_DAYS.includes(days) || (days > 365 && days % 365 === 0);
   if (days < 0) return { days, landmark };
   const years = Math.floor(days / 365);
   const remaining = days % 365;
   return { days, landmark, approximateAge: { years, months: Math.floor(remaining / 30), days: remaining % 30 } };
+}
+
+/** Use the original elapsed-day cadence for the explicitly chosen date. */
+export function nextCompanionMilestone(start: string, today: string) {
+  const elapsed = elapsedCalendarDays(start, today);
+  const targetDays = MILESTONE_DAYS.find(day => day > elapsed.days)
+    ?? (Math.floor(elapsed.days / 365) + 1) * 365;
+  const daysUntil = targetDays - elapsed.days;
+  const date = new Date(Date.parse(today + 'T00:00:00Z') + daysUntil * DAY).toISOString().split('T')[0]!;
+  return { todayIsMilestone: elapsed.landmark, next: { date, targetDays, daysUntil } };
 }
 
 export function upcomingPersonalDates(items: readonly PrivatePlanningItem[], today: string, days = 7): DateOccurrence[] {
