@@ -29,6 +29,7 @@ export interface NativeMediaRow extends NativeMediaBody {
 export interface NativeAlbumPage {
   limit: number;
   visibleSince?: number;
+  messageId?: string;
   before?: { createdAt: number; messageId: string };
 }
 
@@ -205,6 +206,28 @@ export function createNativeCompanionMedia(ports: NativePorts) {
       const saved = await verifiedPhoto(target, jobId, await ports.readRow(COMPANION_MEDIA_CLIENT_PREFIX + jobId));
       const latest = await currentTarget();
       if (saved && latest && matchesTarget(target, latest)) return saved.row;
+    },
+
+    /** Reopen only the photo attached to the selected, visible history row. */
+    async reopenAlbumPhoto(messageId: string, signal?: AbortSignal) {
+      if (!ID.test(messageId)) return;
+      const target = await currentTarget(signal);
+      if (!target) return;
+
+      const page = { limit: 1, messageId };
+      const [row] = await ports.listRows(page);
+      if (row?.id !== messageId || !row.clientId.startsWith(COMPANION_MEDIA_CLIENT_PREFIX)) return;
+      const jobId = row.clientId.slice(COMPANION_MEDIA_CLIENT_PREFIX.length);
+      if (!ID.test(jobId)) return;
+      const saved = await verifiedPhoto(target, jobId, row);
+      if (!saved) return;
+
+      const [stillVisible] = await ports.listRows(page);
+      const latest = await currentTarget(signal);
+      if (!latest || !matchesTarget(target, latest) || stillVisible?.id !== messageId ||
+          stillVisible.clientId !== row.clientId ||
+          !matchesReceipt(stillVisible, row.agentMeta.companionMedia.kind, saved.asset)) return;
+      return photoLink(saved.asset.url);
     },
 
     async readAlbum(page: NativeAlbumPage) {

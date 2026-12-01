@@ -39,6 +39,7 @@ export function createCompanionPhotoRows(db: DbClient['drizzle'], sessionId: str
           sql`case when json_valid(${messages.agentMeta}) then
             json_extract(${messages.agentMeta}, '$.companionMedia.kind') in ('selfie', 'candid')
             else 0 end`,
+          page.messageId === undefined ? undefined : eq(messages.id, page.messageId),
           page.visibleSince === undefined ? undefined : gte(messages.createdAt, page.visibleSince),
           before ? or(lt(messages.createdAt, before.createdAt),
             and(eq(messages.createdAt, before.createdAt), lt(messages.id, before.messageId))) : undefined))

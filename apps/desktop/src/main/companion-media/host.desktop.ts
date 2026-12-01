@@ -140,6 +140,7 @@ export function bindDesktopCompanionMedia(binding: DesktopMediaBinding) {
     prepare: host.prepare,
     readLifeState: host.readLifeState,
     readAlbum: host.readAlbum,
+    reopenAlbumPhoto: host.reopenAlbumPhoto,
     findPublishedPhoto: host.findPublishedPhoto,
     publish: (job: Parameters<typeof host.publish>[0], id: string, caption: string, signal?: AbortSignal) =>
       host.publish(job, id, caption, signal),
