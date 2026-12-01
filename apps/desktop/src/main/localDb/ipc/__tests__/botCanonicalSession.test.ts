@@ -5817,7 +5817,13 @@ describe('registered companion document review', () => {
       const workspace = join(parent, 'workspace');
       const saved = join(parent, 'workspace-saved');
       const target = join(parent, 'WORKSPACE');
-      mkdirSync(target);
+      try { mkdirSync(target); }
+      catch (error) {
+        // Some Windows environments accept fsutil but cannot create two
+        // case-distinct names through this process's filesystem API.
+        if ((error as NodeJS.ErrnoException).code === 'EEXIST') { ctx.skip(); return; }
+        throw error;
+      }
       h.sqlite!.prepare('UPDATE sessions SET working_dir = ? WHERE id = ?').run(target, canonical.canonicalSessionId);
       await expect(invoke('local-db:bots:documents:list', { botId: 'bot-1' }, event)).rejects.toMatchObject({ code: 'PERMISSION_DENIED' });
       h.sqlite!.prepare('UPDATE sessions SET working_dir = ? WHERE id = ?').run(workspace, canonical.canonicalSessionId);
