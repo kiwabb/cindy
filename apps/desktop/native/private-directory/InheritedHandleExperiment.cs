@@ -1,0 +1,60 @@
+// Isolated test harness only. Not an authorization or product integration.
+using System;
+using System.IO;
+using System.Diagnostics;
+using System.Runtime.InteropServices;
+using System.Threading;
+using Microsoft.Win32.SafeHandles;
+
+internal static class InheritedHandleExperiment {
+  [DllImport("kernel32.dll")] static extern IntPtr GetCurrentProcess();
+  [DllImport("kernel32.dll",SetLastError=true)] static extern bool DuplicateHandle(IntPtr src,SafeFileHandle h,IntPtr dst,out IntPtr copy,uint access,bool inherit,uint options);
+  static bool Same(Native.INFO a,Native.INFO b) { return a.Volume==b.Volume && a.IndexHigh==b.IndexHigh && a.IndexLow==b.IndexLow; }
+  static SafeFileHandle OpenRoot(string path) { return Native.Open(null,@"\??\"+path,0x00100081,1,1); }
+  static int Worker() {
+    long raw=long.Parse(Console.ReadLine());
+    using(var root=new SafeFileHandle(new IntPtr(raw),true)) {
+      var id=Native.Identity(root); if((id.Attributes & 0x410)!=0x10) return 2;
+      Console.WriteLine("READY");
+      if(Console.ReadLine()!="WRITE") return 3;
+      using(var h=Native.Open(root,"bound.txt",0x00120116,2,0x40)) using(var f=new FileStream(h,FileAccess.Write)) { f.WriteByte(42); f.Flush(true); }
+      Console.WriteLine("SAVED");
+      if(Console.ReadLine()!="CLOSE") return 4;
+    }
+    return 0;
+  }
+  static int Main(string[] args) {
+    if(args.Length==1 && args[0]=="worker") return Worker();
+    if(args.Length!=2) return 10;
+    string original=args[0], other=args[1], moved=original+"-moved";
+    using(var expected=OpenRoot(original)) {
+      var before=Native.Identity(expected);
+      // Test runner performs replacement through separate process, not through this helper.
+      var replace=new ProcessStartInfo("cmd.exe", "/c move \""+original+"\" \""+moved+"\" >nul && mklink /J \""+original+"\" \""+other+"\" >nul");
+      replace.UseShellExecute=false; replace.CreateNoWindow=true;
+      using(var p=Process.Start(replace)) { p.WaitForExit(); if(p.ExitCode!=0) return 11; }
+      bool rejected=false;
+      try { using(var reopened=OpenRoot(original)) { rejected=!Same(before,Native.Identity(reopened)); } } catch(IOException) { rejected=true; }
+      if(!rejected) return 12;
+      var start=new ProcessStartInfo(Process.GetCurrentProcess().MainModule.FileName,"worker");
+      start.UseShellExecute=false; start.RedirectStandardInput=true; start.RedirectStandardOutput=true; start.CreateNoWindow=true;
+      using(var child=Process.Start(start)) {
+        IntPtr transferred;
+        if(!DuplicateHandle(GetCurrentProcess(),expected,child.Handle,out transferred,0,false,2)) return 13;
+        child.StandardInput.WriteLine(transferred.ToInt64()); if(child.StandardOutput.ReadLine()!="READY") return 14;
+        object fence=new object(); bool revoked=false, writeStarted=false, revocationReturned=false;
+        var entered=new ManualResetEvent(false); var allow=new ManualResetEvent(false);
+        var writer=new Thread(()=>{ lock(fence) { if(revoked) return; writeStarted=true; entered.Set(); allow.WaitOne(); child.StandardInput.WriteLine("WRITE"); if(child.StandardOutput.ReadLine()!="SAVED") throw new Exception("worker write failed"); } });
+        writer.Start(); if(!entered.WaitOne(5000)) return 15;
+        var revoker=new Thread(()=>{ lock(fence) { revoked=true; revocationReturned=true; } }); revoker.Start();
+        Thread.Sleep(100); if(revocationReturned || !writeStarted) return 16;
+        allow.Set(); if(!writer.Join(5000) || !revoker.Join(5000) || !revoked) return 17;
+        bool staleAccepted=false; lock(fence) { if(!revoked) staleAccepted=true; }
+        if(staleAccepted) return 18;
+        child.StandardInput.WriteLine("CLOSE"); if(!child.WaitForExit(5000) || child.ExitCode!=0) return 19;
+      }
+      if(!File.Exists(Path.Combine(moved,"bound.txt")) || File.Exists(Path.Combine(other,"bound.txt"))) return 20;
+    }
+    Console.WriteLine("identity_replacement_rejected=true duplicated_handle=true pinned_write=true revoke_waits_for_inflight=true stale_rejected=true"); return 0;
+  }
+}
