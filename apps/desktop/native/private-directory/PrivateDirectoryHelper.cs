@@ -73,16 +73,16 @@ internal sealed class PinnedDirectory : IDisposable {
 }
 internal static class Program {
   const int MaxLine=5592600;
-  static string BoundedLine() {
+  static string BoundedLine(Stream input) {
     StringBuilder b=new StringBuilder(); int c;
-    while((c=Console.In.Read())!=-1){ if(c=='\n') return b.ToString().TrimEnd('\r'); if(b.Length>=MaxLine) throw new IOException("INPUT_TOO_LARGE"); b.Append((char)c); }
+    while((c=input.ReadByte())!=-1){ if(c=='\n') return b.ToString().TrimEnd('\r'); if(b.Length>=MaxLine || c>127) throw new IOException("INVALID_INPUT_BYTES"); b.Append((char)c); }
     if(b.Length!=0) throw new IOException("INCOMPLETE_INPUT"); return null;
   }
   static int Main(string[] args) {
     if(args.Length!=1){Console.Error.WriteLine("INVALID_ARGUMENTS");return 2;}
     try { using(PinnedDirectory d=new PinnedDirectory(args[0])) {
-      Console.WriteLine("READY"); string line;
-      while((line=BoundedLine())!=null) {
+      Console.WriteLine("READY"); string line; Stream input=Console.OpenStandardInput();
+      while((line=BoundedLine(input))!=null) {
         try {
           string[] x=line.Split(' ');
           if(x.Length==1 && x[0]=="CLOSE"){Console.WriteLine("CLOSED");return 0;}
