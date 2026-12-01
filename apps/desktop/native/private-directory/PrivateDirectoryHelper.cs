@@ -29,6 +29,7 @@ internal static class Native {
   }
   internal static INFO Identity(SafeFileHandle h) { INFO info; if(!GetFileInformationByHandle(h,out info)) throw new IOException("IDENTITY_UNAVAILABLE"); return info; }
 }
+internal sealed class CleanupUncertainException : IOException { }
 internal sealed class PinnedDirectory : IDisposable {
   const int Limit=4*1024*1024;
   SafeFileHandle root;
@@ -50,9 +51,16 @@ internal sealed class PinnedDirectory : IDisposable {
       using(FileStream f=new FileStream(h,FileAccess.Read)) using(MemoryStream m=new MemoryStream()) { byte[] b=new byte[8192]; int n; while((n=f.Read(b,0,b.Length))!=0){if(m.Length+n>Limit) throw new IOException("TOO_LARGE"); m.Write(b,0,n);} return m.ToArray(); }
     }
   }
-  internal void Create(string name,byte[] data) {
+  internal void Create(string name,byte[] data) { CreateWithWriter(name,data,(f,bytes)=>{f.Write(bytes,0,bytes.Length);f.Flush(true);}); }
+  internal void CreateWithWriter(string name,byte[] data,Action<FileStream,byte[]> writer) {
     Current(); Name(name); if(data.Length>Limit) throw new IOException("TOO_LARGE");
-    using(SafeFileHandle h=Native.Open(root,name,0x00120116,2,0x40)) using(FileStream f=new FileStream(h,FileAccess.Write)) { f.Write(data,0,data.Length); f.Flush(true); }
+    using(SafeFileHandle h=Native.Open(root,name,0x00130116,2,0x40)) {
+      try { using(FileStream f=new FileStream(h,FileAccess.Write)) { try { writer(f,data); } catch { try { MarkDelete(h); } catch { throw new CleanupUncertainException(); } throw; } } }
+      catch(CleanupUncertainException) { throw; }
+    }
+  }
+  static void MarkDelete(SafeFileHandle h) {
+    IntPtr b=Marshal.AllocHGlobal(1); try { Marshal.WriteByte(b,1); Native.IOSB io; int status=Native.NtSetInformationFile(h,out io,b,1,13); if(status<0) throw new IOException("DELETE_UNAVAILABLE"); } finally { Marshal.FreeHGlobal(b); }
   }
   SafeFileHandle MutationFile(string name) {
     Current(); Name(name); SafeFileHandle h=Native.Open(root,name,0x00110080,1,0x40);
@@ -81,7 +89,7 @@ internal static class Program {
   static int Main(string[] args) {
     if(args.Length!=1){Console.Error.WriteLine("INVALID_ARGUMENTS");return 2;}
     try { using(PinnedDirectory d=new PinnedDirectory(args[0])) {
-      Console.WriteLine("READY"); string line; Stream input=Console.OpenStandardInput();
+      Console.WriteLine("READY"); string line; Stream input=new BufferedStream(Console.OpenStandardInput(),8192);
       while((line=BoundedLine(input))!=null) {
         try {
           string[] x=line.Split(' ');
@@ -91,7 +99,7 @@ internal static class Program {
           if(x.Length==3 && x[0]=="RENAME"){d.Rename(x[1],x[2]);Console.WriteLine("RENAMED");continue;}
           if(x.Length==2 && x[0]=="REMOVE"){d.Remove(x[1]);Console.WriteLine("REMOVED");continue;}
           throw new IOException("UNSUPPORTED");
-        } catch { Console.WriteLine("ERROR"); }
+        } catch(CleanupUncertainException) { throw; } catch { Console.WriteLine("ERROR"); }
       }
     } return 0; } catch { Console.Error.WriteLine("UNAVAILABLE");return 1; }
   }
