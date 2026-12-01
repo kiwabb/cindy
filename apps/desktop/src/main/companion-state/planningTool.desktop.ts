@@ -52,8 +52,9 @@ export function createDesktopPlanningTool(deps: {
   confirm(sessionId: string, tool: string, input: unknown): Promise<boolean>;
 }) {
   return async (context: LiziMcpSessionContext, input: {
-    action: 'history_recall' | 'life_today' | 'life_now' | 'photo_open' | 'photo_recap' | 'list' | 'stats' | 'upcoming' | 'elapsed' | 'letter_prepare' | 'letter_get' | 'affect_recent' | 'affect_topic' | 'affect_trend' | 'bucket_overview' | 'write'; kind?: 'wish' | 'date' | 'bucket' | 'letter'; offset?: number; category?: BucketCategory; status?: PlanningListStatus; urgency?: WishUrgency; days?: number; timezone?: string; date_id?: string; letter_id?: string; occasion?: LetterOccasion; topic?: string;
+    action: 'history_open' | 'history_recall' | 'life_today' | 'life_now' | 'photo_open' | 'photo_recap' | 'list' | 'stats' | 'upcoming' | 'elapsed' | 'letter_prepare' | 'letter_get' | 'affect_recent' | 'affect_topic' | 'affect_trend' | 'bucket_overview' | 'write'; kind?: 'wish' | 'date' | 'bucket' | 'letter'; offset?: number; category?: BucketCategory; status?: PlanningListStatus; urgency?: WishUrgency; days?: number; timezone?: string; date_id?: string; letter_id?: string; occasion?: LetterOccasion; topic?: string;
     history_query?: string;
+    history_message_id?: string;
     history_scope?: 'current' | 'previous';
     photo_message_id?: string;
     expected_revision?: number; command?: unknown;
@@ -107,22 +108,21 @@ export function createDesktopPlanningTool(deps: {
     };
     assertScope();
 
-    if (input.action === 'history_recall') {
-      const query = input.history_query?.trim();
+    if (input.action === 'history_recall' || input.action === 'history_open') {
+      const open = input.action === 'history_open';
+      const query = input.history_query?.trim() ?? '';
+      const messageId = input.history_message_id ?? '';
       const scope = input.history_scope ?? 'current';
-      if (!query || Array.from(query).length > 100 || (scope !== 'current' && scope !== 'previous') ||
+      const selector = open ? 'history_message_id' : 'history_query';
+      const validSelector = open ? /^[A-Za-z0-9_-]{1,128}$/.test(messageId)
+        : query.length > 0 && query.length <= 100;
+      if (!validSelector || (scope !== 'current' && scope !== 'previous') ||
         Object.entries(input).some(([key, value]) =>
-          value !== undefined && key !== 'action' && key !== 'history_query' && key !== 'history_scope'))
+          value !== undefined && key !== 'action' && key !== selector && key !== 'history_scope'))
         throw Error('COMPANION_PLANNING_INVALID_INPUT');
 
       return withBotProfileLocks([botId], async () => {
         if (await readCanonical() !== botId) throw Error('COMPANION_PLANNING_SCOPE_CHANGED');
-        const { buildMessagesFtsMatch, extractMessagesFtsTokens } = await import('../localDb/chatHistorySearch.pure.js');
-        const { buildSnippetFromContent, SNIPPET_SOURCE_MAX_CHARS } = await import('../localDb/cjkSeg.js');
-        const match = buildMessagesFtsMatch(query, 'AND');
-        assertToolTurn(); assertScope();
-        if (!match) throw Error('COMPANION_PLANNING_INVALID_INPUT');
-
         // Archiving a bot can relabel non-canonical links as history too.
         // Require a recorded canonical creation or replacement for old chats.
         const sessionFilter = scope === 'previous' ? `
@@ -139,6 +139,48 @@ export function createDesktopPlanningTool(deps: {
               AND e.event_type IN ('canonical-created', 'canonical-recovered')
           )` : 's.id = ?';
         const sessionArgs = scope === 'previous' ? [sessionId, botId, botId] : [sessionId];
+        const visibleMessages = `
+          (${sessionFilter}) AND m.role IN ('user', 'assistant')
+          AND m.rewind_at IS NULL AND m.created_at > coalesce(s.cleared_at, -1)
+          AND (s.id <> ? OR m.client_id <> ?)`;
+        const visibleArgs = [...sessionArgs, sessionId, ownerTurn.userMessageId];
+
+        if (open) {
+          const { buildHistorySessionDeepLink } = await import('../deepLink.js');
+          assertToolTurn(); assertScope();
+          const row = await db.queryOne<{
+            sessionId: string; role: 'user' | 'assistant'; createdAt: number; text: string | null;
+          }>(`
+            SELECT s.id AS sessionId, m.role, m.created_at AS createdAt,
+              substr(CASE WHEN json_valid(m.content) THEN
+                CASE WHEN json_type(m.content) = 'text' THEN json_extract(m.content, '$')
+                     WHEN json_type(m.content, '$.text') = 'text' THEN json_extract(m.content, '$.text')
+                END
+              ELSE m.content END, 1, 4001) AS text
+            FROM messages m JOIN sessions s ON s.id = m.session_id
+            WHERE m.id = ? AND ${visibleMessages}
+              AND EXISTS (
+                SELECT 1 FROM messages_fts_rows r
+                JOIN messages_fts f ON f.rowid = r.fts_rowid
+                WHERE r.message_id = m.id AND f.message_id = m.id
+              )
+          `, [messageId, ...visibleArgs]);
+          if (await readCanonical() !== botId) throw Error('COMPANION_PLANNING_SCOPE_CHANGED');
+          assertToolTurn(); assertScope();
+          if (!row || row.text === null) return { status: 'unavailable' };
+          const text = Array.from(row.text);
+          return {
+            status: 'available', messageId, role: row.role, createdAt: row.createdAt,
+            text: text.slice(0, 4000).join(''), truncated: text.length > 4000,
+            sessionUrl: buildHistorySessionDeepLink(row.sessionId, getDeviceId()),
+          };
+        }
+
+        const { buildMessagesFtsMatch, extractMessagesFtsTokens } = await import('../localDb/chatHistorySearch.pure.js');
+        const { buildSnippetFromContent, SNIPPET_SOURCE_MAX_CHARS } = await import('../localDb/cjkSeg.js');
+        const match = buildMessagesFtsMatch(query, 'AND');
+        assertToolTurn(); assertScope();
+        if (!match) throw Error('COMPANION_PLANNING_INVALID_INPUT');
         const rows = await db.query<{
           messageId: string; sessionId: string; role: 'user' | 'assistant'; createdAt: number; content: string;
         }>(`
@@ -148,12 +190,10 @@ export function createDesktopPlanningTool(deps: {
           JOIN messages m ON m.id = messages_fts.message_id
           JOIN sessions s ON s.id = m.session_id
           WHERE messages_fts MATCH ?
-            AND (${sessionFilter}) AND m.role IN ('user', 'assistant')
-            AND m.rewind_at IS NULL AND m.created_at > coalesce(s.cleared_at, -1)
-            AND (s.id <> ? OR m.client_id <> ?)
+            AND ${visibleMessages}
           ORDER BY bm25(messages_fts), m.created_at DESC, m.id DESC
           LIMIT 5
-        `, [SNIPPET_SOURCE_MAX_CHARS, match, ...sessionArgs, sessionId, ownerTurn.userMessageId]);
+        `, [SNIPPET_SOURCE_MAX_CHARS, match, ...visibleArgs]);
         if (await readCanonical() !== botId) throw Error('COMPANION_PLANNING_SCOPE_CHANGED');
         assertToolTurn(); assertScope();
         const tokens = extractMessagesFtsTokens(query);
@@ -161,7 +201,7 @@ export function createDesktopPlanningTool(deps: {
       });
     }
 
-    if (input.history_query !== undefined || input.history_scope !== undefined) throw Error('COMPANION_PLANNING_INVALID_INPUT');
+    if (input.history_query !== undefined || input.history_message_id !== undefined || input.history_scope !== undefined) throw Error('COMPANION_PLANNING_INVALID_INPUT');
 
     if (input.action === 'life_today' || input.action === 'life_now' || input.action === 'photo_recap' || input.action === 'photo_open') {
       const days = input.days ?? 30;
