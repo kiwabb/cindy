@@ -849,7 +849,7 @@ describe("cindy_helper MCP server", () => {
       const overview = parsePayload(await client.callTool({ name: 'list_tools', arguments: {} }));
       // The dedicated sign-in entry is discoverable with its status and cancel tools.
       expect(overview.categories).toEqual([
-        { name: 'cindy', tool_count: 6, description: expect.stringContaining('self-management') },
+        { name: 'cindy', tool_count: 7, description: expect.stringContaining('self-management') },
         { name: 'auth', tool_count: 3, description: expect.any(String) },
       ]);
       expect((await client.listTools()).tools.some((tool) => tool.name === 'ask_owner')).toBe(false);
@@ -1559,7 +1559,7 @@ describe("cindy_helper MCP server", () => {
     await Promise.all([server.connect(serverTransport), client.connect(clientTransport)]);
     try {
       const overview = parsePayload(await client.callTool({ name: "list_tools", arguments: {} }));
-      expect(overview.categories).toEqual([{ name: "cindy", tool_count: 6, description: expect.any(String) }]);
+      expect(overview.categories).toEqual([{ name: "cindy", tool_count: 7, description: expect.any(String) }]);
       expect(
         parsePayload(await client.callTool({
           name: "call_tool",
