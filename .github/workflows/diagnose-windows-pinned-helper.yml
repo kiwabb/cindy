@@ -1,0 +1,42 @@
+name: diagnose-windows-pinned-helper
+on:
+  push:
+    branches: [codex/diag-pinned-helper-slice]
+permissions:
+  contents: read
+jobs:
+  test:
+    if: github.repository == 'kiwabb/cindy' && github.actor == 'kiwabb' && github.run_attempt == 1
+    runs-on: windows-2022
+    timeout-minutes: 8
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: d9ff2bd8031c24e6eb28f8099e128d8cfeffb5f5
+      - name: Compile and exercise persistent helper
+        shell: pwsh
+        run: |
+          if ((git rev-parse HEAD).Trim() -ne 'd9ff2bd8031c24e6eb28f8099e128d8cfeffb5f5') { throw 'wrong commit' }
+          $base=Join-Path $env:RUNNER_TEMP 'cindy-pinned-helper'; $root=Join-Path $base 'workspace'; $other=Join-Path $base 'other'; $exe=Join-Path $base 'helper.exe'
+          New-Item -ItemType Directory -Path $root,$other -Force | Out-Null
+          $proc=$null
+          try {
+            & "$env:WINDIR\Microsoft.NET\Framework64\v4.0.30319\csc.exe" /nologo "/out:$exe" apps/desktop/native/private-directory/PrivateDirectoryHelper.cs
+            if($LASTEXITCODE -ne 0){throw 'compile failed'}
+            $start=New-Object System.Diagnostics.ProcessStartInfo
+            $start.FileName=$exe; $start.Arguments='"'+$root+'"'; $start.UseShellExecute=$false; $start.RedirectStandardInput=$true; $start.RedirectStandardOutput=$true; $start.RedirectStandardError=$true; $start.CreateNoWindow=$true
+            $proc=[System.Diagnostics.Process]::Start($start)
+            $ready=$proc.StandardOutput.ReadLine(); if($ready -ne 'READY'){throw "open failed: $ready $($proc.StandardError.ReadToEnd())"}
+            $env:PROBE_ROOT=$root; $env:PROBE_OTHER=$other
+            @'
+          const fs=require('node:fs');fs.renameSync(process.env.PROBE_ROOT,process.env.PROBE_ROOT+'-moved');fs.symlinkSync(process.env.PROBE_OTHER,process.env.PROBE_ROOT,'junction');
+          '@ | node
+            if($LASTEXITCODE -ne 0){throw 'replacement failed'}
+            $proc.StandardInput.WriteLine('CREATE item.txt Zml4dHVyZQ=='); if($proc.StandardOutput.ReadLine() -ne 'CREATED'){throw 'create failed'}
+            $proc.StandardInput.WriteLine('READ item.txt'); if($proc.StandardOutput.ReadLine() -ne 'DATA Zml4dHVyZQ=='){throw 'read mismatch'}
+            if(-not (Test-Path (Join-Path ($root+'-moved') 'item.txt')) -or (Test-Path (Join-Path $other 'item.txt'))){throw 'wrong directory'}
+            foreach($bad in @('READ ../escape','READ missing','CREATE AUX.txt Zg==','CREATE item.txt Zg==','RENAME item.txt x')) { $proc.StandardInput.WriteLine($bad); if($proc.StandardOutput.ReadLine() -ne 'ERROR'){throw "request not rejected: $bad"} }
+            $proc.StandardInput.WriteLine('CLOSE'); if($proc.StandardOutput.ReadLine() -ne 'CLOSED'){throw 'close failed'}
+            if(-not $proc.WaitForExit(5000) -or $proc.ExitCode -ne 0){throw 'helper not closed'}
+            Write-Output 'compile=true create=true read=true replacement_fenced=true invalid_rejected=true close=true'
+          } finally { if($proc -and -not $proc.HasExited){$proc.Kill();$proc.WaitForExit()}; Remove-Item -LiteralPath $base -Recurse -Force -ErrorAction SilentlyContinue }
