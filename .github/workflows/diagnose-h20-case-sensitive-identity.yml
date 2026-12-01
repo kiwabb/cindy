@@ -7,7 +7,7 @@ permissions:
 jobs:
   diagnose:
     if: github.repository == 'kiwabb/cindy' && github.actor == 'kiwabb' && github.run_attempt == 1
-    runs-on: windows-latest
+    runs-on: windows-2022
     timeout-minutes: 20
     env:
       XDT_SKIP_AGENT_BIN_INSTALL: '1'
@@ -17,12 +17,12 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
-          ref: c4a1e0ac3788b65cc5e95afa0aee09aefa809e01
+          ref: e91f12559feda3848abc8a43b330905e65896264
           lfs: true
       - name: Verify SHA and use isolated TEMP
         shell: pwsh
         run: |
-          if ((git rev-parse HEAD).Trim() -ne 'c4a1e0ac3788b65cc5e95afa0aee09aefa809e01') { throw 'Wrong target' }
+          if ((git rev-parse HEAD).Trim() -ne 'e91f12559feda3848abc8a43b330905e65896264') { throw 'Wrong target' }
           $temp = Join-Path (Split-Path -Qualifier $env:GITHUB_WORKSPACE) 'cindy-tmp'
           New-Item -ItemType Directory -Force -Path $temp | Out-Null
           "TEMP=$temp" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
