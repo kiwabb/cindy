@@ -52,7 +52,7 @@ export function createDesktopPlanningTool(deps: {
   confirm(sessionId: string, tool: string, input: unknown): Promise<boolean>;
 }) {
   return async (context: LiziMcpSessionContext, input: {
-    action: 'list' | 'stats' | 'upcoming' | 'elapsed' | 'letter_prepare' | 'letter_get' | 'affect_recent' | 'affect_topic' | 'affect_trend' | 'write'; kind?: 'wish' | 'date' | 'bucket' | 'letter'; offset?: number; category?: BucketCategory; status?: PlanningListStatus; urgency?: WishUrgency; days?: number; timezone?: string; date_id?: string; letter_id?: string; occasion?: LetterOccasion; topic?: string;
+    action: 'list' | 'stats' | 'upcoming' | 'elapsed' | 'letter_prepare' | 'letter_get' | 'affect_recent' | 'affect_topic' | 'affect_trend' | 'bucket_overview' | 'write'; kind?: 'wish' | 'date' | 'bucket' | 'letter'; offset?: number; category?: BucketCategory; status?: PlanningListStatus; urgency?: WishUrgency; days?: number; timezone?: string; date_id?: string; letter_id?: string; occasion?: LetterOccasion; topic?: string;
     expected_revision?: number; command?: unknown;
   }, signal?: AbortSignal) => {
     signal?.throwIfAborted();
@@ -128,6 +128,24 @@ export function createDesktopPlanningTool(deps: {
 
     // Recheck the lane under the existing bot lock. Holding this lock is
     // synchronous wrt profile mutations but never spans a user interaction.
+    // Match the original shared-list flow: pending entries and whole-list counts
+    // come from the same owner-scoped snapshot, so progress cannot drift between calls.
+    if (input.action === 'bucket_overview') {
+      if ((input.kind !== undefined && input.kind !== 'bucket') || input.command !== undefined
+        || input.expected_revision !== undefined || input.status !== undefined || input.urgency !== undefined
+        || input.days !== undefined || input.timezone !== undefined || input.date_id !== undefined
+        || input.letter_id !== undefined || input.occasion !== undefined) throw Error('COMPANION_PLANNING_INVALID_INPUT');
+      return withBotProfileLocks([botId], async () => {
+        if (await readCanonical() !== botId) throw Error('COMPANION_PLANNING_SCOPE_CHANGED');
+        const result = await store.read();
+        assertToolTurn(); assertScope();
+        const items = filterPlanningList(result.items, { kind: 'bucket', status: 'pending', category: input.category });
+        const offset = input.offset ?? 0;
+        return { revision: result.revision, ...bucketStatistics(result.items),
+          items: items.slice(offset, offset + 5).map(({ sourceId: _source, ...item }) => item),
+          next_offset: offset + 5 < items.length ? offset + 5 : null };
+      });
+    }
     if (input.action === 'affect_trend') {
       if (input.kind !== undefined || input.command !== undefined || input.expected_revision !== undefined
         || input.offset !== undefined || input.days !== undefined || input.category !== undefined || input.status !== undefined
