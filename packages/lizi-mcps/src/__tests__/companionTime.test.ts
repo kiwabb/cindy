@@ -18,6 +18,13 @@ describe('companion time', () => {
     const before = Math.floor(Date.now()/1000); const now = unpack(await registry.call('time_in_zone',{}));
     expect(now).toMatchObject({ok:true,kind:'current'}); expect(now.unix_seconds).toBeGreaterThanOrEqual(before); expect(now.unix_seconds).toBeLessThanOrEqual(Math.floor(Date.now()/1000));
   });
+  it('supports original numeric UTC offsets without treating them as named zones', async () => {
+    const registry = new XdtHelperToolRegistry(); registerTimeInZoneTool(registry);
+    const call = async (args: object) => unpack(await registry.call('time_in_zone', args));
+    expect(await call({timezone:'5.5',instant:'2026-01-01T00:00:00Z'})).toMatchObject({ok:true,timezone:'UTC+05:30',local:'2026-01-01 05:30:00',utc_offset:'GMT+05:30'});
+    expect(await call({timezone:'-3.5',local_time:'2026-01-01 12:00',from_timezone:'5.5'})).toMatchObject({ok:true,timezone:'UTC-03:30',local:'2026-01-01 03:00:00',instant_utc:'2026-01-01T06:30:00.000Z'});
+    for (const zone of ['24','-24','5.123']) expect((await call({timezone:zone})).ok).toBe(false);
+  });
   it.each(['pi','codex'] as const)('exposes discovery and call on %s, restricted surface rejects it', async (agentKind) => {
     let surface: 'bot-main'|'restricted' = 'bot-main';
     const server = createXdtHelperMcpServer({resolveSurface:async()=>surface},{agentKind,workingDir:'',sessionId:'fixture-session'});
@@ -27,6 +34,8 @@ describe('companion time', () => {
       expect(JSON.stringify(unpack(await client.callTool({name:'list_tools',arguments:{query:'时区'}})))).toContain('time_in_zone');
       const call=()=>client.callTool({name:'call_tool',arguments:{name:'time_in_zone',args:{timezone:'Asia/Shanghai',instant:'2026-01-01T23:30:00Z'}}});
       expect(unpack(await call())).toMatchObject({ok:true,local:'2026-01-02 07:30:00'});
+      const numeric = await client.callTool({name:'call_tool',arguments:{name:'time_in_zone',args:{timezone:'5.5',instant:'2026-01-01T00:00:00Z'}}});
+      expect(unpack(numeric)).toMatchObject({ok:true,timezone:'UTC+05:30',local:'2026-01-01 05:30:00'});
       const wall = await client.callTool({name:'call_tool',arguments:{name:'time_in_zone',args:{local_time:'2026-03-01 14:30',from_timezone:'Asia/Shanghai',timezone:'America/New_York'}}});
       expect(unpack(wall)).toMatchObject({ok:true,local:'2026-03-01 01:30:00'});
       const directory = await client.callTool({name:'call_tool',arguments:{name:'list_time_zones',args:{query:'Shanghai'}}});
