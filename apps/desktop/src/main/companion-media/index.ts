@@ -1,3 +1,4 @@
+import { readCompanionProfilePet } from './profilePet.js';
 import { createHash } from 'node:crypto';
 import { isCurrentCompanionScene, type CompanionSceneForGeneration } from '../companion-life-context/scheduleAdapter.js';
 
@@ -27,6 +28,7 @@ export interface CompanionLifeSlot {
 
 export interface CompanionLifeState {
   readonly kind: 'fictional';
+  readonly pet?: string;
   readonly plan?: Omit<CompanionLifeSlot, 'scene'> & { readonly source: 'verified-life-plan' };
   readonly scene?: CompanionSceneForGeneration;
 }
@@ -141,7 +143,10 @@ export function createCompanionMedia(host: CompanionMediaHost) {
       source: 'verified-life-plan' as const,
     };
     const scene = slot?.scene;
-    const life: CompanionLifeState = Object.freeze({ kind: 'fictional', plan: plan && Object.freeze(plan), ...(scene && { scene }) });
+    const pet = readCompanionProfilePet(context.soul);
+    const life: CompanionLifeState = Object.freeze({
+      kind: 'fictional', plan: plan && Object.freeze(plan), ...(scene && { scene }), ...(pet && { pet }),
+    });
     if (!isCurrentCompanionMediaLife(life, context.soul, host.now())) return;
     return { scope, life, profileKey: key, key: JSON.stringify(scene ? [key, plan, scene.sceneId] : [key, plan]) };
   }

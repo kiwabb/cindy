@@ -73,6 +73,16 @@ describe('Bot Profile runtime prompt', () => {
     expect(context).toContain('Do not present terminal-only slash commands');
   });
 
+  it('anchors one explicitly declared fictional pet in private profile context', () => {
+    const base = buildBotProfileContextPrompt('Kitchen helper');
+    expect(buildBotProfileContextPrompt('Kitchen helper', 'I like cats.')).toBe(base);
+    expect(buildBotProfileContextPrompt('Kitchen helper', '宠物：无')).toBe(base);
+    expect(buildBotProfileContextPrompt('Kitchen helper', '宠物：白猫\nPet: black dog')).toBe(base);
+    expect(buildBotProfileContextPrompt('Kitchen helper', '- 宠物：白猫')).toContain(
+      'Fictional pet declared in the active SOUL: "白猫"',
+    );
+  });
+
   // Rule (cindy-bots-runtime.md §6「伙伴技能分层」, 2026-11-01): the core keeps orchestration and points to
   // details instead of preloading them; every detail it names must be one read away.
   it('keeps orchestration in a capped core and the details one read away', () => {

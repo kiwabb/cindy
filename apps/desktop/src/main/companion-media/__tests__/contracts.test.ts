@@ -44,12 +44,14 @@ function fixture() {
 
 describe('companion media host contracts', () => {
   it('derives the fictional snapshot using current SOUL and the same Shanghai slot for chat and photo', async () => {
-    const { media, state, slot } = fixture();
-    state.readSlot = async (soul, at) => soul === 'active role' && at.toISOString() === '2026-11-30T07:30:00.000Z'
+    const { media, state, slot, context } = fixture();
+    state.context = { ...context, soul: 'active role\nPet: white cat' };
+    state.readSlot = async (soul, at) => soul === state.context?.soul && at.toISOString() === '2026-11-30T07:30:00.000Z'
       ? slot : undefined;
     const life = await media.readLifeState();
     const job = await media.prepare({ id: 'job-a', kind: 'selfie', referenceAssetId: 'portrait', useLifeState: true });
     expect(life?.plan).toEqual({ ...slot, source: 'verified-life-plan' });
+    expect(life?.pet).toBe('white cat');
     expect(job?.life).toEqual(life);
     expect(JSON.stringify(life)).not.toContain('active role');
     state.slot = undefined;
