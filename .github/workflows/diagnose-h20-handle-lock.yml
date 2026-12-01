@@ -34,13 +34,13 @@ jobs:
             $env:PROBE_DIR = $dir; $env:PROBE_OTHER = $other
             @'
           const fs=require('node:fs');
-          try { fs.renameSync(process.env.PROBE_DIR, process.env.PROBE_DIR+'-moved'); console.log('whileHeld=renamed'); }
+          try { fs.renameSync(process.env.PROBE_DIR, process.env.PROBE_DIR+'-moved'); fs.symlinkSync(process.env.PROBE_OTHER, process.env.PROBE_DIR, 'junction'); console.log('whileHeld=replaced-with-junction'); }
           catch(e) { console.log('whileHeld=blocked code='+e.code); }
           '@ | node
             $h.Dispose()
             @'
           const fs=require('node:fs');
-          try { fs.renameSync(process.env.PROBE_DIR, process.env.PROBE_DIR+'-moved'); console.log('afterClose=renamed'); }
+          try { fs.renameSync(process.env.PROBE_OTHER, process.env.PROBE_OTHER+'-moved'); console.log('afterClose=control-renamed'); }
           catch(e) { console.log('afterClose=blocked code='+e.code); }
           '@ | node
           } finally { if ($h) { $h.Dispose() }; Remove-Item -LiteralPath $root -Recurse -Force -ErrorAction SilentlyContinue }
