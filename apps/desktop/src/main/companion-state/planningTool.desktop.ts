@@ -20,7 +20,7 @@ import { localClock } from './planning.js';
 import { prepareLetterBrief, letterIndex, type LetterOccasion } from './letterBrief.js';
 import { readPrivateAffectEvents } from './affectAnalysis.js';
 import { projectCompanionAffect, recentAffect, affectTopic, affectTrend } from './affectTimeline.js';
-import { parsePlanningPatch, expandPlanningPatch } from './planningPatch.js';
+import { parsePlanningPatch, expandPlanningPatch, parsePlanningByName, resolvePlanningByName } from './planningPatch.js';
 import { elapsedCalendarDays, upcomingPersonalDates } from './originalOutreach.js';
 import { createPlanningReceiptStore, createPrivatePlanning, parsePrivatePlanningCommand, readPrivatePlanningSnapshot } from './privatePlanning.js';
 
@@ -106,9 +106,12 @@ export function createDesktopPlanningTool(deps: {
 
     if (input.topic !== undefined && input.action !== 'affect_topic') throw Error('COMPANION_PLANNING_INVALID_INPUT');
 
+    const named = input.action === 'write' && typeof input.command === 'object' && input.command !== null
+      && 'action' in input.command && input.command.action === 'by_name' ? parsePlanningByName(input.command) : undefined;
+    if (named && input.kind !== undefined) throw Error('COMPANION_PLANNING_INVALID_INPUT');
     const patch = input.action === 'write' && typeof input.command === 'object' && input.command !== null
       && 'action' in input.command && input.command.action === 'patch' ? parsePlanningPatch(input.command) : undefined;
-    const command = input.action === 'write' && !patch ? parsePrivatePlanningCommand(input.command) : undefined;
+    const command = input.action === 'write' && !patch && !named ? parsePrivatePlanningCommand(input.command) : undefined;
     if ((patch && (patch.item.kind === 'letter') !== (input.kind === 'letter'))
       || (command?.action === 'put' && (command.item.kind === 'letter') !== (input.kind === 'letter'))
       || (command?.action === 'status' && input.kind === 'letter')) throw Error('COMPANION_PLANNING_INVALID_INPUT');
@@ -299,16 +302,17 @@ export function createDesktopPlanningTool(deps: {
       });
     }
 
-    if (input.letter_id !== undefined || input.occasion !== undefined || input.date_id !== undefined || (!command && !patch) || expectedRevision === undefined || (input.kind !== undefined && input.kind !== 'letter') || input.offset !== undefined || input.category !== undefined || input.status !== undefined || input.urgency !== undefined || input.days !== undefined || input.timezone !== undefined)
+    if (input.letter_id !== undefined || input.occasion !== undefined || input.date_id !== undefined || (!command && !patch && !named) || expectedRevision === undefined || (input.kind !== undefined && input.kind !== 'letter') || input.offset !== undefined || input.category !== undefined || input.status !== undefined || input.urgency !== undefined || input.days !== undefined || input.timezone !== undefined)
       throw Error('COMPANION_PLANNING_INVALID_INPUT');
     ownerTurn.assertCanStage();
     const preview = await store.read();
     assertToolTurn(); assertScope();
     if (preview.revision !== expectedRevision) throw Error('COMPANION_CAS_CONFLICT');
-    const commandId = patch?.id ?? command?.id;
+    const namedResult = named ? resolvePlanningByName(named, preview.items) : undefined;
+    const commandId = patch?.id ?? command?.id ?? namedResult?.item.id;
     const existing = commandId ? preview.items.find(item => item.id === commandId) : undefined;
     if (commandId && !existing) throw Error('COMPANION_PLANNING_ITEM_MISSING');
-    const resolvedCommand = patch && existing ? expandPlanningPatch(patch, existing) : command;
+    const resolvedCommand = patch && existing ? expandPlanningPatch(patch, existing) : namedResult?.command ?? command;
     if (!resolvedCommand) throw Error('COMPANION_PLANNING_INVALID_INPUT');
     if (resolvedCommand.action === 'status' && resolvedCommand.note !== undefined) {
       if (existing?.kind !== 'bucket' || existing.status !== 'pending' || resolvedCommand.status !== 'done') throw Error('COMPANION_PLANNING_INVALID_INPUT');
