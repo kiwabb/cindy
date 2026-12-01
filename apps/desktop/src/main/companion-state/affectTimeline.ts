@@ -1,5 +1,6 @@
 import { createHash } from 'node:crypto';
 import { assertId, assertTime, type Scope } from './types.js';
+import { localClock } from './planning.js';
 
 const DAY = 86_400_000;
 
@@ -114,4 +115,23 @@ export function affectTopic(events: readonly CompanionAffectEvent[], topic: stri
   const score = matches.reduce((sum, event) => sum + ({ positive: 1, neutral: 0, negative: -1 }[event.sentiment] * event.intensity), 0) / matches.length;
   const intensity = Math.round(matches.reduce((sum, event) => sum + event.intensity, 0) / matches.length * 1000) / 1000;
   return { count: matches.length, sentiment: score > .2 ? 'positive' : score < -.2 ? 'negative' : 'neutral', intensity };
+}
+
+/** Fourteen local calendar days, retaining empty days as unknown. */
+export function affectTrend(events: readonly CompanionAffectEvent[], now: number, timezone: string) {
+  const today = localClock(now, timezone).day;
+  const todayUtc = Date.parse(today + 'T00:00:00Z');
+  const days = Array.from({ length: 14 }, (_, index) => new Date(todayUtc - (13 - index) * DAY).toISOString().slice(0, 10));
+  const groups = new Map(days.map(day => [day, [] as CompanionAffectEvent[]]));
+  for (const event of events) {
+    if (event.completedAt > now) continue;
+    groups.get(localClock(event.completedAt, timezone).day)?.push(event);
+  }
+  return days.map(date => {
+    const items = groups.get(date)!;
+    if (!items.length) return { date, count: 0, sentiment: null, intensity: null };
+    const score = items.reduce((sum, item) => sum + ({ positive: 1, neutral: 0, negative: -1 }[item.sentiment] * item.intensity), 0) / items.length;
+    return { date, count: items.length, sentiment: score > .2 ? 'positive' : score < -.2 ? 'negative' : 'neutral',
+      intensity: Math.round(items.reduce((sum, item) => sum + item.intensity, 0) / items.length * 1000) / 1000 };
+  });
 }

@@ -52,3 +52,10 @@ it('returns no recent affect records for an empty history', async()=>{
   expect(recentAffect([], 0, 7)).toEqual([]);
   expect(()=>recentAffect([], 0, 91)).toThrow('COMPANION_PLANNING_INVALID_INPUT');
 });
+
+it('shows unknown rather than invented moods for empty trend days', async()=>{
+  const { affectTrend } = await import('../affectTimeline.js');
+  const trend = affectTrend([], 0, 'UTC');
+  expect(trend).toHaveLength(14);
+  expect(trend.every(day => day.count === 0 && day.sentiment === null && day.intensity === null)).toBe(true);
+});
