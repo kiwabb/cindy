@@ -76,6 +76,8 @@ function harness() {
     installDesktopInteractionHandler,
     dispatcherNoticeInterceptQuestion,
     shouldNotifyAgentIslandForSession: () => false,
+    // No teammate hooks are registered here, so questions stay with the owner card as in production.
+    dispatcherNoticeInterceptQuestion,
     flushAssistantBlock: vi.fn(), onInteractionMessage: vi.fn(),
     redactToolInputForUntrustedBoundary: (_tool: string, input: unknown) => input,
     broadcastToAllWindows: (channel: string, payload: { request?: InteractionRequest }) => {
@@ -150,6 +152,9 @@ it('does not consume the pending decision when membership is revoked after dispa
 it.each(['ask_user_question', 'plan_review'] as const)('rejects guest decisions after %s is handed to Feishu, including already-admitted requests', async (kind) => {
   const h = harness();
   const p = h.request(kind, 'task', kind);
+  // Questions first ask whether a teammate should take them, so the card is registered
+  // asynchronously; a guest can only answer after that card has been broadcast.
+  await vi.waitUntil(() => h.entries.has(kind));
   const peer: SharedTaskPeerCapture = {
     author: { sharedTaskId: 'shared', sessionId: 'task', memberId: 'guest', accountId: 'guest', displayName: 'Guest' },
     isCurrent: () => true, authorize: () => true,
