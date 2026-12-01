@@ -88,7 +88,8 @@ describe('pruneIsoBackupsToBudget', () => {
   });
 
   it('keepNewest 默认 true：最新一份即使单份超预算也保留', () => {
-    const only = makeBackup('2026-07-06T00-00-00-000Z', 13 * GB);
+    // 单份 4GB > 1GB 预算，关系与事故现场 13GB 相同；Windows 上 truncate 会真实占盘。
+    const only = makeBackup('2026-07-06T00-00-00-000Z', 4 * GB);
     const removed = pruneIsoBackupsToBudget(dbFilePath, {
       maxCount: 3,
       maxTotalBytes: 1 * GB,
@@ -98,8 +99,10 @@ describe('pruneIsoBackupsToBudget', () => {
   });
 
   it('keepNewest=false（备份前腾预算）：预算为 0 时可清空全部旧备份', () => {
-    makeBackup('2026-07-01T00-00-00-000Z', 13 * GB);
-    makeBackup('2026-07-06T00-00-00-000Z', 13 * GB);
+    // 预算为 0 时任何非空备份都超预算，大小不影响结论。原来 2×13GB 在 Windows 上
+    // 会真实写满 26GB，CI runner 剩余空间不够时报 ENOSPC。
+    makeBackup('2026-07-01T00-00-00-000Z', 1 * GB);
+    makeBackup('2026-07-06T00-00-00-000Z', 1 * GB);
     const removed = pruneIsoBackupsToBudget(dbFilePath, {
       maxCount: 0,
       maxTotalBytes: 0,
