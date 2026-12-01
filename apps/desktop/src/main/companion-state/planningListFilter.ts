@@ -31,3 +31,11 @@ export function bucketStatistics(items: readonly Pick<PrivatePlanningItem, 'kind
   }
   return stats;
 }
+
+/** Preserve the existing note when an owner supplies a completion note. */
+export function appendCompletionNote(existing: string, addition: string): string {
+  const suffix = addition.trim();
+  const result = suffix ? [existing.trim(), suffix].filter(Boolean).join(' — ') : existing;
+  if (result.length > 1000) throw Error('COMPANION_PLANNING_INVALID_INPUT');
+  return result;
+}

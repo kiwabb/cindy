@@ -11,3 +11,11 @@ describe('planning list filter',()=>{
     expect(()=>filterPlanningList([],{status:'pending'})).toThrow('COMPANION_PLANNING_INVALID_INPUT');
   });
 });
+
+it('appends completion notes without exceeding the stored note limit', async()=>{
+  const { appendCompletionNote } = await import('../planningListFilter.js');
+  expect(appendCompletionNote('', '')).toBe('');
+  expect(appendCompletionNote('a','b')).toBe('a — b');
+  expect(appendCompletionNote('a','')).toBe('a');
+  expect(()=>appendCompletionNote('x'.repeat(1000),'b')).toThrow('COMPANION_PLANNING_INVALID_INPUT');
+});

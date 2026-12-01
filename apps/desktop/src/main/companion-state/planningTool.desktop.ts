@@ -15,7 +15,7 @@ import { createDesktopCompanionAdapters } from './desktop.js';
 import { captureCompanionOwnerTurn } from './nativeTurns.js';
 import { broadcastLocalPlanningReceipt } from '../localDb/ipc/messages.js';
 import { capturePlanningReceiptOwner, noteLivePlanningReceipt } from './planningReceiptAccess.desktop.js';
-import { bucketStatistics, filterPlanningList, type BucketCategory, type BucketStatus } from './planningListFilter.js';
+import { appendCompletionNote, bucketStatistics, filterPlanningList, type BucketCategory, type BucketStatus } from './planningListFilter.js';
 import { createPlanningReceiptStore, createPrivatePlanning, parsePrivatePlanningCommand } from './privatePlanning.js';
 
 const log = createLogger('companion-planning');
@@ -145,6 +145,10 @@ export function createDesktopPlanningTool(deps: {
     if (preview.revision !== expectedRevision) throw Error('COMPANION_CAS_CONFLICT');
     const existing = command.id ? preview.items.find(item => item.id === command.id) : undefined;
     if (command.id && !existing) throw Error('COMPANION_PLANNING_ITEM_MISSING');
+    if (command.action === 'status' && command.note !== undefined) {
+      if (existing?.kind !== 'bucket' || existing.status !== 'pending' || command.status !== 'done') throw Error('COMPANION_PLANNING_INVALID_INPUT');
+      appendCompletionNote(existing.note, command.note);
+    }
     const target = existing && (existing.kind === 'date' ? existing.label : existing.text);
     // Host supplied target label makes correction/deletion meaningful even when the
     // model shows only an opaque item id. Do not approve or log provenance text.

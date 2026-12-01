@@ -1,4 +1,5 @@
 import { createHash, randomUUID } from 'node:crypto';
+import { appendCompletionNote } from './planningListFilter.js';
 import { z } from 'zod';
 import { withCrossProcessLock } from '../device-link/crossProcessLock.js';
 import { assertTurn } from './affect.js';
@@ -37,7 +38,7 @@ const source = z.discriminatedUnion('kind', [
 const command = z.discriminatedUnion('action', [
   z.strictObject({ action: z.literal('put'), id: digest.optional(), item: itemInput }),
   z.strictObject({ action: z.literal('delete'), id: digest }),
-  z.strictObject({ action: z.literal('status'), id: digest, status: z.enum(['pending', 'fulfilled', 'dismissed', 'done', 'dropped']) }),
+  z.strictObject({ action: z.literal('status'), id: digest, status: z.enum(['pending', 'fulfilled', 'dismissed', 'done', 'dropped']), note: z.string().max(1000).optional() }),
 ]);
 export type PrivatePlanningCommand = z.infer<typeof command>;
 export function parsePrivatePlanningCommand(input: unknown): PrivatePlanningCommand {
@@ -86,9 +87,11 @@ function apply(state: PlanningFile, input: PrivatePlanningCommand, sourceId: str
     if (!existing || existing.kind === 'date') throw Error('COMPANION_PLANNING_STATUS_INVALID');
     const allowed = existing.kind === 'wish' ? ['pending', 'fulfilled', 'dismissed'] : ['pending', 'done', 'dropped'];
     if (!allowed.includes(input.status)) throw Error('COMPANION_PLANNING_STATUS_INVALID');
+    if (input.note !== undefined && (existing.kind !== 'bucket' || existing.status !== 'pending' || input.status !== 'done')) throw Error('COMPANION_PLANNING_INVALID_INPUT');
+    const note = existing.kind === 'bucket' && input.note !== undefined ? appendCompletionNote(existing.note, input.note) : undefined;
     if (input.status === 'pending' && findDuplicate(Object.values(state.items), existing, itemId))
       throw Error('COMPANION_PLANNING_DUPLICATE');
-    state.items[itemId] = item.parse({ ...existing, status: input.status, updatedAt: now, sourceId,
+    state.items[itemId] = item.parse({ ...existing, ...(note !== undefined ? { note } : {}), status: input.status, updatedAt: now, sourceId,
       closedAt: input.status === 'pending' ? undefined : now });
     return itemId;
   }
