@@ -43,19 +43,27 @@ function resolveWallTime(input: string, zone: string): Date | undefined {
 export function registerTimeInZoneTool(registry: XdtHelperToolRegistry): void {
   registry.register({
     name: 'list_time_zones', category: 'cindy',
-    description: '按名称查询本机运行时支持的 IANA 时区目录；支持分页，用于时间转换。',
+    description: '查询本机 IANA 时区目录及其在当前或指定时刻的 UTC 偏移；支持按名称搜索和分页。',
     inputShape: {
       query: z.string().trim().max(100).optional(),
       offset: z.number().int().min(0).max(10000).optional(),
       limit: z.number().int().min(1).max(50).optional(),
+      instant: z.string().max(40).optional(),
     },
-    handler: async ({query, offset = 0, limit = 20}) => {
+    handler: async ({query, offset = 0, limit = 20, instant}) => {
+      const date = instant === undefined ? new Date() : parseInstant(instant);
+      if (!date) return errorPayload('INVALID_INSTANT', '时间须是有效的 RFC 3339 格式，并包含 Z 或明确的 UTC 偏移。');
       const supported = (Intl as typeof Intl & {supportedValuesOf?: (key: string) => string[]}).supportedValuesOf;
       if (typeof supported !== 'function') return errorPayload('TIME_ZONE_DIRECTORY_UNAVAILABLE', '本机运行时不支持时区目录查询。');
       const names = [...new Set([...supported('timeZone'), 'UTC'])].sort();
       const search = (query ?? '').toLowerCase();
       const matches = names.filter(name => name.toLowerCase().includes(search));
-      return okPayload({zones:matches.slice(offset, offset + limit),total:matches.length,offset,next_offset:offset + limit < matches.length ? offset + limit : null});
+      const zones = matches.slice(offset, offset + limit);
+      const entries = zones.map(timezone => {
+        const parts = new Intl.DateTimeFormat('en-GB', {timeZone:timezone,timeZoneName:'longOffset'}).formatToParts(date);
+        return {timezone, utc_offset:parts.find(part => part.type === 'timeZoneName')?.value};
+      });
+      return okPayload({zones,entries,instant_utc:date.toISOString(),total:matches.length,offset,next_offset:offset + limit < matches.length ? offset + limit : null});
     },
   });
   registry.register({

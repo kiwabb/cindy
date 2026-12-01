@@ -30,7 +30,7 @@ describe('companion time', () => {
       const wall = await client.callTool({name:'call_tool',arguments:{name:'time_in_zone',args:{local_time:'2026-03-01 14:30',from_timezone:'Asia/Shanghai',timezone:'America/New_York'}}});
       expect(unpack(wall)).toMatchObject({ok:true,local:'2026-03-01 01:30:00'});
       const directory = await client.callTool({name:'call_tool',arguments:{name:'list_time_zones',args:{query:'Shanghai'}}});
-      expect(unpack(directory)).toMatchObject({ok:true,zones:['Asia/Shanghai']});
+      expect(unpack(directory)).toMatchObject({ok:true,zones:['Asia/Shanghai'],entries:[{timezone:'Asia/Shanghai',utc_offset:'GMT+08:00'}]});
       surface='restricted'; expect(unpack(await call()).ok).toBe(false);
       expect(unpack(await client.callTool({name:'call_tool',arguments:{name:'list_time_zones',args:{}}})).ok).toBe(false);
     } finally { await client.close(); await server.close(); }
@@ -59,5 +59,15 @@ describe('timezone directory', () => {
     expect(first.zones.some((zone:string) => second.zones.includes(zone))).toBe(false);
     expect((await call({limit:51})).ok).toBe(false);
     expect((await call({offset:-1})).ok).toBe(false);
+  });
+});
+
+describe('timezone directory offsets', () => {
+  it('shows offsets at a specified instant with DST and rejects invalid instants', async () => {
+    const registry = new XdtHelperToolRegistry(); registerTimeInZoneTool(registry);
+    const call = async (args: object) => unpack(await registry.call('list_time_zones', args));
+    expect(await call({query:'New_York',instant:'2026-01-15T12:00:00Z'})).toMatchObject({ok:true,instant_utc:'2026-01-15T12:00:00.000Z',entries:[{timezone:'America/New_York',utc_offset:'GMT-05:00'}]});
+    expect(await call({query:'New_York',instant:'2026-07-15T12:00:00Z'})).toMatchObject({ok:true,entries:[{timezone:'America/New_York',utc_offset:'GMT-04:00'}]});
+    expect((await call({instant:'2026-02-30T00:00:00Z'})).ok).toBe(false);
   });
 });
