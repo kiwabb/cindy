@@ -1,4 +1,5 @@
 import { EventEmitter } from 'node:events';
+import { execFileSync } from 'node:child_process';
 import { syncBuiltinESMExports } from 'node:module';
 import { BrowserWindow } from 'electron';
 import * as appSessionState from '../../../appSessionState.js';
@@ -5796,6 +5797,42 @@ it('rejects a roster read before DbClient publication instead of reporting no bu
 
 /** Real SQLite fixture and production registered document handlers. The window and grant are controlled. */
 describe('registered companion document review', () => {
+  it.skipIf(process.platform !== 'win32')('rejects a case-only junction target in a case-sensitive Windows directory', async (ctx) => {
+    const before = appSessionState.getActiveAppSession();
+    const session = vi.spyOn(appSessionState, 'getActiveAppSession').mockReturnValue({ ...before, dataOwnerId: 'owner-a' });
+    const fixtureRoot = appSessionState.ownerScopedUserDataPath();
+    mkdirSync(fixtureRoot, { recursive: true });
+    const root = await fsPromises.realpath(fixtureRoot);
+    const ownerRoot = vi.spyOn(appSessionState, 'ownerScopedUserDataPath').mockImplementation((...parts) => join(root, ...parts));
+    const event = { sender: Object.assign(new EventEmitter(), { id: 113 }), senderFrame: {} };
+    try {
+      const canonical = await invoke('local-db:bots:create-canonical-session', { botId: 'bot-1', expectedCanonicalSessionId: null, expectedProfileVersion: 1 });
+      h.sqlite!.prepare("UPDATE bot_profile_versions SET capabilities_json = json_set(capabilities_json, '$.projectMode', json('true')) WHERE bot_id = ?").run('bot-1');
+      h.documentDbOwner = 'owner-a';
+      setCompanionDocumentAuthorization(() => undefined);
+      setCompanionDocumentSessionReader(() => undefined);
+      const parent = join(root, 'bots', 'bot-1');
+      try { execFileSync('fsutil', ['file', 'setCaseSensitiveInfo', parent, 'enable'], { stdio: 'ignore' }); }
+      catch { ctx.skip(); return; }
+      const workspace = join(parent, 'workspace');
+      const saved = join(parent, 'workspace-saved');
+      const target = join(parent, 'WORKSPACE');
+      mkdirSync(target);
+      h.sqlite!.prepare('UPDATE sessions SET working_dir = ? WHERE id = ?').run(target, canonical.canonicalSessionId);
+      await expect(invoke('local-db:bots:documents:list', { botId: 'bot-1' }, event)).rejects.toMatchObject({ code: 'PERMISSION_DENIED' });
+      h.sqlite!.prepare('UPDATE sessions SET working_dir = ? WHERE id = ?').run(workspace, canonical.canonicalSessionId);
+      fs.renameSync(workspace, saved);
+      try {
+        fs.symlinkSync(target, workspace, 'junction');
+        await expect(invoke('local-db:bots:documents:list', { botId: 'bot-1' }, event)).rejects.toMatchObject({ code: 'PERMISSION_DENIED' });
+      } finally {
+        if (existsSync(workspace)) fs.unlinkSync(workspace);
+        rmSync(target, { recursive: true, force: true });
+        fs.renameSync(saved, workspace);
+      }
+      expect(canonical.canonicalSessionId).toBeTruthy();
+    } finally { session.mockRestore(); ownerRoot.mockRestore(); }
+  });
   // Existing production IPC plus the SQLite fixture: management requires a
   // canonical local companion, but does not require a running chat binding.
   it('lists documents without an active model binding while still rejecting a remote canonical session', async () => {
@@ -5817,6 +5854,10 @@ describe('registered companion document review', () => {
       const request = { botId: 'bot-1' };
       await expect(invoke('local-db:bots:documents:list', request, event)).resolves.toEqual([]);
       const stored = h.sqlite!.prepare('SELECT working_dir FROM sessions WHERE id = ?').get(canonical.canonicalSessionId) as { working_dir: string };
+      if (process.platform === 'win32') {
+        h.sqlite!.prepare('UPDATE sessions SET working_dir = ? WHERE id = ?').run(stored.working_dir.replace(/\\/g, '/'), canonical.canonicalSessionId);
+        await expect(invoke('local-db:bots:documents:list', request, event)).resolves.toEqual([]);
+      }
       h.sqlite!.prepare('UPDATE sessions SET working_dir = ? WHERE id = ?').run(join(root, 'bots', 'another-bot', 'workspace'), canonical.canonicalSessionId);
       await expect(invoke('local-db:bots:documents:list', request, event)).rejects.toMatchObject({ code: 'PERMISSION_DENIED' });
       h.sqlite!.prepare('UPDATE sessions SET working_dir = ? WHERE id = ?').run(stored.working_dir, canonical.canonicalSessionId);
@@ -5832,6 +5873,12 @@ describe('registered companion document review', () => {
         if (existsSync(workspace)) fs.unlinkSync(workspace);
         fs.renameSync(savedWorkspace, workspace);
       }
+      setCompanionDocumentAuthorization(() => ({ authorizationEpoch: 'fixture-grant', assertCurrent() {} }));
+      h.sqlite!.prepare('UPDATE sessions SET working_dir = ? WHERE id = ?').run(otherWorkspace, canonical.canonicalSessionId);
+      await expect(invoke('local-db:bots:documents:list', request, event)).rejects.toMatchObject({ code: 'PERMISSION_DENIED' });
+      h.sqlite!.prepare('UPDATE sessions SET working_dir = ? WHERE id = ?').run(stored.working_dir, canonical.canonicalSessionId);
+      await expect(invoke('local-db:bots:documents:list', request, event)).resolves.toEqual([]);
+      setCompanionDocumentAuthorization(() => undefined);
       const picked = join(root, 'local-access.txt');
       writeFileSync(picked, 'approved fixture words');
       vi.mocked(BrowserWindow.fromWebContents).mockReturnValueOnce({ isDestroyed: () => false } as BrowserWindow);

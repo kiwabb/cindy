@@ -1,10 +1,10 @@
 import { randomUUID } from 'node:crypto';
-import { realpathSync } from 'node:fs';
+import { lstatSync, realpathSync, statSync } from 'node:fs';
 import path from 'node:path';
 import { BrowserWindow, dialog, ipcMain, type IpcMainInvokeEvent, type OpenDialogOptions } from 'electron';
 import { and, eq, isNull } from 'drizzle-orm';
 import { COMPANION_DOCUMENT_CHANNELS } from '../../shared/companionDocuments.js';
-import { workingDirEquals } from '../../shared/workingDir.js';
+import { normalizeWorkingDirForStorage, workingDirEquals } from '../../shared/workingDir.js';
 import { isIpcError } from '../../shared/ipc-errors.js';
 import { activeOwnerScopeKey, getActiveAppSession, onAppSessionInvalidated, ownerScopedUserDataPath } from '../appSessionState.js';
 import { isDeviceLinkInvoke } from '../device-link/invoke-context.js';
@@ -113,20 +113,35 @@ export function registerCompanionDocumentIpc(captureOwner: () => { userDataDir: 
         };
         assertLiveSession();
         const assertLocalWorkspace = (row: { workDir: string | null } | undefined) => {
-          if (approval) return;
-          if (!workingDirEquals(row?.workDir, workspace) || !workingDirEquals(realpathSync(workspace), workspace))
+          let safe = false;
+          try {
+            // The owner root is captured by Main; no descendant may redirect to
+            // a different bot, including a Windows junction with different case.
+            const descendants = [path.join(owner.userDataDir, 'bots'), path.join(owner.userDataDir, 'bots', botId), workspace];
+            const noLinks = descendants.every(part => {
+              const entry = lstatSync(part);
+              return entry.isDirectory() && !entry.isSymbolicLink();
+            });
+            if (row?.workDir && noLinks && workingDirEquals(row.workDir, workspace)
+                && normalizeWorkingDirForStorage(realpathSync(workspace)) === normalizeWorkingDirForStorage(workspace)) {
+              const actual = statSync(row.workDir, { bigint: true });
+              const expected = statSync(workspace, { bigint: true });
+              safe = actual.isDirectory() && actual.ino !== 0n && expected.ino !== 0n
+                && actual.dev === expected.dev && actual.ino === expected.ino;
+            }
+          } catch { /* Missing or unverifiable identity is denied. */ }
+          if (!safe)
             throwIpcError('PERMISSION_DENIED', 'Private companion workspace required');
         };
         assertLocalWorkspace(initial[0]);
         const assertExclusiveWorkspace = async () => {
-          if (approval) return;
           const rows = await db.client.drizzle.select({ id: sessions.id, botId: botSessionLinks.botId,
             workingDir: sessions.workingDir, projectDir: sessions.projectDir })
             .from(sessions).leftJoin(botSessionLinks, eq(botSessionLinks.sessionId, sessions.id));
           assertOwner();
           assertExclusiveBotWorkspace(workspace, botId, rows);
         };
-        if (!approval) { await assertExclusiveWorkspace(); assertOwner(); }
+        await assertExclusiveWorkspace(); assertOwner();
         const authorizationEpoch = approval?.authorizationEpoch ?? randomUUID();
         const assertCurrent = () => {
           assertOwner();
@@ -141,7 +156,7 @@ export function registerCompanionDocumentIpc(captureOwner: () => { userDataDir: 
           if (live.length !== 1 || live[0]!.id !== sessionId || !isPrivateProject(live[0]))
             throwIpcError('PERMISSION_DENIED', 'The private companion is no longer current');
           assertLocalWorkspace(live[0]);
-          if (!approval) { await assertExclusiveWorkspace(); assertCurrent(); }
+          await assertExclusiveWorkspace(); assertCurrent();
         }
         assertCurrent();
         return { ownerRoot: owner.userDataDir, scope: { ownerId, botId },
