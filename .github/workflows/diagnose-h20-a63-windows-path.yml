@@ -1,0 +1,54 @@
+name: diagnose-h20-a63-windows-path
+on:
+  push:
+    branches: [codex/diag-h20-a63-windows-path]
+permissions:
+  contents: read
+jobs:
+  diagnose:
+    if: github.repository == 'kiwabb/cindy' && github.actor == 'kiwabb' && github.run_attempt == 1
+    runs-on: windows-latest
+    timeout-minutes: 20
+    env:
+      XDT_SKIP_AGENT_BIN_INSTALL: '1'
+      ELECTRON_SKIP_BINARY_DOWNLOAD: '1'
+      ELECTRON_OVERRIDE_DIST_PATH: '${{ github.workspace }}/.electron-stub-dist'
+      NODE_OPTIONS: '--max-old-space-size=8192'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: a63f57ffb2294115e020a5bde4db280cc6ba612b
+          lfs: true
+      - name: Verify SHA and use isolated TEMP
+        shell: pwsh
+        run: |
+          if ((git rev-parse HEAD).Trim() -ne 'a63f57ffb2294115e020a5bde4db280cc6ba612b') { throw 'Wrong target' }
+          $temp = Join-Path (Split-Path -Qualifier $env:GITHUB_WORKSPACE) 'cindy-tmp'
+          New-Item -ItemType Directory -Force -Path $temp | Out-Null
+          "TEMP=$temp" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          "TMP=$temp" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+      - uses: pnpm/action-setup@0977fd99725f1db4007ccb2928dbb4e90d06cc86
+        with:
+          run_install: false
+      - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020
+        with:
+          node-version: 22
+          cache: pnpm
+          cache-dependency-path: pnpm-lock.yaml
+      - run: pnpm install --frozen-lockfile
+      - name: Add diagnostics to isolated runner checkout
+        shell: pwsh
+        run: |
+          $file = 'apps/desktop/src/main/companion-state/knowledgeDocumentIpc.desktop.ts'
+          $source = [IO.File]::ReadAllText($file)
+          $needle = '          if (row?.workDir !== workspace || realpathSync(workspace) !== workspace)'
+          if (-not $source.Contains($needle)) { throw 'Target source mismatch' }
+          $log = @'
+          if (!owner.userDataDir.toLowerCase().includes('cindy-bot-test-')) throw Error('Not an isolated test owner');
+          console.log('H20_TEMP_PATH_DIAGNOSTIC', JSON.stringify({ originalRow: row?.workDir, originalWorkspace: workspace, resolvedRow: row?.workDir && path.resolve(row.workDir), resolvedWorkspace: path.resolve(workspace), realpathWorkspace: realpathSync(workspace), rowRawEqual: row?.workDir === workspace, rowResolvedEqual: row?.workDir && path.resolve(row.workDir) === path.resolve(workspace), workspaceRealEqual: realpathSync(workspace) === workspace }));
+
+          '@
+          [IO.File]::WriteAllText($file, $source.Replace($needle, $log + $needle))
+          git diff --stat
+      - name: Run exact failing fixture
+        run: pnpm --filter desktop exec vitest run src/main/localDb/ipc/__tests__/botCanonicalSession.test.ts -t 'lists documents without an active model binding while still rejecting a remote canonical session'
