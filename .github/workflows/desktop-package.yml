@@ -99,6 +99,10 @@ jobs:
           shasum -a 256 -c SHA256SUMS
 
       - name: Upload downloadable app
+        id: upload
+        # This runner's connections to GitHub are occasionally reset. One reset while
+        # finalizing would otherwise discard a finished build, so try the upload twice.
+        continue-on-error: true
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: cindy-macos-arm64
@@ -106,6 +110,17 @@ jobs:
           if-no-files-found: error
           retention-days: 14
           compression-level: 0
+
+      - name: Upload downloadable app again after a dropped connection
+        if: steps.upload.outcome == 'failure'
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: cindy-macos-arm64
+          path: apps/desktop/release/artifacts/global/unversioned/darwin-arm64/
+          if-no-files-found: error
+          retention-days: 14
+          compression-level: 0
+          overwrite: true
 
   release:
     needs: package
