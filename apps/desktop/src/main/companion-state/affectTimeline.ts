@@ -95,3 +95,12 @@ export function projectCompanionAffect(scope: Scope, input: readonly AffectRevis
     lastActivityAt: last && last.completedAt >= now - 7 * DAY ? last.completedAt : undefined,
   };
 }
+
+/** The caller must supply events from projectCompanionAffect for the current scope. */
+export function recentAffect(events: readonly CompanionAffectEvent[], now: number, days = 7) {
+  if (!Number.isFinite(now) || !Number.isSafeInteger(days) || days < 1 || days > 90)
+    throw Error('COMPANION_PLANNING_INVALID_INPUT');
+  return events.filter(event => event.completedAt <= now && event.completedAt >= now - days * DAY)
+    .sort((a, b) => b.completedAt - a.completedAt || a.id.localeCompare(b.id))
+    .map(({ id, completedAt, sentiment, intensity, topic, summary }) => ({ id, completedAt, sentiment, intensity, topic, summary }));
+}

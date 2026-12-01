@@ -19,7 +19,7 @@ import { appendCompletionNote, bucketStatistics, filterPlanningList, type Bucket
 import { localClock } from './planning.js';
 import { prepareLetterBrief, letterIndex, type LetterOccasion } from './letterBrief.js';
 import { readPrivateAffectEvents } from './affectAnalysis.js';
-import { projectCompanionAffect } from './affectTimeline.js';
+import { projectCompanionAffect, recentAffect } from './affectTimeline.js';
 import { parsePlanningPatch, expandPlanningPatch } from './planningPatch.js';
 import { elapsedCalendarDays, upcomingPersonalDates } from './originalOutreach.js';
 import { createPlanningReceiptStore, createPrivatePlanning, parsePrivatePlanningCommand, readPrivatePlanningSnapshot } from './privatePlanning.js';
@@ -52,7 +52,7 @@ export function createDesktopPlanningTool(deps: {
   confirm(sessionId: string, tool: string, input: unknown): Promise<boolean>;
 }) {
   return async (context: LiziMcpSessionContext, input: {
-    action: 'list' | 'stats' | 'upcoming' | 'elapsed' | 'letter_prepare' | 'letter_get' | 'write'; kind?: 'wish' | 'date' | 'bucket' | 'letter'; offset?: number; category?: BucketCategory; status?: PlanningListStatus; urgency?: WishUrgency; days?: number; timezone?: string; date_id?: string; letter_id?: string; occasion?: LetterOccasion;
+    action: 'list' | 'stats' | 'upcoming' | 'elapsed' | 'letter_prepare' | 'letter_get' | 'affect_recent' | 'write'; kind?: 'wish' | 'date' | 'bucket' | 'letter'; offset?: number; category?: BucketCategory; status?: PlanningListStatus; urgency?: WishUrgency; days?: number; timezone?: string; date_id?: string; letter_id?: string; occasion?: LetterOccasion;
     expected_revision?: number; command?: unknown;
   }, signal?: AbortSignal) => {
     signal?.throwIfAborted();
@@ -126,6 +126,23 @@ export function createDesktopPlanningTool(deps: {
 
     // Recheck the lane under the existing bot lock. Holding this lock is
     // synchronous wrt profile mutations but never spans a user interaction.
+    if (input.action === 'affect_recent') {
+      if (input.kind !== undefined || input.command !== undefined || input.expected_revision !== undefined
+        || input.category !== undefined || input.status !== undefined || input.urgency !== undefined
+        || input.timezone !== undefined || input.date_id !== undefined || input.letter_id !== undefined || input.occasion !== undefined
+        || (input.days !== undefined && (!Number.isSafeInteger(input.days) || input.days < 1 || input.days > 90)))
+        throw Error('COMPANION_PLANNING_INVALID_INPUT');
+      return withBotProfileLocks([botId], async () => {
+        if (await readCanonical() !== botId) throw Error('COMPANION_PLANNING_SCOPE_CHANGED');
+        const now = Date.now();
+        const events = await readPrivateAffectEvents(root, binding, assertScope);
+        assertToolTurn(); assertScope();
+        const items = recentAffect(projectCompanionAffect(binding, events, now).timeline, now, input.days ?? 7);
+        const offset = input.offset ?? 0;
+        return { days: input.days ?? 7, items: items.slice(offset, offset + 5),
+          next_offset: offset + 5 < items.length ? offset + 5 : null, interpretation: '情绪标签是分析结果，不是确定事实。' };
+      });
+    }
     if (input.action === 'letter_get') {
       if (input.kind !== 'letter' || !input.letter_id || !/^[a-f0-9]{64}$/.test(input.letter_id)
         || input.command !== undefined || input.expected_revision !== undefined || input.offset !== undefined

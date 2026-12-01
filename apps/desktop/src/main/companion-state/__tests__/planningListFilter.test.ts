@@ -46,3 +46,9 @@ it('returns an empty letter index when there are no letters', async()=>{
   const { letterIndex } = await import('../letterBrief.js');
   expect(letterIndex([])).toEqual([]);
 });
+
+it('returns no recent affect records for an empty history', async()=>{
+  const { recentAffect } = await import('../affectTimeline.js');
+  expect(recentAffect([], 0, 7)).toEqual([]);
+  expect(()=>recentAffect([], 0, 91)).toThrow('COMPANION_PLANNING_INVALID_INPUT');
+});
