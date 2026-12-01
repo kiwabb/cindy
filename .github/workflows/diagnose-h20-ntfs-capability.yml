@@ -1,0 +1,40 @@
+name: diagnose-h20-ntfs-capability
+on:
+  push:
+    branches: [codex/diag-h20-ntfs-capability]
+permissions:
+  contents: read
+jobs:
+  probe:
+    if: github.repository == 'kiwabb/cindy' && github.actor == 'kiwabb' && github.run_attempt == 1
+    runs-on: windows-2022
+    timeout-minutes: 8
+    steps:
+      - name: Probe empty case-sensitive directory and Node identity
+        shell: pwsh
+        run: |
+          $probe = Join-Path $env:RUNNER_TEMP 'cindy-case-probe'
+          New-Item -ItemType Directory -Path $probe | Out-Null
+          try {
+            fsutil.exe file setCaseSensitiveInfo $probe enable
+            Write-Output "enableExit=$LASTEXITCODE"
+            fsutil.exe file queryCaseSensitiveInfo $probe
+            Write-Output "queryExit=$LASTEXITCODE"
+            $env:CINDY_CASE_PROBE = $probe
+            @'
+          const fs = require('node:fs');
+          const path = require('node:path');
+          const parent = process.env.CINDY_CASE_PROBE;
+          const a = path.join(parent, 'workspace');
+          const b = path.join(parent, 'WORKSPACE');
+          fs.mkdirSync(a);
+          try {
+            fs.mkdirSync(b);
+            const x = fs.statSync(a, { bigint: true });
+            const y = fs.statSync(b, { bigint: true });
+            console.log('caseDistinct=true');
+            console.log('nonzeroInode=' + (x.ino !== 0n && y.ino !== 0n));
+            console.log('sameIdentity=' + (x.dev === y.dev && x.ino === y.ino));
+          } catch (error) { console.log('caseDistinct=false code=' + error.code); }
+          '@ | node
+          } finally { Remove-Item -LiteralPath $probe -Recurse -Force -ErrorAction SilentlyContinue }
