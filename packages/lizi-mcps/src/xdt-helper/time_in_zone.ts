@@ -42,6 +42,23 @@ function resolveWallTime(input: string, zone: string): Date | undefined {
 /** Local clock and timezone conversion; no network, shell, persistence or model call. */
 export function registerTimeInZoneTool(registry: XdtHelperToolRegistry): void {
   registry.register({
+    name: 'list_time_zones', category: 'cindy',
+    description: '按名称查询本机运行时支持的 IANA 时区目录；支持分页，用于时间转换。',
+    inputShape: {
+      query: z.string().trim().max(100).optional(),
+      offset: z.number().int().min(0).max(10000).optional(),
+      limit: z.number().int().min(1).max(50).optional(),
+    },
+    handler: async ({query, offset = 0, limit = 20}) => {
+      const supported = (Intl as typeof Intl & {supportedValuesOf?: (key: string) => string[]}).supportedValuesOf;
+      if (typeof supported !== 'function') return errorPayload('TIME_ZONE_DIRECTORY_UNAVAILABLE', '本机运行时不支持时区目录查询。');
+      const names = [...new Set([...supported('timeZone'), 'UTC'])].sort();
+      const search = (query ?? '').toLowerCase();
+      const matches = names.filter(name => name.toLowerCase().includes(search));
+      return okPayload({zones:matches.slice(offset, offset + limit),total:matches.length,offset,next_offset:offset + limit < matches.length ? offset + limit : null});
+    },
+  });
+  registry.register({
     name: 'time_in_zone', category: 'cindy',
     description: '读取当前时间或转换 IANA 时区；可提供带 UTC 偏移的时刻，或提供 local_time 与 from_timezone 转换当地时间。',
     inputShape: {

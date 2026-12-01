@@ -29,7 +29,10 @@ describe('companion time', () => {
       expect(unpack(await call())).toMatchObject({ok:true,local:'2026-01-02 07:30:00'});
       const wall = await client.callTool({name:'call_tool',arguments:{name:'time_in_zone',args:{local_time:'2026-03-01 14:30',from_timezone:'Asia/Shanghai',timezone:'America/New_York'}}});
       expect(unpack(wall)).toMatchObject({ok:true,local:'2026-03-01 01:30:00'});
+      const directory = await client.callTool({name:'call_tool',arguments:{name:'list_time_zones',args:{query:'Shanghai'}}});
+      expect(unpack(directory)).toMatchObject({ok:true,zones:['Asia/Shanghai']});
       surface='restricted'; expect(unpack(await call()).ok).toBe(false);
+      expect(unpack(await client.callTool({name:'call_tool',arguments:{name:'list_time_zones',args:{}}})).ok).toBe(false);
     } finally { await client.close(); await server.close(); }
   });
 });
@@ -41,5 +44,20 @@ describe('local wall time conversion', () => {
     expect(await call({local_time:'2026-03-01 14:30',from_timezone:'Asia/Shanghai',timezone:'America/New_York'})).toMatchObject({ok:true,local:'2026-03-01 01:30:00',instant_utc:'2026-03-01T06:30:00.000Z'});
     for (const local_time of ['2026-03-08 02:30','2026-11-01 01:30']) expect((await call({local_time,from_timezone:'America/New_York',timezone:'Asia/Shanghai'})).ok).toBe(false);
     for (const args of [{local_time:'2026-02-30 10:00',from_timezone:'Asia/Shanghai'},{local_time:'2026-01-01 10:00'},{from_timezone:'Asia/Shanghai'},{local_time:'2026-01-01 10:00',from_timezone:'Bad/Zone'},{local_time:'2026-01-01 10:00',from_timezone:'Asia/Shanghai',instant:'2026-01-01T00:00:00Z'}]) expect((await call(args)).ok).toBe(false);
+  });
+});
+
+describe('timezone directory', () => {
+  it('searches IANA names with bounded pagination and rejects invalid input', async () => {
+    const registry = new XdtHelperToolRegistry(); registerTimeInZoneTool(registry);
+    const call = async (args: object) => unpack(await registry.call('list_time_zones', args));
+    const match = await call({query:'shanghai'});
+    expect(match).toMatchObject({ok:true,zones:['Asia/Shanghai'],total:1,next_offset:null});
+    expect(await call({query:'UTC'})).toMatchObject({ok:true,zones:['UTC']});
+    const first = await call({limit:2}); const second = await call({limit:2,offset:2});
+    expect(first.zones).toHaveLength(2); expect(second.zones).toHaveLength(2); expect(first.next_offset).toBe(2);
+    expect(first.zones.some((zone:string) => second.zones.includes(zone))).toBe(false);
+    expect((await call({limit:51})).ok).toBe(false);
+    expect((await call({offset:-1})).ok).toBe(false);
   });
 });
