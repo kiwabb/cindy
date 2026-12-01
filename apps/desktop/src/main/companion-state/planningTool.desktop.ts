@@ -17,6 +17,7 @@ import { broadcastLocalPlanningReceipt } from '../localDb/ipc/messages.js';
 import { capturePlanningReceiptOwner, noteLivePlanningReceipt } from './planningReceiptAccess.desktop.js';
 import { appendCompletionNote, bucketStatistics, filterPlanningList, type BucketCategory, type PlanningListStatus, type WishUrgency } from './planningListFilter.js';
 import { localClock } from './planning.js';
+import { parsePlanningPatch, expandPlanningPatch } from './planningPatch.js';
 import { elapsedCalendarDays, upcomingPersonalDates } from './originalOutreach.js';
 import { createPlanningReceiptStore, createPrivatePlanning, parsePrivatePlanningCommand } from './privatePlanning.js';
 
@@ -100,7 +101,9 @@ export function createDesktopPlanningTool(deps: {
     };
     assertScope();
 
-    const command = input.action === 'write' ? parsePrivatePlanningCommand(input.command) : undefined;
+    const patch = input.action === 'write' && typeof input.command === 'object' && input.command !== null
+      && 'action' in input.command && input.command.action === 'patch' ? parsePlanningPatch(input.command) : undefined;
+    const command = input.action === 'write' && !patch ? parsePrivatePlanningCommand(input.command) : undefined;
     const expectedRevision = input.expected_revision;
     const adapters = createDesktopCompanionAdapters(binding, { assertCurrent: assertScope });
     let approved: string | undefined;
@@ -175,23 +178,26 @@ export function createDesktopPlanningTool(deps: {
       });
     }
 
-    if (input.date_id !== undefined || !command || expectedRevision === undefined || input.kind !== undefined || input.offset !== undefined || input.category !== undefined || input.status !== undefined || input.urgency !== undefined || input.days !== undefined || input.timezone !== undefined)
+    if (input.date_id !== undefined || (!command && !patch) || expectedRevision === undefined || input.kind !== undefined || input.offset !== undefined || input.category !== undefined || input.status !== undefined || input.urgency !== undefined || input.days !== undefined || input.timezone !== undefined)
       throw Error('COMPANION_PLANNING_INVALID_INPUT');
     ownerTurn.assertCanStage();
     const preview = await store.read();
     assertToolTurn(); assertScope();
     if (preview.revision !== expectedRevision) throw Error('COMPANION_CAS_CONFLICT');
-    const existing = command.id ? preview.items.find(item => item.id === command.id) : undefined;
-    if (command.id && !existing) throw Error('COMPANION_PLANNING_ITEM_MISSING');
-    if (command.action === 'status' && command.note !== undefined) {
-      if (existing?.kind !== 'bucket' || existing.status !== 'pending' || command.status !== 'done') throw Error('COMPANION_PLANNING_INVALID_INPUT');
-      appendCompletionNote(existing.note, command.note);
+    const commandId = patch?.id ?? command?.id;
+    const existing = commandId ? preview.items.find(item => item.id === commandId) : undefined;
+    if (commandId && !existing) throw Error('COMPANION_PLANNING_ITEM_MISSING');
+    const resolvedCommand = patch && existing ? expandPlanningPatch(patch, existing) : command;
+    if (!resolvedCommand) throw Error('COMPANION_PLANNING_INVALID_INPUT');
+    if (resolvedCommand.action === 'status' && resolvedCommand.note !== undefined) {
+      if (existing?.kind !== 'bucket' || existing.status !== 'pending' || resolvedCommand.status !== 'done') throw Error('COMPANION_PLANNING_INVALID_INPUT');
+      appendCompletionNote(existing.note, resolvedCommand.note);
     }
     const target = existing && (existing.kind === 'date' ? existing.label : existing.text);
     // Host supplied target label makes correction/deletion meaningful even when the
     // model shows only an opaque item id. Do not approve or log provenance text.
     ownerTurn.assertCanStage();
-    const allowed = await deps.confirm(sessionId, 'companion_planning', { command, target });
+    const allowed = await deps.confirm(sessionId, 'companion_planning', { command: resolvedCommand, target });
     assertToolTurn(); assertScope();
     if (!allowed) return { status: 'denied' };
     if (await readCanonical() !== botId) throw Error('COMPANION_PLANNING_SCOPE_CHANGED');
@@ -202,13 +208,13 @@ export function createDesktopPlanningTool(deps: {
       sessionId, instanceId: sessionInstanceId, generation: generation!, userMessageId: ownerTurn.userMessageId,
     }, () => { assertToolTurn(); assertScope(); ownerTurn.assertCanStage(); });
     const forgetPending = noteLivePlanningReceipt(operationId, assertScope);
-    approved = JSON.stringify([expectedRevision, command]);
+    approved = JSON.stringify([expectedRevision, resolvedCommand]);
     try {
       ownerTurn.stage({
         binding, assertCurrent: assertScope,
         completed: turn => withBotProfileLocks([botId], async () => {
           if (await readCanonical() !== botId) throw Error('COMPANION_PLANNING_SCOPE_CHANGED');
-          await store.commitCompleted(turn, 0, expectedRevision, command, undefined, operationId);
+          await store.commitCompleted(turn, 0, expectedRevision, resolvedCommand, undefined, operationId);
         }),
         settled(result) {
           void (async () => {
