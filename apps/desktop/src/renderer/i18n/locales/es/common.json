@@ -11024,6 +11024,7 @@
   },
   "bots": {
     "documents": {
+      "resultLimit": "Máximo de resultados",
       "title": "Documentos del compañero",
       "hint": "Busca por palabras clave en copias aprobadas de Markdown o texto sin formato en este equipo. El contenido se guarda localmente.",
       "review": "Revisa el texto exacto que se guardará en este equipo.",

@@ -10945,6 +10945,7 @@
   },
   "bots": {
     "documents": {
+      "resultLimit": "Maximale Treffer",
       "title": "Dokumente des Begleiters",
       "hint": "Freigegebene Kopien im Markdown- oder Textformat lassen sich auf diesem Computer nach Stichwörtern durchsuchen. Die Inhalte bleiben lokal.",
       "review": "Prüfe den genauen Text, der auf diesem Computer gespeichert wird.",

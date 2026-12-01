@@ -4,6 +4,7 @@ import { FileText, Search, Upload } from 'lucide-react';
 import { Button } from '@/components/ui/button';
 import { useConfirmDialog } from '@/components/ui/confirm-dialog-provider';
 import { Input } from '@/components/ui/input';
+import { Select } from '@/components/ui/select';
 import { Spinner } from '@/components/ui/spinner';
 import { extractIpcError } from '@/utils/ipcError';
 import type {
@@ -30,12 +31,14 @@ function ScopedDocuments({ botId, assertCurrent }: Props) {
   const headingId = useId();
   const [documents, setDocuments] = useState<CompanionDocumentSummary[] | null>(null);
   const [query, setQuery] = useState('');
+  const [resultLimit, setResultLimit] = useState('5');
   const [results, setResults] = useState<CompanionDocumentSearch | null>(null);
   const [source, setSource] = useState<CompanionDocumentExcerpt | null>(null);
   const [feedback, setFeedback] = useState<Feedback | null>(null);
   const [busy, setBusy] = useState(true);
   const operation = useRef<AbortController | null>(null);
   const lastSearch = useRef('');
+  const lastLimit = useRef(5);
   const highlighted = useRef<HTMLElement>(null);
 
   useLayoutEffect(() => () => {
@@ -92,7 +95,7 @@ function ScopedDocuments({ botId, assertCurrent }: Props) {
     check();
     setDocuments(listed);
     if (lastSearch.current) {
-      const result = await api.search({ botId, query: lastSearch.current });
+      const result = await api.search({ botId, query: lastSearch.current, limit: lastLimit.current });
       check();
       setResults(result);
     }
@@ -179,9 +182,11 @@ function ScopedDocuments({ botId, assertCurrent }: Props) {
     void run(async ({ api, check }) => {
       setResults(null);
       setSource(null);
-      const result = await api.search({ botId, query: term });
+      const limit = Number(resultLimit);
+      const result = await api.search({ botId, query: term, limit });
       check();
       lastSearch.current = term;
+      lastLimit.current = limit;
       setResults(result);
     });
   }
@@ -260,6 +265,9 @@ function ScopedDocuments({ botId, assertCurrent }: Props) {
           </li>)}
         </ul> : <p className="text-13 text-[var(--text-secondary)]">{t('bots.documents.empty')}</p>}
         <div className="flex flex-wrap items-center gap-2">
+          <span className="text-12 text-[var(--text-secondary)]">{t('bots.documents.resultLimit')}</span>
+          <Select label={t('bots.documents.resultLimit')} size="compact" width="xs" value={resultLimit} disabled={busy}
+            options={['5', '10', '20'].map(value => ({ value, label: value }))} onValueChange={setResultLimit} />
           <div className="min-w-0 flex-1">
             <Input size="md" ariaLabel={t('bots.documents.query')} placeholder={t('bots.documents.query')}
               value={query} maxLength={512} disabled={busy} onChange={value => {

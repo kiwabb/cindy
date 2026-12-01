@@ -10897,6 +10897,7 @@
   },
   "bots": {
     "documents": {
+      "resultLimit": "最多顯示結果數",
       "title": "伙伴文檄",
       "hint": "以辞检此机所准 Markdown 或素文之副本，原文留于本机。",
       "review": "请审将存于此机之原文。",

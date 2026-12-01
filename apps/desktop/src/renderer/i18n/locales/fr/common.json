@@ -11024,6 +11024,7 @@
   },
   "bots": {
     "documents": {
+      "resultLimit": "Nombre maximal de résultats",
       "title": "Documents du compagnon",
       "hint": "Recherchez par mot-clé dans les copies approuvées de fichiers Markdown ou texte sur cet ordinateur. Le contenu reste local.",
       "review": "Vérifiez le texte exact qui sera enregistré sur cet ordinateur.",

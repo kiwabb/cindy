@@ -8,6 +8,11 @@ import { BotDocumentSettings } from '../BotDocumentSettings';
 
 const { confirm } = vi.hoisted(() => ({ confirm: vi.fn() }));
 vi.mock('@/components/ui/confirm-dialog-provider', () => ({ useConfirmDialog: () => ({ confirm }) }));
+vi.mock('@/components/ui/select', () => ({ Select: ({ label, value, options, onValueChange, disabled }: { label: string; value: string; options: { value: string; label: string }[]; onValueChange(value: string): void; disabled?: boolean }) => (
+  <select aria-label={label} value={value} disabled={disabled} onChange={event => onValueChange(event.target.value)}>
+    {options.map(option => <option key={option.value} value={option.value}>{option.label}</option>)}
+  </select>
+) }));
 vi.mock('react-i18next', () => ({ useTranslation: () => ({ t: (key: string) => key }) }));
 vi.mock('../botPronounContext', () => ({
   useBotTranslation: () => ({
@@ -46,6 +51,20 @@ function query(value = 'keyword') {
 }
 
 afterEach(cleanup);
+
+it('uses the selected result limit again when search results refresh', async () => {
+  const ports = api();
+  ports.list.mockResolvedValue([document]);
+  render(<BotDocumentSettings botId="one" assertCurrent={current} />);
+  await screen.findByText('note.md');
+  fireEvent.change(screen.getByRole('combobox', { name: label('resultLimit') }), { target: { value: '10' } });
+  query();
+  await waitFor(() => expect(ports.search).toHaveBeenCalledWith({ botId: 'one', query: 'keyword', limit: 10 }));
+  await screen.findByRole('button', { name: /note.md.*line/ });
+  fireEvent.focus(window);
+  await waitFor(() => expect(ports.search).toHaveBeenCalledTimes(2));
+  expect(ports.search).toHaveBeenLastCalledWith({ botId: 'one', query: 'keyword', limit: 10 });
+});
 
 it('lets the user clear a search with the button or Escape', async () => {
   const ports = api();

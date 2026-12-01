@@ -11024,6 +11024,7 @@
   },
   "bots": {
     "documents": {
+      "resultLimit": "Máximo de resultados",
       "title": "Documentos do companheiro",
       "hint": "Pesquise por palavras-chave nas cópias aprovadas em Markdown ou texto simples neste computador. O conteúdo fica guardado localmente.",
       "review": "Reveja o texto exato a guardar neste computador.",
