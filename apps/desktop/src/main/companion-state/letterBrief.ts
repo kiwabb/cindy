@@ -20,3 +20,13 @@ export function prepareLetterBrief(occasion: LetterOccasion, today: string, now:
     ...(recent ? { recentSentiment: recent.sentiment } : {}),
     ...(elapsedDays !== undefined && elapsedDays >= 0 ? { elapsedDays } : {}) };
 }
+
+/** Summaries omit full text; opening a letter is a separate, explicit request. */
+export function letterIndex(items: readonly import('./privatePlanning.js').PrivatePlanningItem[]) {
+  return items.filter(item => item.kind === 'letter').map(item => {
+    if (item.kind !== 'letter') throw Error('COMPANION_PLANNING_INVALID_INPUT');
+    const summary = [...item.content.replace(/\s+/gu, ' ').trim()].slice(0, 80).join('');
+    return { id: item.id, title: item.text, occasion: item.occasion, createdAt: item.createdAt,
+      updatedAt: item.updatedAt, summary };
+  }).sort((a, b) => b.createdAt - a.createdAt || a.id.localeCompare(b.id));
+}

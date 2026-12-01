@@ -41,3 +41,8 @@ it('calculates elapsed calendar days and original relationship landmarks', async
   expect(elapsedCalendarDays('2025-01-02','2025-01-01')).toEqual({days:-1,landmark:false});
   expect(()=>elapsedCalendarDays('2025-02-29','2025-03-01')).toThrow('COMPANION_DATE_INVALID');
 });
+
+it('returns an empty letter index when there are no letters', async()=>{
+  const { letterIndex } = await import('../letterBrief.js');
+  expect(letterIndex([])).toEqual([]);
+});
