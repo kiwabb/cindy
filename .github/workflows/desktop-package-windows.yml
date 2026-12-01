@@ -21,7 +21,12 @@ concurrency:
 
 jobs:
   package:
-    if: github.repository == 'kiwabb/cindy' && github.ref == 'refs/heads/main'
+    # Only main feeds the update channel. A manual run with publish off may build any
+    # branch, so packaging changes can be timed and smoke-tested before they merge.
+    if: >-
+      github.repository == 'kiwabb/cindy' &&
+      (github.ref == 'refs/heads/main' ||
+      (github.event_name == 'workflow_dispatch' && !inputs.publish))
     runs-on: windows-2025
     timeout-minutes: 90
     env:
@@ -31,7 +36,10 @@ jobs:
       - name: Checkout source
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          # Migration freezing checks compare commits and trees across history, never old
+          # file contents, so fetch every commit but only the blobs this checkout uses.
           fetch-depth: 0
+          filter: blob:none
           lfs: true
           persist-credentials: false
 
@@ -117,7 +125,7 @@ jobs:
 
   release:
     needs: package
-    if: github.event_name == 'push' || inputs.publish
+    if: github.ref == 'refs/heads/main' && (github.event_name == 'push' || inputs.publish)
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:
