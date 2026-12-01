@@ -66,6 +66,11 @@ jobs:
           console.log(`CINDY_PERSONAL_UPDATE_REVISION=${personalRevisionForRun(process.env.GITHUB_RUN_ID, process.env.GITHUB_RUN_ATTEMPT)}`);
           JS
 
+      # The pnpm action reinstalls pnpm on every run and its default store sits inside
+      # that folder, so every run would download all packages again.
+      - name: Keep the pnpm store between runs
+        run: echo "pnpm_config_store_dir=$RUNNER_TOOL_CACHE/pnpm-store" >> "$GITHUB_ENV"
+
       - name: Install dependencies
         run: pnpm install --frozen-lockfile
 
