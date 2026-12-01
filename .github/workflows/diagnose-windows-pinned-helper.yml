@@ -12,11 +12,11 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
-          ref: 38c56afe053bb44d1e2364e7b2aa0a75b1cc5075
+          ref: bdd11d2b59911ffe228546a298f781e37e2ac500
       - name: Compile and exercise persistent helper
         shell: pwsh
         run: |
-          if ((git rev-parse HEAD).Trim() -ne '38c56afe053bb44d1e2364e7b2aa0a75b1cc5075') { throw 'wrong commit' }
+          if ((git rev-parse HEAD).Trim() -ne 'bdd11d2b59911ffe228546a298f781e37e2ac500') { throw 'wrong commit' }
           $base=Join-Path $env:RUNNER_TEMP 'cindy-pinned-helper'; $root=Join-Path $base 'workspace'; $other=Join-Path $base 'other'; $exe=Join-Path $base 'helper.exe'
           New-Item -ItemType Directory -Path $root,$other -Force | Out-Null
           $proc=$null
@@ -51,12 +51,15 @@ jobs:
             if(-not $proc.WaitForExit(5000) -or $proc.ExitCode -ne 0){throw 'helper not closed'}
             $start.Arguments='"'+($root+'-moved')+'"'; $proc=[System.Diagnostics.Process]::Start($start)
             if($proc.StandardOutput.ReadLine() -ne 'READY'){throw 'EOF test open failed'}
-            $proc.StandardInput.WriteLine(('X' * 5592600)); if($proc.StandardOutput.ReadLine() -ne 'ERROR'){throw 'exact ASCII bound rejected'}
+            $proc.StandardInput.Write(('X' * 5592600)+"`n"); $proc.StandardInput.Flush(); if($proc.StandardOutput.ReadLine() -ne 'ERROR'){throw 'exact ASCII bound rejected'}
             $proc.StandardInput.Close(); if(-not $proc.WaitForExit(5000) -or $proc.ExitCode -ne 0){throw 'EOF did not close'}
             $proc=[System.Diagnostics.Process]::Start($start)
             if($proc.StandardOutput.ReadLine() -ne 'READY'){throw 'limit test open failed'}
             try { $proc.StandardInput.WriteLine(('é' * 2796301)); $proc.StandardInput.Close() } catch [System.IO.IOException] { }
             if(-not $proc.WaitForExit(15000) -or $proc.ExitCode -eq 0){throw 'oversize did not fail closed'}
+            $proc=[System.Diagnostics.Process]::Start($start); if($proc.StandardOutput.ReadLine() -ne 'READY'){throw 'ASCII limit open failed'}
+            try { $proc.StandardInput.Write(('X' * 5592601)+"`n"); $proc.StandardInput.Flush(); $proc.StandardInput.Close() } catch { }
+            if(-not $proc.WaitForExit(15000) -or $proc.ExitCode -eq 0){throw 'ASCII limit accepted'}
             $harness=Join-Path $base 'FailureHarness.cs'; $testExe=Join-Path $base 'failure-test.exe'
             @'
           using System;
