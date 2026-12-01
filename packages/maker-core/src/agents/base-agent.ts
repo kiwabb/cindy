@@ -2127,7 +2127,7 @@ export interface StartSessionOptions {
   botRuntimeProfile?: BotRuntimeProfile;
   /** Host-only current-slot reader for local Pi owner chat. Never accepts a renderer path. */
   readPiCompanionLifeSlot?: () => Promise<{
-    date: string; timezone: string; start: string; end: string; activity: string;
+    date: string; timezone: string; start: string; end: string; activity: string; outfit?: string; location?: string;
   } | undefined>;
   /**
    * Host-owned Skills mounted for this session only, such as Cindy's 「群协作」 Skill for the task of a

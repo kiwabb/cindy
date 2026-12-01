@@ -20,6 +20,8 @@ export interface CompanionLifeSlot {
   readonly start: string;
   readonly end: string;
   readonly activity: string;
+  readonly outfit?: string;
+  readonly location?: string;
   readonly scene?: CompanionSceneForGeneration;
 }
 
@@ -134,6 +136,8 @@ export function createCompanionMedia(host: CompanionMediaHost) {
     if (signal?.aborted || !latest || scopeKey(latest) !== key) return;
     const plan = slot && {
       date: slot.date, timezone: slot.timezone, start: slot.start, end: slot.end, activity: slot.activity,
+      ...(slot.outfit !== undefined && { outfit: slot.outfit }),
+      ...(slot.location !== undefined && { location: slot.location }),
       source: 'verified-life-plan' as const,
     };
     const scene = slot?.scene;

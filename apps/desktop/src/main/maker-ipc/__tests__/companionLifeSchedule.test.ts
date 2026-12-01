@@ -53,6 +53,20 @@ describe('companion life schedule input', () => {
     expect(await read(soul)).toMatchObject({ date: '2026-11-21', activity: 'rest' });
   });
 
+  it('passes only validated current-slot outfit and location from the SOUL-bound plan', async () => {
+    await save('2026-11-20', { activities: [
+      { ...activities[0], outfit: 'soft jacket', location: 'studio' },
+      { ...activities[1], outfit: 'linen shirt', location: 'cafe' },
+    ] });
+    const read = reader();
+    expect(await read(soul)).toMatchObject({activity:'rest',outfit:'soft jacket',location:'studio'});
+    now = new Date('2026-11-20T01:00:00Z');
+    expect(await read(soul)).toMatchObject({activity:'sketch',outfit:'linen shirt',location:'cafe'});
+    expect(await read('Changed persona')).toBeUndefined();
+    await save('2026-11-20', { activities: [activities[0], { ...activities[1], outfit: 'x\nmalicious' }] });
+    expect(await read(soul)).toBeUndefined();
+  });
+
   it('honors the declared time zone and rejects unsupported zones', async () => {
     const file = path.join(workspace, '.cindy', 'companion-life-schedule.json');
     const otherTimezone = 'America/Los_Angeles';

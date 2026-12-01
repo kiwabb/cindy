@@ -12,7 +12,7 @@ function fixture() {
     ownerId: 'owner-a', botId: 'bot-a', sessionId: 'chat-a', generation: 1, soul: 'active role',
   };
   const slot: CompanionLifeSlot = {
-    date: '2026-11-30', timezone: 'Asia/Shanghai', start: '15:00', end: '16:00', activity: '泡杯茶',
+    date: '2026-11-30', timezone: 'Asia/Shanghai', start: '15:00', end: '16:00', activity: '泡杯茶', outfit: '衬衫', location: '工作室',
   };
   const claims = { jobId: 'job-a', messageId: 'msg-a', assetId: 'asset-a' };
   const { ownerId, botId, sessionId } = context;

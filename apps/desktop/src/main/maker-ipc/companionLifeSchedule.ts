@@ -10,6 +10,8 @@ export interface CompanionLifeScheduleSlot {
   start: string;
   end: string;
   activity: string;
+  outfit?: string;
+  location?: string;
   /** Host-approved inputs to this fictional slot; never read from the plan JSON. */
   scene?: CompanionSceneForGeneration;
 }
@@ -95,7 +97,14 @@ export function createCompanionLifeScheduleReader(input: {
             typeof slot.activity !== 'string' || /[\u0000-\u001f\u007f]/.test(slot.activity)) return;
         const activity = slot.activity.trim();
         if (!activity || activity.length > 200) return;
-        if (slot.start <= time && time < slot.end) current = { date, timezone, start: slot.start, end: slot.end, activity };
+        const optional: { outfit?: string; location?: string } = {};
+        for (const field of ['outfit', 'location'] as const) {
+          const value = slot[field];
+          if (value === undefined) continue;
+          if (typeof value !== 'string' || /[\u0000-\u001f\u007f]/.test(value) || !value.trim() || value.trim().length > 120) return;
+          optional[field] = value.trim();
+        }
+        if (slot.start <= time && time < slot.end) current = { date, timezone, start: slot.start, end: slot.end, activity, ...optional };
         previousEnd = slot.end;
       }
       if (previousEnd !== '24:00' || !current || !input.isCurrent()) return;
