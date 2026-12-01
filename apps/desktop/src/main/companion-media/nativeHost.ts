@@ -222,7 +222,11 @@ export function createNativeCompanionMedia(ports: NativePorts) {
         return contract(target, undefined, { asset, jobId }, row).projectAlbum(
           [{ jobId, messageId: row.id, assetId: asset.id }],
           page.visibleSince === undefined ? undefined : { visibleSince: page.visibleSince },
-        );
+        ).map(photo => {
+          const caption = row.content.slice(0, -photoLink(asset.url).length)
+            .replace(/\s+/g, ' ').trim();
+          return { ...photo, caption: Array.from(caption).slice(0, 240).join('') || undefined };
+        });
       }));
       const latest = await currentTarget();
       return latest && matchesTarget(target, latest) ? items.flat() : [];

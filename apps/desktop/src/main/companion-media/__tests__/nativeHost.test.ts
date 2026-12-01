@@ -78,7 +78,7 @@ describe('native companion media publication', () => {
     await expect(host.publish(prepared, photo.id, '窗边')).resolves.toMatchObject({ id: 'persisted-row' });
     await expect(host.publish(prepared, photo.id, '重试')).resolves.toMatchObject({ id: 'persisted-row' });
     expect(rows.size).toBe(1);
-    expect(await host.readAlbum({ limit: 10 })).toMatchObject([{ jobId: 'job-a', assetId: photo.id }]);
+    expect(await host.readAlbum({ limit: 10 })).toMatchObject([{ jobId: 'job-a', assetId: photo.id, caption: '窗边' }]);
     expect(await host.readAlbum({ limit: 10, visibleSince: Number.MAX_SAFE_INTEGER })).toEqual([]);
     expect(assets.has(photo.id)).toBe(true);
   });

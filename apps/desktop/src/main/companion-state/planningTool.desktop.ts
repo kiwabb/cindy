@@ -52,7 +52,7 @@ export function createDesktopPlanningTool(deps: {
   confirm(sessionId: string, tool: string, input: unknown): Promise<boolean>;
 }) {
   return async (context: LiziMcpSessionContext, input: {
-    action: 'list' | 'stats' | 'upcoming' | 'elapsed' | 'letter_prepare' | 'letter_get' | 'affect_recent' | 'affect_topic' | 'affect_trend' | 'bucket_overview' | 'write'; kind?: 'wish' | 'date' | 'bucket' | 'letter'; offset?: number; category?: BucketCategory; status?: PlanningListStatus; urgency?: WishUrgency; days?: number; timezone?: string; date_id?: string; letter_id?: string; occasion?: LetterOccasion; topic?: string;
+    action: 'photo_recap' | 'list' | 'stats' | 'upcoming' | 'elapsed' | 'letter_prepare' | 'letter_get' | 'affect_recent' | 'affect_topic' | 'affect_trend' | 'bucket_overview' | 'write'; kind?: 'wish' | 'date' | 'bucket' | 'letter'; offset?: number; category?: BucketCategory; status?: PlanningListStatus; urgency?: WishUrgency; days?: number; timezone?: string; date_id?: string; letter_id?: string; occasion?: LetterOccasion; topic?: string;
     expected_revision?: number; command?: unknown;
   }, signal?: AbortSignal) => {
     signal?.throwIfAborted();
@@ -103,6 +103,30 @@ export function createDesktopPlanningTool(deps: {
         throw Error('COMPANION_PLANNING_SCOPE_CHANGED');
     };
     assertScope();
+
+    if (input.action === 'photo_recap') {
+      const days = input.days ?? 30;
+      if (!Number.isSafeInteger(days) || days < 1 || days > 30 ||
+        Object.entries(input).some(([key, value]) => value !== undefined && key !== 'action' && key !== 'days'))
+        throw Error('COMPANION_PLANNING_INVALID_INPUT');
+      return withBotProfileLocks([botId], async () => {
+        if (await readCanonical() !== botId) throw Error('COMPANION_PLANNING_SCOPE_CHANGED');
+        const { bindDesktopCompanionMedia } = await import('../companion-media/host.desktop.js');
+        const media = bindDesktopCompanionMedia({
+          botId, sessionId, hasAssetGrant: () => false,
+          isCurrent() { assertToolTurn(); assertScope(); return true; },
+        });
+        if (!media) throw Error('COMPANION_PLANNING_SCOPE_CHANGED');
+        const photos = await media.readAlbum({ limit: 30, visibleSince: Date.now() - days * 86_400_000 });
+        if (await readCanonical() !== botId) throw Error('COMPANION_PLANNING_SCOPE_CHANGED');
+        assertToolTurn(); assertScope();
+        return {
+          days,
+          items: photos.slice(0, 5).map(({ messageId, kind, committedAt, caption }) =>
+            ({ messageId, kind, committedAt, caption })),
+        };
+      });
+    }
 
     if (input.topic !== undefined && input.action !== 'affect_topic') throw Error('COMPANION_PLANNING_INVALID_INPUT');
 
