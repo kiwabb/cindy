@@ -12,11 +12,11 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
-          ref: cb74cd13961a59c0b05a8c25a0398d2e899702a5
+          ref: 67b24df8727b09e072706b44e35ac1efdf9125f4
       - name: Compile and exercise persistent helper
         shell: pwsh
         run: |
-          if ((git rev-parse HEAD).Trim() -ne 'cb74cd13961a59c0b05a8c25a0398d2e899702a5') { throw 'wrong commit' }
+          if ((git rev-parse HEAD).Trim() -ne '67b24df8727b09e072706b44e35ac1efdf9125f4') { throw 'wrong commit' }
           $base=Join-Path $env:RUNNER_TEMP 'cindy-pinned-helper'; $root=Join-Path $base 'workspace'; $other=Join-Path $base 'other'; $exe=Join-Path $base 'helper.exe'
           New-Item -ItemType Directory -Path $root,$other -Force | Out-Null
           $proc=$null
