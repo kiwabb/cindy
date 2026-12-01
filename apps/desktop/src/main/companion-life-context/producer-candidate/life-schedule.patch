@@ -1,0 +1,9 @@
+--- a/scripts/life-schedule.mjs
++++ b/scripts/life-schedule.mjs
+@@ -1,1 +1,2 @@
+ import { createHash } from 'node:crypto';
++import { addOptionalScheduleDetails } from './companion-schedule-output.mjs';
+@@ -104,1 +105,2 @@
+-  const activities = validate(JSON.parse(readFileSync(0, 'utf8')));
++  const proposed = JSON.parse(readFileSync(0, 'utf8'));
++  const activities = addOptionalScheduleDetails(proposed, validate(proposed));

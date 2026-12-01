@@ -4,6 +4,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { createCompanionLifeScheduleReader } from '../companionLifeSchedule';
+import { addOptionalScheduleDetails } from '../../companion-life-context/scheduleOutput.mjs';
 
 const soul = 'The companion likes illustration.';
 const hash = createHash('sha256').update(soul).digest('hex');
@@ -54,10 +55,11 @@ describe('companion life schedule input', () => {
   });
 
   it('passes only validated current-slot outfit and location from the SOUL-bound plan', async () => {
-    await save('2026-11-20', { activities: [
+    const raw = [
       { ...activities[0], outfit: 'soft jacket', location: 'studio' },
       { ...activities[1], outfit: 'linen shirt', location: 'cafe' },
-    ] });
+    ];
+    await save('2026-11-20', { activities: addOptionalScheduleDetails(raw, activities) });
     const read = reader();
     expect(await read(soul)).toMatchObject({activity:'rest',outfit:'soft jacket',location:'studio'});
     now = new Date('2026-11-20T01:00:00Z');
