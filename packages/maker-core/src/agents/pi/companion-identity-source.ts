@@ -36,6 +36,7 @@ export interface PiCompanionTurnContext {
   companion: boolean;
   characterClock?: ReturnType<typeof samplePiCompanionCharacterClock>;
   ownerClock?: { promptHash: string; reading: Omit<NonNullable<ReturnType<typeof samplePiCompanionCharacterClock>>, 'timezone' | 'deepNight'> };
+  milestone?: { promptHash: string; days: number };
   schedule?: Awaited<ReturnType<NonNullable<StartSessionOptions['readPiCompanionLifeSlot']>>>;
   privateMemory?: { promptHash: string; context: HostTurnContext };
 }
@@ -73,7 +74,7 @@ export default function companionIdentity(pi: any) {
     });
   }
   pi.on('before_agent_start', (event: { prompt?: string; systemPrompt?: string }) => {
-    let state: { companion?: boolean; schedule?: unknown; characterClock?: { deepNight?: unknown }; ownerClock?: { promptHash?: string; reading?: unknown }; privateMemory?: any };
+    let state: { companion?: boolean; schedule?: unknown; characterClock?: { deepNight?: unknown }; ownerClock?: { promptHash?: string; reading?: unknown }; milestone?: { promptHash?: string; days?: number }; privateMemory?: any };
     try {
       state = JSON.parse(readFileSync(contextFile, 'utf8'));
     } catch {
@@ -103,8 +104,8 @@ export default function companionIdentity(pi: any) {
         + (state.characterClock.deepNight === true ? 'For the character’s late-night tone, keep casual replies brief and soft while still answering the user.\n' : '')
         + data + '\n</companion_character_clock>';
     }
-    if (state.privateMemory || state.ownerClock) {
-      const { privateMemory, ownerClock, ...remaining } = state;
+    if (state.privateMemory || state.ownerClock || state.milestone) {
+      const { privateMemory, ownerClock, milestone, ...remaining } = state;
       try {
         // Consume and clear before use. Tool rounds continue with Pi's active
         // prompt, and a new input cannot inherit these private snapshots.
@@ -116,6 +117,13 @@ export default function companionIdentity(pi: any) {
             systemPrompt += '\n\n<companion_owner_clock>\n'
               + 'When greeting the owner or referring to their day, use this time and weekday. Use the character clock for the character’s own day. '
               + 'These readings establish no location, schedule, or availability.\n' + data + '\n</companion_owner_clock>';
+          }
+          if (milestone?.promptHash === inputHash && typeof milestone.days === 'number'
+            && Number.isSafeInteger(milestone.days) && milestone.days > 0) {
+            systemPrompt += '\n\n<companion_milestone>\n'
+              + 'Today is a milestone based on the owner’s declared first chat date: ' + milestone.days + ' elapsed days. '
+              + 'If it fits, acknowledge it warmly in this conversation. If it has already come up, respond to it without repeating an announcement. '
+              + 'Do not call it a calendar anniversary or infer a relationship stage.\n</companion_milestone>';
           }
           if (privateMemory?.promptHash === inputHash) {
             systemPrompt = appendHostTurnContext(systemPrompt, privateMemory.context);

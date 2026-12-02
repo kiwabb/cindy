@@ -46,8 +46,11 @@ it('calculates elapsed calendar days and original relationship landmarks', async
     date: '2023-12-31', targetDays: 1460, daysUntil: 364,
   });
   expect(()=>elapsedCalendarDays('2025-02-29','2025-03-01')).toThrow('COMPANION_DATE_INVALID');
-  const { readCompanionFirstChatDate } = await import('../../maker-ipc/companionCharacterName.js');
+  const { readCompanionFirstChatDate, readCompanionMilestoneStart } = await import('../../maker-ipc/companionCharacterName.js');
   const declaration = '首次对话日期：2024-12-31';
+  expect(readCompanionMilestoneStart(declaration)).toBeUndefined();
+  expect(readCompanionMilestoneStart(declaration + '\n对话里程碑：开启')).toBe('2024-12-31');
+  expect(readCompanionMilestoneStart(declaration + '\n对话里程碑：开启\nShare relationship milestones: off')).toBeUndefined();
   expect(declaredRelationshipAge(readCompanionFirstChatDate(declaration), '2025-01-07'))
     .toMatchObject({ status: 'available', days: 7, todayIsMilestone: true, next: { targetDays: 30 } });
   expect(readCompanionFirstChatDate(declaration + '\nFirst chat date: 2025-01-02')).toBeUndefined();

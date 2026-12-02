@@ -1,4 +1,5 @@
-import { hasCompanionConversationStyle, readCompanionCharacterName, readCompanionOwnerClockTimezone, readCompanionProfileTimezone } from './companionCharacterName.js';
+import { declaredRelationshipAge } from '../companion-state/originalOutreach.js';
+import { hasCompanionConversationStyle, readCompanionCharacterName, readCompanionMilestoneStart, readCompanionOwnerClockTimezone, readCompanionProfileTimezone } from './companionCharacterName.js';
 import { readCompanionProfilePet } from '../companion-media/profilePet.js';
 import { groupLaneUsesChatWorkspace } from '../../shared/botGroupChat.js';
 import type { CompanionLifeScheduleSlot } from './companionLifeSchedule.js';
@@ -1101,6 +1102,11 @@ export async function hydrateBotProfileRuntime(
   if (piOwnerPrivateChat && !opts.remoteHostId) {
     opts.piCompanionCharacterTimezone = readCompanionProfileTimezone(identity);
     opts.piCompanionOwnerTimezone = readCompanionOwnerClockTimezone(userContextSource);
+    const start = readCompanionMilestoneStart(userContextSource);
+    opts.readPiCompanionMilestone = start ? today => {
+      const age = declaredRelationshipAge(start, today);
+      return age.status === 'available' && age.todayIsMilestone ? age.days : undefined;
+    } : undefined;
   }
   const readLifeSchedule = folderPrompt?.readLifeSchedule;
   if (piOwnerPrivateChat && readLifeSchedule) {

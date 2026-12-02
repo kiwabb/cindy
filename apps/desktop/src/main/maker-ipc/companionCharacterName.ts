@@ -55,6 +55,14 @@ export function readCompanionOwnerClockTimezone(userContext: string): string | u
   return undefined;
 }
 
+export function readCompanionMilestoneStart(userContext: string): string | undefined {
+  const setting = findNameDeclaration(userContext.split(/(\r?\n)/),
+    /^(?:对话里程碑|對話里程碑|Share relationship milestones)$/iu,
+    value => /^(?:开启|開啟|关闭|關閉|on|off)$/iu.test(value));
+  if (setting && /^(?:开启|開啟|on)$/iu.test(setting.name)) return readCompanionFirstChatDate(userContext);
+  return undefined;
+}
+
 export function withCompanionCharacterName(soul: string, requestedName: string): string {
   return withProfileDeclaration(soul, requestedName, characterLabels, 'Character name', isCharacterName);
 }

@@ -8402,12 +8402,22 @@ export class PiAgent extends BaseAgent {
                     }
                   }
                 }
-                const context: PiCompanionTurnContext = { companion, schedule, characterClock, ownerClock,
+                let milestone: PiCompanionTurnContext['milestone'];
+                if (localCompanionTurn && desktopOwnerInput && handle.supportsHostTurnContext && clock) {
+                  const days = opts.readPiCompanionMilestone?.(clock.date);
+                  const clockChars = (characterClock ? clockSize : 0)
+                    + (ownerClock ? JSON.stringify(ownerClock.reading).length : 0);
+                  if (days !== undefined && Number.isSafeInteger(days) && days > 0
+                    && String(days).length <= availableChars - clockChars) {
+                    milestone = { promptHash: promptHash(), days };
+                  }
+                }
+                const context: PiCompanionTurnContext = { companion, schedule, characterClock, ownerClock, milestone,
                   ...(memory ? { privateMemory: { promptHash: promptHash(), context: memory } } : {}) };
                 if (!managedPackageRoute.accepted) rejectIfCancelled(sendOpts, 'send');
                 await writeCompanionContext(companionIdentityModePath, context);
                 if (!managedPackageRoute.accepted && sendOpts?.signal?.aborted) {
-                  if (memory || characterClock || ownerClock) await writeCompanionContext(companionIdentityModePath, { companion: false });
+                  if (memory || characterClock || ownerClock || milestone) await writeCompanionContext(companionIdentityModePath, { companion: false });
                   rejectIfCancelled(sendOpts, 'send');
                 }
               }
