@@ -4,6 +4,22 @@ import type { PrivatePlanningItem } from './privatePlanning.js';
 const HOUR = 3600_000;
 const DAY = 24 * HOUR;
 const MILESTONE_DAYS = [1, 7, 30, 100, 365, 730, 1095];
+/** Render a known elapsed interval using the original conversational units and rounding. */
+export function describeCompanionConversationGap(elapsedMs: number) {
+  if (!Number.isSafeInteger(elapsedMs) || elapsedMs < 0) throw Error('COMPANION_DATE_INVALID');
+  const minute = 60_000;
+  const elapsedMinutes = Math.floor(elapsedMs / minute);
+  const interval = elapsedMs < HOUR ? 'minutes' : elapsedMs < DAY ? 'hours' : 'days';
+  const unit = interval === 'minutes' ? minute : interval === 'hours' ? HOUR : DAY;
+  const whole = Math.floor(elapsedMs / unit);
+  const twiceRemainder = (elapsedMs % unit) * 2;
+  // Python's round rounds ties to the even integer. Minutes are truncated.
+  const roundUp = interval !== 'minutes'
+    && (twiceRemainder > unit || (twiceRemainder === unit && whole % 2 === 1));
+  return { elapsedMinutes, interval, approximate: whole + Number(roundUp),
+    noteworthyPause: elapsedMs >= 20 * minute };
+}
+
 export const WISH_OUTREACH_COOLDOWN_MS = 12 * HOUR;
 const urgency = { low: .3, medium: .6, high: 1 } as const;
 type Wish = Extract<PrivatePlanningItem, { kind: 'wish' }>;

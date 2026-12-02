@@ -25,7 +25,7 @@ import { prepareLetterBrief, letterIndex, type LetterOccasion } from './letterBr
 import { readPrivateAffectEvents } from './affectAnalysis.js';
 import { projectCompanionAffect, recentAffect, companionAffectTimelinePage, companionAffectTopicDirectory, affectTopic, affectTrend, companionConversationRecap, recentCompanionThread, summarizeCompanionAffect, earliestRetainedDeepEmotion, parseCompanionRelationshipBaseline, companionRelationshipSummary } from './affectTimeline.js';
 import { parsePlanningPatch, expandPlanningPatch, parsePlanningByName, resolvePlanningByName } from './planningPatch.js';
-import { declaredRelationshipAge, elapsedCalendarDays, nextCompanionMilestone, upcomingPersonalDates } from './originalOutreach.js';
+import { declaredRelationshipAge, describeCompanionConversationGap, elapsedCalendarDays, nextCompanionMilestone, upcomingPersonalDates } from './originalOutreach.js';
 import { createPlanningReceiptStore, createPrivatePlanning, findDuplicatePlanningItem, parsePrivatePlanningCommand, readPrivatePlanningSnapshot } from './privatePlanning.js';
 
 const log = createLogger('companion-planning');
@@ -266,9 +266,7 @@ export function createDesktopPlanningTool(deps: {
         assertToolTurn(); assertScope();
         if (!row || !Number.isSafeInteger(row.currentAt) || !Number.isSafeInteger(row.previousAt)
           || row.previousAt < 0 || row.currentAt < row.previousAt) return { status: 'unavailable' };
-        const elapsedMinutes = Math.floor((row.currentAt - row.previousAt) / 60_000);
-        const interval = elapsedMinutes < 60 ? 'minutes' : elapsedMinutes < 1440 ? 'hours' : 'days';
-        return { status: 'available', elapsedMinutes, interval };
+        return { status: 'available', ...describeCompanionConversationGap(row.currentAt - row.previousAt) };
       });
     }
 

@@ -117,12 +117,12 @@ it('registers private owner planning, stages CRUD, and saves only on verified pr
       insert.run('other', 'unrelated', 'user', currentAt - 7, null, null);
       insert.run('session', 'later-row', 'user', currentAt, null, null);
       insert.run('session', 'prior', 'user', currentAt - 95 * 60_000, null, '{}');
-      expect(await readGap()).toEqual({ status: 'available', elapsedMinutes: 95, interval: 'hours' });
+      expect(await readGap()).toEqual({ status: 'available', elapsedMinutes: 95, interval: 'hours', approximate: 2, noteworthyPause: true });
       sqlite.prepare("UPDATE messages SET created_at = ? WHERE client_id = 'prior'").run(currentAt);
       // At the same time, only a row positioned before the anchor is eligible.
       expect(await readGap()).toEqual({ status: 'unavailable' });
       sqlite.prepare("UPDATE messages SET rowid = 0 WHERE client_id = 'prior'").run();
-      expect(await readGap()).toEqual({ status: 'available', elapsedMinutes: 0, interval: 'minutes' });
+      expect(await readGap()).toEqual({ status: 'available', elapsedMinutes: 0, interval: 'minutes', approximate: 0, noteworthyPause: false });
       expect(await call({ action: 'conversation_gap', history_scope: 'previous' }))
         .toMatchObject({ ok: false, errorCode: 'COMPANION_PLANNING_INVALID_INPUT' });
       expect(f.queryOne).toHaveBeenLastCalledWith(expect.not.stringMatching(/\bcontent\b/), ['session', 'user-1']);

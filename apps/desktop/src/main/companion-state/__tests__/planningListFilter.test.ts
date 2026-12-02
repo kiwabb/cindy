@@ -35,7 +35,14 @@ it('computes an empty upcoming date window and rejects invalid windows', async()
 });
 
 it('calculates elapsed calendar days and original relationship landmarks', async()=>{
-  const { declaredRelationshipAge, elapsedCalendarDays, nextCompanionMilestone } = await import('../originalOutreach.js');
+  const { declaredRelationshipAge, describeCompanionConversationGap, elapsedCalendarDays, nextCompanionMilestone } = await import('../originalOutreach.js');
+  expect(describeCompanionConversationGap(95 * 60_000))
+    .toEqual({ elapsedMinutes: 95, interval: 'hours', approximate: 2, noteworthyPause: true });
+  expect(describeCompanionConversationGap(150 * 60_000).approximate).toBe(2);
+  expect(describeCompanionConversationGap(210 * 60_000).approximate).toBe(4);
+  expect(describeCompanionConversationGap(1_440 * 60_000)).toMatchObject({ interval: 'days', approximate: 1 });
+  expect(describeCompanionConversationGap(0).noteworthyPause).toBe(false);
+  expect(describeCompanionConversationGap(20 * 60_000).noteworthyPause).toBe(true);
   expect(elapsedCalendarDays('2024-02-28','2024-03-01')).toEqual({days:2,landmark:false,approximateAge:{years:0,months:0,days:2}});
   expect(elapsedCalendarDays('2024-12-31','2025-01-07')).toEqual({days:7,landmark:true,approximateAge:{years:0,months:0,days:7}});
   expect(elapsedCalendarDays('2025-01-02','2025-01-01')).toEqual({days:-1,landmark:false});
