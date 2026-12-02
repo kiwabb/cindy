@@ -12,11 +12,20 @@ const approach: Record<LetterOccasion, string> = {
 
 /** Read-only writing context. The caller supplies only authorized data. */
 export function prepareLetterBrief(occasion: LetterOccasion, today: string, now: number,
-  events: readonly CompanionAffectEvent[], elapsedDays?: number) {
+  events: readonly CompanionAffectEvent[], elapsedDays?: number,
+  names: { senderName?: string; recipientName?: string } = {}) {
   if (!Object.hasOwn(approach, occasion) || !Number.isFinite(now)) throw Error('COMPANION_PLANNING_INVALID_INPUT');
   const recent = events.filter(event => event.completedAt <= now && event.completedAt >= now - 7 * 86400_000)
     .sort((a, b) => a.completedAt - b.completedAt || a.id.localeCompare(b.id)).at(-1);
-  return { occasion, today, approach: approach[occasion],
+  const weekday = new Intl.DateTimeFormat('en', { weekday: 'long', timeZone: 'UTC' })
+    .format(new Date(`${today}T12:00:00Z`));
+  return { occasion, today, weekday, approach: approach[occasion], ...names,
+    targetLengthChars: [500, 1200],
+    writingRules: [
+      '用角色自己的语气写散文式正文，不加小标题或项目符号，不照抄歌词、引语或别人的信。',
+      names.recipientName ? '用已声明的收信称呼开头。' : '没有明确的收信称呼时，用自然的称呼，不猜名字。',
+      names.senderName ? '用角色名落款。' : '没有明确的落款名时，不猜名字。',
+    ],
     ...(recent ? { recentSentiment: recent.sentiment } : {}),
     ...(elapsedDays !== undefined && elapsedDays >= 0 ? { elapsedDays } : {}) };
 }

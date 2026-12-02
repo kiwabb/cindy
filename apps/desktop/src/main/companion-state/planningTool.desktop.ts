@@ -10,7 +10,8 @@ import { activeOwnerScopeKey, getActiveAppSession, isAppSessionBoundaryPending, 
 import { companionHomes } from '../companion-cloud/homes.js';
 import { getSelfDeviceId } from '../device-link/index.js';
 import { getDbClient } from '../localDb/client/current.js';
-import { botProfiles, botSessionLinks, sessions } from '../localDb/schema.js';
+import { botProfiles, botProfileVersions, botSessionLinks, sessions } from '../localDb/schema.js';
+import { readCompanionCharacterName, readCompanionLetterAddressee } from '../maker-ipc/companionCharacterName.js';
 import { withBotProfileLocks } from '../maker-ipc/botProfileLock.js';
 import { localCompanionBindingId } from '../maker-ipc/companionStateAssembly.js';
 import { createLogger } from '../logger.js';
@@ -61,6 +62,27 @@ async function readCanonicalPlanningBot(db: ReturnType<typeof getDbClient>, sess
       eq(botSessionLinks.role, 'canonical'), isNull(botSessionLinks.archivedAt), eq(botProfiles.status, 'active'),
       isNull(botProfiles.hiddenAt), eq(sessions.source, 'bot'), eq(sessions.status, 'active'))).limit(1);
   return row?.botId;
+}
+
+async function readLetterNames(db: ReturnType<typeof getDbClient>, botId: string, sessionId: string) {
+  const [profile] = await db.drizzle.select({
+    displayName: botProfiles.displayName,
+    identitySource: botProfileVersions.identitySource,
+    capabilitiesJson: botProfileVersions.capabilitiesJson,
+  }).from(botSessionLinks)
+    .innerJoin(botProfiles, eq(botProfiles.id, botSessionLinks.botId))
+    .innerJoin(botProfileVersions, and(eq(botProfileVersions.botId, botSessionLinks.botId),
+      eq(botProfileVersions.version, botSessionLinks.profileVersion)))
+    .where(and(eq(botSessionLinks.botId, botId), eq(botSessionLinks.sessionId, sessionId),
+      eq(botSessionLinks.role, 'canonical'), isNull(botSessionLinks.archivedAt))).limit(1);
+  if (!profile) return {};
+  const senderName = readCompanionCharacterName(profile.identitySource) ?? profile.displayName.trim();
+  let recipientName: string | undefined;
+  try {
+    const config = JSON.parse(profile.capabilitiesJson);
+    if (typeof config?.userContextSource === 'string') recipientName = readCompanionLetterAddressee(config.userContextSource);
+  } catch { /* An unreadable profile cannot supply a recipient name. */ }
+  return { ...(senderName ? { senderName } : {}), ...(recipientName ? { recipientName } : {}) };
 }
 
 export async function isDesktopPlanningToolAvailable(context: LiziMcpSessionContext): Promise<boolean> {
@@ -407,8 +429,8 @@ export function createDesktopPlanningTool(deps: {
     if (input.action === 'letter_prepare') {
       if (input.letter_id !== undefined || (input.kind !== undefined && input.kind !== 'letter') || !input.occasion
         || !['anniversary', 'reunion', 'comfort', 'celebrate', 'apology', 'freeform'].includes(input.occasion)
-        || input.command !== undefined || input.expected_revision !== undefined || input.offset !== undefined
-        || input.category !== undefined || input.status !== undefined || input.urgency !== undefined || input.days !== undefined
+        || Object.entries(input).some(([key, value]) => value !== undefined
+          && !['action', 'kind', 'occasion', 'date_id', 'timezone'].includes(key))
         || (input.date_id !== undefined && !/^[a-f0-9]{64}$/.test(input.date_id)))
         throw Error('COMPANION_PLANNING_INVALID_INPUT');
       return withBotProfileLocks([botId], async () => {
@@ -428,9 +450,11 @@ export function createDesktopPlanningTool(deps: {
           if (!date || date.kind !== 'date') throw Error('COMPANION_PLANNING_ITEM_MISSING');
           elapsedDays = elapsedCalendarDays(date.date, today).days;
         }
+        const names = await readLetterNames(db, botId, sessionId);
         if (await readCanonical() !== botId) throw Error('COMPANION_PLANNING_SCOPE_CHANGED');
         assertToolTurn(); assertScope();
-        return { timezone, ...prepareLetterBrief(input.occasion!, today, now, projectCompanionAffect(binding, events, now).timeline, elapsedDays) };
+        return { timezone, ...prepareLetterBrief(input.occasion!, today, now,
+          projectCompanionAffect(binding, events, now).timeline, elapsedDays, names) };
       });
     }
     if (input.action === 'elapsed' || input.action === 'milestone_next') {

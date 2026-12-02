@@ -9,10 +9,17 @@ import { finishCompanionStateTurn, withCompanionStateTurn } from '../nativeTurns
 
 const f = vi.hoisted(() => {
   const fixture = { root: '', db: {} as unknown, canonical: true, epoch: 1, generation: 0,
-    durable: true, durableLookups: 0, confirm: vi.fn(async () => true) };
+    letterProfile: true, durable: true, durableLookups: 0, confirm: vi.fn(async () => true) };
   const select = (fields: Record<string, unknown>) => {
     const chain = { from: () => chain, innerJoin: () => chain, where: () => chain,
-      limit: async () => fixture.canonical ? [{ botId: 'bot', id: 'session' }] : [],
+      limit: async () => {
+        if (!fixture.canonical) return [];
+        if ('identitySource' in fields) return fixture.letterProfile ? [{
+          displayName: '入口', identitySource: '角色名：落款名\nDo not return this line.',
+          capabilitiesJson: JSON.stringify({ userContextSource: '收信人：收信名\nDo not return this line.' }),
+        }] : [];
+        return [{ botId: 'bot', id: 'session' }];
+      },
       then: (resolve: (rows: unknown[]) => unknown) => {
         if ('clientId' in fields) fixture.durableLookups++;
         return resolve('clientId' in fields && fixture.durable ? [
@@ -36,7 +43,7 @@ vi.mock('../../device-link/index.js', () => ({ getSelfDeviceId: () => null }));
 vi.mock('../../device-link/broadcast-tap.js', () => ({ captureDataOwnerBroadcastScope: () => ({ ownerId: 'owner' }) }));
 vi.mock('../../localDb/client/current.js', () => ({ getDbClient: () => f.db }));
 vi.mock('../../localDb/ipc/messages.js', () => ({ createMessage: vi.fn() }));
-vi.mock('../../localDb/schema.js', () => ({ botProfiles: {}, botSessionLinks: {}, messages: {}, sessions: {} }));
+vi.mock('../../localDb/schema.js', () => ({ botProfiles: {}, botProfileVersions: {}, botSessionLinks: {}, messages: {}, sessions: {} }));
 vi.mock('../../messagePersistBroadcaster.desktop.js', () => ({ drainPersistQueue: async () => {} }));
 vi.mock('../../maker-ipc/botReadStateStore.js', () => ({ readBotReadPosition: () => null }));
 vi.mock('../../maker-ipc/companionStateAssembly.js', () => ({ localCompanionBindingId: () => 'local-device' }));
@@ -83,6 +90,20 @@ it('registers private owner planning, stages CRUD, and saves only on verified pr
   try {
     await reserve(1);
     expect((await call({ action: 'list' })).result).toMatchObject({ revision: 0, items: [] });
+    const briefInput = { action: 'letter_prepare', occasion: 'anniversary', timezone: 'Asia/Shanghai' };
+    const brief = (await call(briefInput)).result;
+    expect(brief).toMatchObject({
+      senderName: '落款名', recipientName: '收信名', targetLengthChars: [500, 1200],
+      weekday: expect.any(String), writingRules: expect.arrayContaining([expect.stringContaining('落款')]),
+    });
+    expect(brief.elapsedDays).toBeUndefined();
+    expect(JSON.stringify(brief)).not.toContain('Do not return this line.');
+    expect(await call({ ...briefInput, history_query: 'irrelevant' }))
+      .toMatchObject({ ok: false, errorCode: 'COMPANION_PLANNING_INVALID_INPUT' });
+    f.letterProfile = false;
+    expect((await call(briefInput)).result).not.toHaveProperty('recipientName');
+    expect((await call(briefInput)).result).not.toHaveProperty('senderName');
+    expect(f.confirm).not.toHaveBeenCalled();
     const item = { kind: 'wish', text: 'Fixture wish', urgency: 'high' };
     expect(await call({ action: 'write', expected_revision: 0, command: { action: 'put', item, ownerId: 'forged' } }))
       .toMatchObject({ ok: false, errorCode: 'COMPANION_PLANNING_INVALID_INPUT' });
