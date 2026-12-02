@@ -5297,6 +5297,31 @@ afterAll(() => {
 
 
 describe('Bot self control uses the same profile authority as settings', () => {
+
+  it('renames only the private character from the canonical chat', async () => {
+    const identitySource = 'Keep this personality.\n角色名：旧名\nKeep this history.';
+    const created = await invoke('local-db:bots:create', { id: 'character-rename', name: 'Entry', identitySource });
+    const canonical = await invoke('local-db:bots:create-canonical-session', {
+      botId: created.id, expectedCanonicalSessionId: null, expectedProfileVersion: created.currentVersion,
+    });
+    const service = createBotCapabilityService(capabilityDeps);
+    const before = await invoke('local-db:bots:get', created.id);
+    const input = { callerSessionId: canonical.session.id, expectedVersion: before.currentVersion, characterName: '新名' };
+    expect(await service.updateProfile({ ...input, callerSessionId: 'not-a-bot' })).toMatchObject({ ok: false });
+    expect(await service.updateProfile({ ...input, name: 'Wrong' })).toMatchObject({ ok: false });
+    expect(await service.updateProfile(input)).toMatchObject({ ok: true, effective: 'next-turn' });
+    const after = await invoke('local-db:bots:get', created.id);
+    expect(after.identitySource).toBe(identitySource.replace('旧名', '新名'));
+    expect(after.name).toBe('Entry');
+    expect(after.capabilities).toEqual(before.capabilities);
+    expect(await service.updateProfile(input)).toMatchObject({ ok: false });
+    const home = join(h.userDataDir, createHash('sha256').update(h.ownerScopeKey).digest('hex'), 'bots', created.id);
+    writeFileSync(join(home, 'SOUL.md'), 'Externally edited identity\n');
+    expect(await service.updateProfile({ ...input, expectedVersion: after.currentVersion, characterName: '另一个名字' }))
+      .toMatchObject({ ok: false });
+    expect(readFileSync(join(home, 'SOUL.md'), 'utf8')).toBe('Externally edited identity\n');
+  });
+
   it('reads only its own state and patches requested fields without replacing independent configuration', async () => {
     const canonical = await invoke('local-db:bots:create-canonical-session', { botId: 'bot-1', expectedCanonicalSessionId: null, expectedProfileVersion: 1 });
     const sessionId = canonical.session.id;

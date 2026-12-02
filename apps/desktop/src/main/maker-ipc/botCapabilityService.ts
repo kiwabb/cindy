@@ -5,7 +5,9 @@ import { and, eq } from 'drizzle-orm';
 import { botProfiles, botProfileVersions, botSessionLinks, sessions } from '../localDb/schema.js';
 import { getDbClient } from '../localDb/client/current.js';
 import { updateBotProfile } from '../localDb/ipc/bots.js';
-import { activeOwnerScopeKey, isAppSessionBoundaryPending } from '../appSessionState.js';
+import { withCompanionCharacterName } from './companionCharacterName.js';
+import { readBotProfileFolder } from './botProfileFolder.js';
+import { activeOwnerScopeKey, isAppSessionBoundaryPending, ownerScopedUserDataPath } from '../appSessionState.js';
 import { listCustomMcpServers } from '../maker-host/custom-mcp-store.desktop.js';
 import { normalizeBotToolCapabilities } from '../../shared/botCapabilitySelection.js';
 import { readBotProjectMode } from '../../shared/botProjectMode.js';
@@ -345,6 +347,41 @@ export function createBotCapabilityService(deps: BotCapabilityServiceDeps) {
       }
     },
     async updateProfile(input: Parameters<NonNullable<BotCapabilityCallbacks['updateProfile']>>[0]) {
+      if (input.characterName !== undefined) {
+        try {
+          const ctx = await context(input.callerSessionId);
+          const userDataDir = ownerScopedUserDataPath();
+          if (ctx.role !== 'canonical' || ctx.canonicalSessionId !== input.callerSessionId || ctx.remoteHostId ||
+              ctx.version !== input.expectedVersion || input.name !== undefined || input.description !== undefined ||
+              input.identitySource !== undefined || input.modelChain !== undefined) throw new Error('Invalid character name update');
+          const assertUnchanged = async () => {
+            await assertTaskActionCurrent();
+            const current = await context(input.callerSessionId);
+            const folder = await readBotProfileFolder(userDataDir, ctx.botId, { strict: true });
+            ctx.assertOwner();
+            if (current.botId !== ctx.botId || current.role !== 'canonical' ||
+                current.canonicalSessionId !== input.callerSessionId || current.remoteHostId ||
+                current.version !== ctx.version || folder.identitySource.trim() !== ctx.identitySource.trim()) {
+              throw new Error('Character identity changed');
+            }
+            await assertTaskActionCurrent();
+            ctx.assertOwner();
+          };
+          const identitySource = withCompanionCharacterName(ctx.identitySource, input.characterName);
+          await assertUnchanged();
+          if (identitySource !== ctx.identitySource) {
+            await updateBotProfile({ id: ctx.botId, identitySource }, ctx.version, assertUnchanged);
+          }
+          ctx.assertOwner();
+          const saved = await readBotProfileFolder(userDataDir, ctx.botId, { strict: true });
+          ctx.assertOwner();
+          if (saved.identitySource.trim() !== identitySource.trim()) throw new Error('Character name save was not confirmed');
+          return { ok: true as const, effective: 'next-turn' as const };
+        } catch {
+          return { ok: false as const, errorCode: 'BOT_CHARACTER_NAME_UPDATE_FAILED',
+            message: '未能确认角色名已保存。请在本机伙伴主对话重试，先检查 SOUL 的角色名声明和当前伙伴版本。' };
+        }
+      }
       try {
         const ctx = await context(input.callerSessionId);
         if (ctx.version !== input.expectedVersion) throw new Error('Profile changed');

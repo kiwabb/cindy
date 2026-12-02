@@ -19,6 +19,7 @@ export interface BotCapabilityCallbacks {
     name?: string;
     description?: string;
     identitySource?: string;
+    characterName?: string;
     modelChain?: { id: string; effort?: string; fastMode?: boolean | 'ultrafast' }[] | null;
   }): Promise<ControlResult<{ effective: "next-turn" }, string>>;
   list(params: {
@@ -136,12 +137,13 @@ export function registerBotCapabilityTools(
   if (deps.callbacks.updateProfile) registry.register({
     name: "update_teammate_profile",
     category: "bots",
-    description: TEAMMATE_CONTROL_GUIDANCE,
+    description: TEAMMATE_CONTROL_GUIDANCE + ' Use characterName alone, with expectedVersion, when the owner explicitly asks to change the character’s own name in the local main chat. name edits the Cindy entry label instead.',
     inputShape: {
       expectedVersion: z.number().int().positive(),
       name: z.string().trim().min(1).max(200).optional(),
       description: z.string().max(12000).optional(),
       identitySource: z.string().max(12000).optional(),
+      characterName: z.string().trim().min(1).max(80).optional(),
       modelChain: z.array(z.strictObject({
         id: z.string().min(1).max(2048).describe('Enabled route id from get_app_default_model.'),
         effort: z.string().max(64).optional(),
@@ -151,8 +153,10 @@ export function registerBotCapabilityTools(
     handler: async (input) => {
       const callerSessionId = deps.getSessionContext().sessionId;
       if (!callerSessionId) return errorPayload("NOT_A_BOT_SESSION", "当前调用未绑定伙伴任务");
-      if (input.name === undefined && input.description === undefined && input.identitySource === undefined && input.modelChain === undefined)
-        return errorPayload("INVALID_PARAMS", "请选择要修改的资料");
+      const hasOtherChanges = input.name !== undefined || input.description !== undefined ||
+        input.identitySource !== undefined || input.modelChain !== undefined;
+      if (input.characterName !== undefined ? hasOtherChanges : !hasOtherChanges)
+        return errorPayload("INVALID_PARAMS", "角色名需单独修改，或选择其他要修改的资料");
       const result = await deps.callbacks.updateProfile!({ ...input, callerSessionId });
       return result.ok ? okPayload({ effective: result.effective }) : errorPayload(result.errorCode, result.message);
     },

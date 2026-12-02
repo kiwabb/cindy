@@ -1,3 +1,4 @@
+import { readCompanionCharacterName } from './companionCharacterName.js';
 import { readCompanionProfilePet } from '../companion-media/profilePet.js';
 import { groupLaneUsesChatWorkspace } from '../../shared/botGroupChat.js';
 import type { CompanionLifeScheduleSlot } from './companionLifeSchedule.js';
@@ -296,28 +297,6 @@ export function buildBotProfilePrompt(input: {
 }): string {
   const displayName = input.displayName.trim();
   return input.identitySource.trim() || buildDefaultBotIdentity(displayName, input.description);
-}
-
-function readCompanionCharacterName(soul: string): string | undefined {
-  let name: string | undefined;
-  let fence: string | undefined;
-  for (const line of soul.split(/\r?\n/)) {
-    const marker = /^[ ]{0,3}(`{3,}|~{3,})(.*)$/.exec(line);
-    if (marker) {
-      const delimiter = marker[1]!;
-      if (!fence) fence = delimiter;
-      else if (delimiter.startsWith(fence) && !marker[2]!.trim()) fence = undefined;
-      continue;
-    }
-    if (fence) continue;
-    const declaration = /^[ ]{0,3}(?:[-*][ \t]+)?(?:角色名(?:称|稱)?|Character name)[ \t]*[:：][ \t]*(.*)$/iu.exec(line);
-    if (!declaration) continue;
-    const candidate = declaration[1]!.trim();
-    if (name !== undefined || [...candidate].length > 40 ||
-        !/^[\p{L}\p{N}][\p{L}\p{N}\p{M} .·_’'-]*$/u.test(candidate)) return undefined;
-    name = candidate;
-  }
-  return name;
 }
 
 /**
