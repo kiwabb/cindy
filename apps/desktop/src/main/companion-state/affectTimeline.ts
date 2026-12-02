@@ -106,6 +106,21 @@ export function recentAffect(events: readonly CompanionAffectEvent[], now: numbe
     .map(({ id, completedAt, sentiment, intensity, topic, summary }) => ({ id, completedAt, sentiment, intensity, topic, summary }));
 }
 
+/** A bounded recap of existing, source-validated analysis records. */
+export function companionConversationRecap(events: readonly CompanionAffectEvent[], now: number, days = 7) {
+  const recent = recentAffect(events, now, days);
+  type TopicRecap = { topic: string; count: number; latest: { id: string; completedAt: number; summary: string } };
+  const byTopic = new Map<string, TopicRecap>();
+  // First occurrence breaks equal counts, matching the original timeline recap.
+  for (const { id, completedAt, topic, summary } of recent.reverse()) {
+    if (!topic.trim()) continue;
+    const previous = byTopic.get(topic);
+    byTopic.set(topic, { topic, count: (previous?.count ?? 0) + 1, latest: { id, completedAt, summary } });
+  }
+  const topics = [...byTopic.values()].sort((left, right) => right.count - left.count).slice(0, 5);
+  return { days, count: recent.length, topics };
+}
+
 /** Aggregate only source-validated events; no match is unknown, not neutral. */
 export function affectTopic(events: readonly CompanionAffectEvent[], topic: string) {
   const key = topic.trim().toLocaleLowerCase('und');

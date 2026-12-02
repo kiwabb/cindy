@@ -23,7 +23,7 @@ import { appendCompletionNote, bucketStatistics, filterPlanningList, type Bucket
 import { localClock } from './planning.js';
 import { prepareLetterBrief, letterIndex, type LetterOccasion } from './letterBrief.js';
 import { readPrivateAffectEvents } from './affectAnalysis.js';
-import { projectCompanionAffect, recentAffect, affectTopic, affectTrend } from './affectTimeline.js';
+import { projectCompanionAffect, recentAffect, affectTopic, affectTrend, companionConversationRecap } from './affectTimeline.js';
 import { parsePlanningPatch, expandPlanningPatch, parsePlanningByName, resolvePlanningByName } from './planningPatch.js';
 import { elapsedCalendarDays, nextCompanionMilestone, upcomingPersonalDates } from './originalOutreach.js';
 import { createPlanningReceiptStore, createPrivatePlanning, findDuplicatePlanningItem, parsePrivatePlanningCommand, readPrivatePlanningSnapshot } from './privatePlanning.js';
@@ -121,7 +121,7 @@ export function createDesktopPlanningTool(deps: {
   confirm(sessionId: string, tool: string, input: unknown): Promise<boolean>;
 }) {
   return async (context: LiziMcpSessionContext, input: {
-    action: 'history_open' | 'history_recall' | 'life_today' | 'life_now' | 'photo_open' | 'photo_recap' | 'list' | 'stats' | 'upcoming' | 'elapsed' | 'milestone_next' | 'letter_prepare' | 'letter_get' | 'letter_export' | 'affect_recent' | 'affect_topic' | 'affect_trend' | 'bucket_overview' | 'capture' | 'fulfill_wish' | 'forget_date' | 'complete_bucket' | 'drop_bucket' | 'write'; kind?: 'wish' | 'date' | 'bucket' | 'letter'; offset?: number; category?: BucketCategory; status?: PlanningListStatus; urgency?: WishUrgency; days?: number; timezone?: string; date_id?: string; letter_id?: string; occasion?: LetterOccasion; topic?: string;
+    action: 'history_open' | 'history_recall' | 'life_today' | 'life_now' | 'photo_open' | 'photo_recap' | 'list' | 'stats' | 'upcoming' | 'elapsed' | 'milestone_next' | 'letter_prepare' | 'letter_get' | 'letter_export' | 'affect_recent' | 'conversation_recap' | 'affect_topic' | 'affect_trend' | 'bucket_overview' | 'capture' | 'fulfill_wish' | 'forget_date' | 'complete_bucket' | 'drop_bucket' | 'write'; kind?: 'wish' | 'date' | 'bucket' | 'letter'; offset?: number; category?: BucketCategory; status?: PlanningListStatus; urgency?: WishUrgency; days?: number; timezone?: string; date_id?: string; letter_id?: string; occasion?: LetterOccasion; topic?: string;
     history_query?: string;
     history_message_id?: string;
     history_scope?: 'current' | 'previous';
@@ -417,7 +417,10 @@ export function createDesktopPlanningTool(deps: {
           interpretation: '情绪标签是分析结果，不是确定事实。' };
       });
     }
-    if (input.action === 'affect_recent') {
+    if (input.action === 'affect_recent' || input.action === 'conversation_recap') {
+      const recap = input.action === 'conversation_recap';
+      if (recap && Object.entries(input).some(([key, value]) =>
+        value !== undefined && key !== 'action' && key !== 'days')) throw Error('COMPANION_PLANNING_INVALID_INPUT');
       if (input.kind !== undefined || input.command !== undefined || input.expected_revision !== undefined
         || input.category !== undefined || input.status !== undefined || input.urgency !== undefined
         || input.timezone !== undefined || input.date_id !== undefined || input.letter_id !== undefined || input.occasion !== undefined
@@ -428,7 +431,10 @@ export function createDesktopPlanningTool(deps: {
         const now = Date.now();
         const events = await readPrivateAffectEvents(root, binding, assertScope);
         assertToolTurn(); assertScope();
-        const items = recentAffect(projectCompanionAffect(binding, events, now).timeline, now, input.days ?? 7);
+        const timeline = projectCompanionAffect(binding, events, now).timeline;
+        if (recap) return { ...companionConversationRecap(timeline, now, input.days),
+          interpretation: '基于本伙伴已有的分析记录；摘要不是对话原文，空结果不代表没有聊过。' };
+        const items = recentAffect(timeline, now, input.days ?? 7);
         const offset = input.offset ?? 0;
         return { days: input.days ?? 7, items: items.slice(offset, offset + 5),
           next_offset: offset + 5 < items.length ? offset + 5 : null, interpretation: '情绪标签是分析结果，不是确定事实。' };

@@ -10,7 +10,7 @@ import { promisify } from 'node:util';
 import { describe, expect, it, vi } from 'vitest';
 import { createPrivatePlanning } from '../privatePlanning.js';
 import { selectOriginalOutreach, upcomingPersonalDates } from '../originalOutreach.js';
-import { companionAffectEventId, projectCompanionAffect, type CompanionAffectEvent } from '../affectTimeline.js';
+import { companionAffectEventId, companionConversationRecap, projectCompanionAffect, type CompanionAffectEvent } from '../affectTimeline.js';
 import { bindCompanionStateTurns, finishCompanionStateTurn, withCompanionStateTurn } from '../nativeTurns.js';
 import type { Binding, CompletedTurn } from '../types.js';
 import { createScopedStateFile } from '../store.js';
@@ -528,6 +528,20 @@ it('uses an explicit relationship baseline and excludes removed or cross-scope a
   const projected = projectCompanionAffect(binding, [event, event], at, baseline);
   expect(projected.relationship).toEqual({ temperature: 53, trust: 52.1, intimacy: 52.4, understanding: 51.8 });
   expect(projected.timeline).toHaveLength(1);
+  const more = (ordinal: number, topic: string, completedAt: number): CompanionAffectEvent => {
+    const turnSource = { ...source, logicalTurnId: 'recap-' + ordinal };
+    return { ...event, source: turnSource, id: companionAffectEventId(binding, turnSource),
+      topic, completedAt, summary: 'Summary ' + ordinal };
+  };
+  const recentTopics = [more(1, 'Fixture', at + 1), more(2, 'Second', at + 2),
+    ...Array.from({ length: 5 }, (_, idx) => more(idx + 3, 'Topic ' + idx, at + idx + 3)),
+    more(8, 'Expired', at - 8 * 86_400_000), more(9, 'Future', at + 20)];
+  const recap = companionConversationRecap(projectCompanionAffect(binding, [event, ...recentTopics,
+    { ...recentTopics[1]!, version: 2, deleted: true }], at + 10).timeline, at + 10);
+  expect(recap).toMatchObject({ days: 7, count: 7, topics: [
+    { topic: 'Fixture', count: 2, latest: { summary: 'Summary 1', completedAt: at + 1 } },
+    ...Array.from({ length: 4 }, (_, idx) => ({ topic: 'Topic ' + idx, count: 1 })),
+  ] });
   expect(projectCompanionAffect(binding, [{ ...event, version: 2, deleted: true }, event], at, baseline).timeline).toEqual([]);
   expect(() => projectCompanionAffect(binding, [{ ...event, botId: 'other' }], at)).toThrow('COMPANION_AFFECT_SCOPE_MISMATCH');
 });

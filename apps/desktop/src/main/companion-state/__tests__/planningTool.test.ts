@@ -90,6 +90,9 @@ it('registers private owner planning, stages CRUD, and saves only on verified pr
   try {
     await reserve(1);
     expect((await call({ action: 'list' })).result).toMatchObject({ revision: 0, items: [] });
+    expect((await call({ action: 'conversation_recap' })).result).toMatchObject({ days: 7, count: 0, topics: [] });
+    expect(await call({ action: 'conversation_recap', offset: 1 }))
+      .toMatchObject({ ok: false, errorCode: 'COMPANION_PLANNING_INVALID_INPUT' });
     const briefInput = { action: 'letter_prepare', occasion: 'anniversary', timezone: 'Asia/Shanghai' };
     const brief = (await call(briefInput)).result;
     expect(brief).toMatchObject({
