@@ -4,7 +4,11 @@ The approved publisher is `kiwabb/cindy`, with `main` as its sole release source
 
 ## Build and download
 
-A push to `main` builds automatically. A manual **Actions → Package desktop for Mac → Run workflow** must also select `main`. Disable **Publish the tested app to GitHub Releases** for an artifact-only build. Other repositories and branches cannot publish this channel.
+A push to `main` builds automatically. A manual **Actions → Package desktop for Mac → Run workflow** publishes only from `main`. With **Publish the tested app to GitHub Releases** disabled it may select any branch and produces an artifact-only build, which is how packaging changes are timed and smoke-tested before they merge. Other repositories and branches cannot publish this channel. The Windows workflow follows the same rule.
+
+The Mac package job runs on the maintainer's Apple Silicon Mac (self-hosted runner labels `self-hosted, macOS, ARM64, cindy-mac`). GitHub's hosted macOS runners have 7 GB of memory and spend over 25 minutes swapping on the main-process bundle. Because this repository is public, the repository setting that requires approval before workflows run for fork pull requests from all external contributors must stay on while the runner exists. Otherwise a fork pull request could run code on that Mac. While the Mac is off, asleep or offline, Mac package jobs wait in the queue and the Mac channel does not advance.
+
+One machine packages one desktop build at a time. A build needs more than 6 GB of memory, and two at once (for example the runner's release build and a manual `pnpm release:package` in another checkout) push a 16 GB Mac into swap and stretch a 5-minute build to about half an hour. `package-desktop.mjs` therefore takes the lock file `/tmp/cindy-desktop-package.lock` (the system temp directory on Windows) after validating its arguments, and a later build waits for the earlier one to exit. The lock only saves resources: a lock left by a killed build is taken over, and when the lock file cannot be used the build proceeds without waiting. See `apps/desktop/scripts/ci/package-machine-lock.mjs`.
 
 Each update uses `github.run_id * 100 + github.run_attempt` as its positive safe-integer revision. Attempts 100 and above, arithmetic overflow, a dirty source tree, mismatched source identity and skipped smoke all fail the personal build. The display version remains `0.0.0`. The independent personal revision orders updates.
 

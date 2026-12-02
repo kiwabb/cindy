@@ -79,6 +79,7 @@ import {
 } from './ci/lib.mjs';
 import { buildPersonalUpdateIdentity, assertPersonalUpdateBuildSource, readPersonalUpdatePolicy } from './ci/personal-update-metadata.mjs';
 import { assertPackagedPersonalIdentity } from './ci/personal-update-artifacts.mjs';
+import { acquirePackageMachineLock } from './ci/package-machine-lock.mjs';
 import { readLocalSigningIdentity, signLocalMacApp, smokeLocalSignedApp, verifyLocalSigningTrust } from './ci/local-mac-signing.mjs';
 import {
   parsePackageArgs,
@@ -550,6 +551,9 @@ async function main() {
     console.error(`ERROR: 不支持交叉打包(当前 ${process.platform},目标 ${platform});请在目标平台机器上执行。`);
     process.exit(1);
   }
+
+  // 参数已确认可打。打包很吃内存,同一台机器上排队进行;进程退出(含失败)时释放。
+  process.on('exit', await acquirePackageMachineLock());
 
   // 版本号只解析一次,mac 双架构共用(canary 发布要求两 arch 同版本)。
   const { version, versionless } = await resolvePackageVersion(versionSpec, () =>

@@ -21,6 +21,7 @@ import {
   parsePackageArgs,
   packageNodeOptions,
 } from '../../apps/desktop/scripts/ci/package-lib.mjs';
+import { acquirePackageMachineLock } from '../../apps/desktop/scripts/ci/package-machine-lock.mjs';
 
 test('package Node options add headroom and preserve explicit limits and unrelated options', () => {
   const clean = { NODE_OPTIONS: '--trace-warnings' };
@@ -249,4 +250,63 @@ test('build-info 记录安装包内手册,打包拒绝未提交的手册', () =>
   assert.doesNotThrow(() => assertPageManualCommitted({ porcelain: '', versionless: false, manualPath }));
   assert.throws(() => assertPageManualCommitted({ porcelain: ' M x/PAGE-GENERATION.md\n', versionless: false, manualPath }), /未提交改动/);
   assert.doesNotThrow(() => assertPageManualCommitted({ porcelain: ' M x/PAGE-GENERATION.md\n', versionless: true, manualPath }));
+});
+
+// 打包锁（apps/desktop/scripts/ci/package-machine-lock.mjs）：一台机器同一时间只跑一个
+// 桌面端打包。2026-12-02 runner 的发布打包撞上另一个 checkout 的手动打包，两边都被
+// 挤进交换区，5 分钟的打包拖到 27 分钟。锁只为省资源，所以用不了时必须放行而不是失败。
+test('打包锁让后来的打包等前一个结束,并接管已退出进程留下的锁', async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'cindy-package-lock-'));
+  const lockPath = path.join(dir, 'package.lock');
+  const logs = [];
+  try {
+    const releaseFirst = await acquirePackageMachineLock({ lockPath, pid: 101, log: (line) => logs.push(line) });
+    assert.equal(fs.readFileSync(lockPath, 'utf8').trim(), '101');
+
+    // 前一个还在跑：后来的在等；前一个结束后才拿到。
+    let waits = 0;
+    const releaseSecond = await acquirePackageMachineLock({
+      lockPath,
+      pid: 202,
+      isAlive: () => true,
+      wait: async () => {
+        waits += 1;
+        assert.equal(fs.readFileSync(lockPath, 'utf8').trim(), '101');
+        if (waits === 2) releaseFirst();
+      },
+      log: (line) => logs.push(line),
+    });
+    assert.equal(waits, 2);
+    assert.equal(logs.filter((line) => line.includes('pid 101')).length, 1);
+    assert.equal(fs.readFileSync(lockPath, 'utf8').trim(), '202');
+
+    // 前一个已经不持有锁，它迟到的释放不能删掉后来者的锁。
+    releaseFirst();
+    assert.equal(fs.readFileSync(lockPath, 'utf8').trim(), '202');
+
+    // 持有者被杀、没来得及释放：不等待，直接接管。
+    const releaseThird = await acquirePackageMachineLock({
+      lockPath,
+      pid: 303,
+      isAlive: () => false,
+      wait: async () => assert.fail('不应等待已退出的进程'),
+      log: (line) => logs.push(line),
+    });
+    assert.equal(fs.readFileSync(lockPath, 'utf8').trim(), '303');
+    releaseSecond();
+    assert.equal(fs.readFileSync(lockPath, 'utf8').trim(), '303');
+    releaseThird();
+    assert.equal(fs.existsSync(lockPath), false);
+
+    // 锁文件用不了（目录不存在）：提示后放行，打包不因此失败。
+    const releaseNone = await acquirePackageMachineLock({
+      lockPath: path.join(dir, 'missing', 'package.lock'),
+      pid: 404,
+      log: (line) => logs.push(line),
+    });
+    assert.equal(logs.at(-1).includes('无法使用打包锁'), true);
+    assert.doesNotThrow(releaseNone);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
 });
