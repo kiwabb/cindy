@@ -37,8 +37,8 @@ export function readCompanionLetterAddressee(userContext: string): string | unde
 }
 
 /** An explicit profile setting, independent of a generated daily plan. */
-export function readCompanionCharacterTimezone(soul: string): string | undefined {
-  return findNameDeclaration(soul.split(/(\r?\n)/), /^(?:时区|時區|Timezone|Time zone)$/iu,
+export function readCompanionProfileTimezone(profile: string): string | undefined {
+  return findNameDeclaration(profile.split(/(\r?\n)/), /^(?:时区|時區|Timezone|Time zone)$/iu,
     value => /^(?:UTC|[a-z][a-z_+-]*(?:\/[a-z0-9_+-]+)+)$/iu.test(value) && value.length <= 80)?.name;
 }
 

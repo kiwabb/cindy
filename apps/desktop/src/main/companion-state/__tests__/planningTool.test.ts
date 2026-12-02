@@ -9,14 +9,14 @@ import { finishCompanionStateTurn, withCompanionStateTurn } from '../nativeTurns
 
 const f = vi.hoisted(() => {
   const fixture = { root: '', db: {} as unknown, canonical: true, epoch: 1, generation: 0,
-    letterProfile: true, characterTimezone: 'Asia/Shanghai', durable: true, durableLookups: 0, confirm: vi.fn(async () => true) };
+    letterProfile: true, characterTimezone: 'Asia/Shanghai', userTimezone: 'America/Los_Angeles', durable: true, durableLookups: 0, confirm: vi.fn(async () => true) };
   const select = (fields: Record<string, unknown>) => {
     const chain = { from: () => chain, innerJoin: () => chain, where: () => chain,
       limit: async () => {
         if (!fixture.canonical) return [];
         if ('identitySource' in fields) return fixture.letterProfile ? [{
           displayName: '入口', identitySource: `角色名：落款名\n时区：${fixture.characterTimezone}\nDo not return this line.`,
-          capabilitiesJson: JSON.stringify({ userContextSource: '收信人：收信名\nDo not return this line.' }),
+          capabilitiesJson: JSON.stringify({ userContextSource: `收信人：收信名\n时区：${fixture.userTimezone}\nDo not return this line.` }),
         }] : [];
         return [{ botId: 'bot', id: 'session' }];
       },
@@ -111,6 +111,19 @@ it('registers private owner planning, stages CRUD, and saves only on verified pr
       expect((await call({ action: 'letter_prepare', occasion: 'freeform' })).result).toMatchObject({
         timezoneSource: 'character', today: '2026-12-02', weekday: 'Wednesday',
       });
+      const clocks = (await call({ action: 'local_clocks' })).result;
+      expect(clocks).toMatchObject({
+        sampledAt: '2026-12-01T18:00:00.000Z',
+        character: { timezone: 'Asia/Shanghai', date: '2026-12-02', time: '02:00', weekday: 'Wednesday' },
+        owner: { timezone: 'America/Los_Angeles', date: '2026-12-01', time: '10:00', weekday: 'Tuesday' },
+        ownerOffsetFromCharacterMinutes: -960,
+      });
+      expect(await call({ action: 'local_clocks', timezone: 'UTC' }))
+        .toMatchObject({ ok: false, errorCode: 'COMPANION_PLANNING_INVALID_INPUT' });
+      expect(JSON.stringify(clocks)).not.toContain('Do not return this line.');
+      f.userTimezone = 'Not/A_Zone';
+      expect((await call({ action: 'local_clocks' })).result)
+        .toMatchObject({ owner: null, ownerOffsetFromCharacterMinutes: null });
       f.characterTimezone = 'Not/A_Zone';
       expect((await call({ action: 'upcoming' })).result).toMatchObject({ timezoneSource: 'system' });
       expect(await call({ action: 'upcoming', timezone: 'Not/A_Zone' }))

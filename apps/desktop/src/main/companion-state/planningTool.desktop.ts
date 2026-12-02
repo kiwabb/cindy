@@ -11,7 +11,7 @@ import { companionHomes } from '../companion-cloud/homes.js';
 import { getSelfDeviceId } from '../device-link/index.js';
 import { getDbClient } from '../localDb/client/current.js';
 import { botProfiles, botProfileVersions, botSessionLinks, sessions } from '../localDb/schema.js';
-import { readCompanionCharacterName, readCompanionCharacterTimezone, readCompanionLetterAddressee } from '../maker-ipc/companionCharacterName.js';
+import { readCompanionCharacterName, readCompanionProfileTimezone, readCompanionLetterAddressee } from '../maker-ipc/companionCharacterName.js';
 import { withBotProfileLocks } from '../maker-ipc/botProfileLock.js';
 import { localCompanionBindingId } from '../maker-ipc/companionStateAssembly.js';
 import { createLogger } from '../logger.js';
@@ -78,14 +78,18 @@ async function readPlanningProfile(db: ReturnType<typeof getDbClient>, botId: st
   return profile;
 }
 
+function readPlanningUserContext(profile: Awaited<ReturnType<typeof readPlanningProfile>>) {
+  if (!profile) return '';
+  try {
+    const config = JSON.parse(profile.capabilitiesJson);
+    return typeof config?.userContextSource === 'string' ? config.userContextSource : '';
+  } catch { return ''; }
+}
+
 function readLetterNames(profile: Awaited<ReturnType<typeof readPlanningProfile>>) {
   if (!profile) return {};
   const senderName = readCompanionCharacterName(profile.identitySource) ?? profile.displayName.trim();
-  let recipientName: string | undefined;
-  try {
-    const config = JSON.parse(profile.capabilitiesJson);
-    if (typeof config?.userContextSource === 'string') recipientName = readCompanionLetterAddressee(config.userContextSource);
-  } catch { /* An unreadable profile cannot supply a recipient name. */ }
+  const recipientName = readCompanionLetterAddressee(readPlanningUserContext(profile));
   return { ...(senderName ? { senderName } : {}), ...(recipientName ? { recipientName } : {}) };
 }
 
@@ -95,7 +99,7 @@ function companionCalendarDay(now: number, requested: string | undefined, soul: 
       return { timezone: requested, today: localClock(now, requested).day, timezoneSource: 'requested' };
     } catch { throw Error('COMPANION_PLANNING_INVALID_INPUT'); }
   }
-  const character = readCompanionCharacterTimezone(soul);
+  const character = readCompanionProfileTimezone(soul);
   if (character) {
     try {
       return { timezone: character, today: localClock(now, character).day, timezoneSource: 'character' };
@@ -103,6 +107,18 @@ function companionCalendarDay(now: number, requested: string | undefined, soul: 
   }
   const timezone = Intl.DateTimeFormat().resolvedOptions().timeZone;
   return { timezone, today: localClock(now, timezone).day, timezoneSource: 'system' };
+}
+
+function readDeclaredLocalClock(now: number, profile: string) {
+  const timezone = readCompanionProfileTimezone(profile);
+  if (!timezone) return null;
+  try {
+    const { day: date, minute } = localClock(now, timezone);
+    const weekday = new Intl.DateTimeFormat('en', { weekday: 'long', timeZone: 'UTC' })
+      .format(new Date(`${date}T12:00:00Z`));
+    const time = `${String(Math.floor(minute / 60)).padStart(2, '0')}:${String(minute % 60).padStart(2, '0')}`;
+    return { timezone, date, time, weekday };
+  } catch { return null; }
 }
 
 export async function isDesktopPlanningToolAvailable(context: LiziMcpSessionContext): Promise<boolean> {
@@ -121,7 +137,7 @@ export function createDesktopPlanningTool(deps: {
   confirm(sessionId: string, tool: string, input: unknown): Promise<boolean>;
 }) {
   return async (context: LiziMcpSessionContext, input: {
-    action: 'history_open' | 'history_recall' | 'life_today' | 'life_now' | 'photo_open' | 'photo_recap' | 'list' | 'stats' | 'upcoming' | 'elapsed' | 'milestone_next' | 'letter_prepare' | 'letter_get' | 'letter_export' | 'affect_recent' | 'conversation_recap' | 'affect_topic' | 'affect_trend' | 'bucket_overview' | 'capture' | 'fulfill_wish' | 'forget_date' | 'complete_bucket' | 'drop_bucket' | 'write'; kind?: 'wish' | 'date' | 'bucket' | 'letter'; offset?: number; category?: BucketCategory; status?: PlanningListStatus; urgency?: WishUrgency; days?: number; timezone?: string; date_id?: string; letter_id?: string; occasion?: LetterOccasion; topic?: string;
+    action: 'history_open' | 'history_recall' | 'local_clocks' | 'life_today' | 'life_now' | 'photo_open' | 'photo_recap' | 'list' | 'stats' | 'upcoming' | 'elapsed' | 'milestone_next' | 'letter_prepare' | 'letter_get' | 'letter_export' | 'affect_recent' | 'conversation_recap' | 'affect_topic' | 'affect_trend' | 'bucket_overview' | 'capture' | 'fulfill_wish' | 'forget_date' | 'complete_bucket' | 'drop_bucket' | 'write'; kind?: 'wish' | 'date' | 'bucket' | 'letter'; offset?: number; category?: BucketCategory; status?: PlanningListStatus; urgency?: WishUrgency; days?: number; timezone?: string; date_id?: string; letter_id?: string; occasion?: LetterOccasion; topic?: string;
     history_query?: string;
     history_message_id?: string;
     history_scope?: 'current' | 'previous';
@@ -176,6 +192,23 @@ export function createDesktopPlanningTool(deps: {
         throw Error('COMPANION_PLANNING_SCOPE_CHANGED');
     };
     assertScope();
+
+    if (input.action === 'local_clocks') {
+      if (Object.entries(input).some(([key, value]) => value !== undefined && key !== 'action'))
+        throw Error('COMPANION_PLANNING_INVALID_INPUT');
+      return withBotProfileLocks([botId], async () => {
+        if (await readCanonical() !== botId) throw Error('COMPANION_PLANNING_SCOPE_CHANGED');
+        const profile = await readPlanningProfile(db, botId, sessionId);
+        assertToolTurn(); assertScope();
+        const now = Date.now();
+        const character = readDeclaredLocalClock(now, profile?.identitySource ?? '');
+        const owner = readDeclaredLocalClock(now, readPlanningUserContext(profile));
+        // Compare wall-clock readings for the same instant, including date changes.
+        const wall = (reading: NonNullable<typeof owner>) => Date.parse(`${reading.date}T${reading.time}:00Z`);
+        return { sampledAt: new Date(now).toISOString(), character, owner,
+          ownerOffsetFromCharacterMinutes: character && owner ? (wall(owner) - wall(character)) / 60_000 : null };
+      });
+    }
 
     if (input.action === 'history_recall' || input.action === 'history_open') {
       const open = input.action === 'history_open';
