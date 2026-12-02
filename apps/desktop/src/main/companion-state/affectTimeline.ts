@@ -204,6 +204,19 @@ export function affectTopic(events: readonly CompanionAffectEvent[], topic: stri
   return { count: matches.length, sentiment: score > .2 ? 'positive' : score < -.2 ? 'negative' : 'neutral', intensity };
 }
 
+/** Rank retained, source-validated topics by frequency, with stable ties. */
+export function companionAffectTopicDirectory(timeline: readonly CompanionAffectEvent[], offset = 0) {
+  if (!Number.isSafeInteger(offset) || offset < 0) throw Error('COMPANION_PLANNING_INVALID_INPUT');
+  const counts = new Map<string, number>();
+  for (const event of timeline) {
+    if (!event.topic.trim()) continue;
+    counts.set(event.topic, (counts.get(event.topic) ?? 0) + 1);
+  }
+  const ranked = [...counts].sort((left, right) => right[1] - left[1]);
+  const topics = ranked.slice(offset, offset + 5).map(([topic, count]) => ({ topic, count }));
+  return { count: counts.size, topics, next_offset: offset + topics.length < counts.size ? offset + topics.length : null };
+}
+
 /** Inclusive local-date browsing over the scoped chronological projection. */
 export function companionAffectTimelinePage(timeline: readonly CompanionAffectEvent[], now: number,
   timezone: string, from: string, to: string, offset = 0, query?: string) {

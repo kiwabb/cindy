@@ -10,7 +10,7 @@ import { promisify } from 'node:util';
 import { describe, expect, it, vi } from 'vitest';
 import { createPrivatePlanning } from '../privatePlanning.js';
 import { selectOriginalOutreach, upcomingPersonalDates } from '../originalOutreach.js';
-import { companionAffectEventId, companionAffectTimelinePage, companionConversationRecap, recentCompanionThread, summarizeCompanionAffect, earliestRetainedDeepEmotion, parseCompanionRelationshipBaseline, companionRelationshipSummary, projectCompanionAffect, type CompanionAffectEvent } from '../affectTimeline.js';
+import { companionAffectEventId, companionAffectTimelinePage, companionAffectTopicDirectory, companionConversationRecap, recentCompanionThread, summarizeCompanionAffect, earliestRetainedDeepEmotion, parseCompanionRelationshipBaseline, companionRelationshipSummary, projectCompanionAffect, type CompanionAffectEvent } from '../affectTimeline.js';
 import { bindCompanionStateTurns, finishCompanionStateTurn, withCompanionStateTurn } from '../nativeTurns.js';
 import type { Binding, CompletedTurn } from '../types.js';
 import { createScopedStateFile } from '../store.js';
@@ -558,6 +558,13 @@ it('uses an explicit relationship baseline and excludes removed or cross-scope a
   const timeline = projectCompanionAffect(binding, [event, ...recentTopics,
     { ...recentTopics[1]!, version: 2, deleted: true }], at + 10).timeline;
   const recap = companionConversationRecap(timeline, at + 10);
+  expect(companionAffectTopicDirectory(timeline)).toEqual({ count: 7, next_offset: 5,
+    topics: [{ topic: 'Fixture', count: 2 }, { topic: 'Expired', count: 1 },
+      ...Array.from({ length: 3 }, (_, index) => ({ topic: 'Topic ' + index, count: 1 }))] });
+  expect(companionAffectTopicDirectory(timeline, 5))
+    .toEqual({ count: 7, next_offset: null, topics: [{ topic: 'Topic 3', count: 1 }, { topic: 'Topic 4', count: 1 }] });
+  expect(companionAffectTopicDirectory([])).toEqual({ count: 0, next_offset: null, topics: [] });
+
   const page = (timezone: string, day: string, offset = 0) =>
     companionAffectTimelinePage(timeline, at + 10, timezone, day, day, offset);
   expect(page('UTC', '2026-12-01')).toMatchObject({ count: 7, next_offset: 5 });
