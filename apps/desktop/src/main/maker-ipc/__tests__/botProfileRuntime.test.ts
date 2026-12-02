@@ -73,6 +73,17 @@ describe('Bot Profile runtime prompt', () => {
     expect(context).toContain('Do not present terminal-only slash commands');
   });
 
+  it('keeps the entry name and an explicitly declared private character name separate', () => {
+    const base = buildBotProfileContextPrompt('Kitchen helper');
+    expect(buildBotProfileContextPrompt('Kitchen helper', 'I like tea.')).toBe(base);
+    expect(buildBotProfileContextPrompt('Kitchen helper', '角色名：阿茶\nCharacter name: Another')).toBe(base);
+    expect(buildBotProfileContextPrompt('Kitchen helper', '```md\n角色名：示例\n```')).toBe(base);
+    const context = buildBotProfileContextPrompt('Kitchen helper', '- 角色名：阿茶');
+    expect(context).toContain('Active Cindy Bot profile: Kitchen helper.');
+    expect(context).toContain('Your character name is "阿茶"');
+    expect(context).not.toContain('Your name is the active profile name');
+  });
+
   it('anchors one explicitly declared fictional pet in private profile context', () => {
     const base = buildBotProfileContextPrompt('Kitchen helper');
     expect(buildBotProfileContextPrompt('Kitchen helper', 'I like cats.')).toBe(base);

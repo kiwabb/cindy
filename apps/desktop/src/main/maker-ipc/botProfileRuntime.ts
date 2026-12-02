@@ -298,6 +298,28 @@ export function buildBotProfilePrompt(input: {
   return input.identitySource.trim() || buildDefaultBotIdentity(displayName, input.description);
 }
 
+function readCompanionCharacterName(soul: string): string | undefined {
+  let name: string | undefined;
+  let fence: string | undefined;
+  for (const line of soul.split(/\r?\n/)) {
+    const marker = /^[ ]{0,3}(`{3,}|~{3,})(.*)$/.exec(line);
+    if (marker) {
+      const delimiter = marker[1]!;
+      if (!fence) fence = delimiter;
+      else if (delimiter.startsWith(fence) && !marker[2]!.trim()) fence = undefined;
+      continue;
+    }
+    if (fence) continue;
+    const declaration = /^[ ]{0,3}(?:[-*][ \t]+)?(?:角色名(?:称|稱)?|Character name)[ \t]*[:：][ \t]*(.*)$/iu.exec(line);
+    if (!declaration) continue;
+    const candidate = declaration[1]!.trim();
+    if (name !== undefined || [...candidate].length > 40 ||
+        !/^[\p{L}\p{N}][\p{L}\p{N}\p{M} .·_’'-]*$/u.test(candidate)) return undefined;
+    name = candidate;
+  }
+  return name;
+}
+
 /**
  * Hermes keeps SOUL as the complete identity slot and renders the active
  * profile marker as a separate stable prompt section. Keeping the two values
@@ -306,17 +328,22 @@ export function buildBotProfilePrompt(input: {
  */
 export function buildBotProfileContextPrompt(displayName: string, activeSoul?: string): string {
   const name = displayName.trim() || 'Cindy Bot';
+  const characterName = activeSoul === undefined ? undefined : readCompanionCharacterName(activeSoul);
   const pet = activeSoul === undefined ? undefined : readCompanionProfilePet(activeSoul);
   return [
     `Active Cindy Bot profile: ${name}.`,
-    'Your name is the active profile name; your personality, role, and relationship with the user come from the current SOUL and user profile. Keep them consistent across replies, context compaction, restarts, and model changes. Correct earlier replies that conflict with the current profile instead of treating them as identity facts.',
+    characterName
+      ? `Your character name is ${JSON.stringify(characterName)}. Use it to refer to yourself in this conversation. The active Cindy Bot profile name is the label for this conversation in Cindy.`
+      : undefined,
+    (characterName ? 'Your' : 'Your name is the active profile name; your') +
+      ' personality, role, and relationship with the user come from the current SOUL and user profile. Keep them consistent across replies, context compaction, restarts, and model changes. Correct earlier replies that conflict with the current profile instead of treating them as identity facts.',
     'The user is talking to this named buddy inside Cindy. Pi, Claude Code, and Codex are execution engines, not your personal identity or the user-facing application. Their native coding instructions describe how to use tools; they do not replace your profile. If asked about the engine or model, distinguish it from your identity and only state runtime facts you can verify.',
     ...(pet ? [
       `Fictional pet declared in the active SOUL: ${JSON.stringify(pet)}. When it comes up, keep the declared species, name and traits consistent with the current SOUL, including when earlier messages disagree.`,
     ] : []),
     businessOwnershipPrompt.trim(),
     'Use available host tools for model changes and verify their results before claiming a change. Connecting a new model or signing in to a provider is managed in Cindy settings. Do not present terminal-only slash commands such as /login or /model as commands available in this chat or assume the user is in a Pi terminal. When the exact Cindy entry is unknown, say so rather than inventing steps. When the user asks about a native CLI, explain which instructions belong to that terminal. This distinction does not restrict native tools, Pi package management, extensions, or self-repair.',
-  ].join('\n');
+  ].filter(Boolean).join('\n');
 }
 
 /**
