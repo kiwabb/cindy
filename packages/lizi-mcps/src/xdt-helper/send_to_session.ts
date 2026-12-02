@@ -48,6 +48,8 @@ export type SendToSessionCallback = (params: {
     {
       targetDeviceId?: string;
       responsibilityRecorded?: false;
+      /** 另一台电脑不支持派发方通知（旧版本）：这次仍需请对方发回。 */
+      noAutoNotice?: true;
       targetSessionId: string;
       /** 'acp' only for collaboration-internal deliveries to a plugin-engine Worker. */
       agentKind: ControlWorkerEngine;
@@ -105,10 +107,15 @@ export type SendToRemoteSessionCallback = (params: {
       wakeKind: "resumed" | "already-active" | "queued";
       targetTitle: string | null;
       targetLastUserSendAt: string | null;
+      /** 另一台电脑不支持派发方通知（旧版本）：这次仍需请对方发回。 */
+      noAutoNotice?: true;
     },
     string
   >
 >;
+
+/** 对方电脑是旧版、不会自动通知时，回执里给调用方的一句兜底。 */
+export const NO_AUTO_NOTICE_NOTE = "对方电脑的版本不支持自动通知，这次仍需请对方用 send_to_session 发回。";
 
 /** `deviceId::sessionId` → 两段;不含设备前缀的本机 id 返回 null。 */
 export function parseQualifiedSessionId(
@@ -144,14 +151,14 @@ const describeSendToSession = (supportsRemote: boolean) => [
     "- 目标在另一台电脑:target_session_id 传 deviceId::sessionId(history 类目 list_sessions 用 device 参数查到的 id 就是这个形式),消息经远程控制通道发给那台电脑上的既有任务,对方显示来自本任务。要求对方电脑在线并已开启远程控制。",
   ] : []),
   "- 不传 target_session_id → create:新建任务并发送首条消息，可用 title 指定简短标题。本机 Agent / model / effort / Fast 缺省继承当前任务；device 指向另一台电脑时采用那台电脑的新任务默认。返回 wake_kind=created、target_session_id、project_path 与实际 working_dir；后续消息用返回的 id。",
-  "【结果通知】本机新建的任务，以及伙伴发给本机任务的请求：任务停下、出错，或有问题要问时，Cindy 宿主会自动通知发起的对话，不需要请对方回信，也不要定时去查。任务的提问会直接转给发起的伙伴，伙伴把用户的回答照常用本工具发回即可。另一台电脑上的任务暂时没有这个通知，需要结果时仍请对方用本工具发回。",
+  "【结果通知】新建的任务，以及伙伴发给已有任务的请求（本机或另一台电脑都一样）：任务停下、出错，或有问题要问时，Cindy 宿主会自动通知发起的对话，不需要请对方回信，也不要定时去查。任务的提问会直接转给发起的伙伴，伙伴把用户的回答照常用本工具发回即可。回执里带 notice_note 时以它为准。",
   "【项目】本机省略 project_path 时继承来源任务的项目。远程创建不继承来源电脑的路径；省略项目时按目标 working_dir 匹配已有项目，否则创建不绑项目的任务。list_projects(device) 查询目标电脑项目。来源本来不绑项目时：working_dir 在某个已登记且可见的项目里，就归到最近的那个项目（回执 project_note 会说明）；否则新任务也不绑项目。无法可靠确定来源归属时明确失败。也可显式复用 get_current_session_id.project_path；跨项目用 control/list_projects 选择已有项目。传 project_path:null 明确创建不绑项目的任务。临时目录、仓库子目录、worktree 都不会变成新项目。确需新增或恢复项目时，单独调用 create_project。",
   "",
   "【执行配置(仅 create 模式)】agent_kind 可选 claude-code / codex / pi；model 使用宿主模型目录返回的精确 id；effort / fast 按目标模型能力校验。只改 Agent 却留下不属于目标 Agent 的继承模型会返 INVALID_ARGS，不会自动挑列表第一项。跨 Agent/model 时模型来源交给 host 既有默认路由解析。本机完全不传这些字段时保持原有 dispatcher 继承行为；远程创建按目标电脑默认配置。jump 模式忽略这些字段，不修改既有 session。",
   "",
   "【provider_device_id(旧名 agent_device_id，仅 create 模式)】新任务的 Agent 使用哪台电脑的远程供应商：取 list_available_models 的 locations[].provider_device_id；\"local\" 或本机设备 id 表示本机。本机缺省继承当前任务的位置；远程创建缺省使用目标电脑本机供应商，local 也相对目标电脑。本机创建时位置与当前任务不同且没传 model 时沿用当前任务的模型 id，按那台电脑的供应商重新解析来源；那台没有这个模型、离线、未开启远程控制或分享不可用 → PROVIDER_ROUTE_UNAVAILABLE；格式不对，或当前任务是 SSH 任务 → INVALID_ARGS。失败时不创建任务、不自动换电脑，由调用方决定换哪一台重试。jump 模式忽略。",
   "",
-  "【远程新建】device 选择任务与文件所在电脑；先 list_machines、list_projects(device)、list_available_models(device)。旧版本不支持时不发出；DELIVERY_UNKNOWN / CREATED_NOT_DELIVERED 返回恢复用 target_session_id，先读该任务记录和队列，不能重复 create。不会建立 Worker、父子编排或自动回传；需要回信时用普通 send_to_session。",
+  "【远程新建】device 选择任务与文件所在电脑；先 list_machines、list_projects(device)、list_available_models(device)。旧版本不支持时不发出；DELIVERY_UNKNOWN / CREATED_NOT_DELIVERED 返回恢复用 target_session_id，先读该任务记录和队列，不能重复 create。不会建立 Worker 或父子编排；结果按上面【结果通知】由宿主通知。",
   "【working_dir(仅 create 模式)】可选执行目录，缺省为选中或继承的项目目录；不绑项目时分配独立的托管目录。可以指定已有仓库、子目录或临时 worktree；必须为存在的绝对目录。它不改变已指定或继承的项目归属，也不登记项目。不绑项目且 use_worktree=true 时必须显式指定 working_dir 作为 Git 仓库。jump 模式忽略。",
   "",
   "【use_worktree(仅 create 模式)】use_worktree=true 时,host 会先从**新 session 的 workingDir**(即 working_dir 覆盖后的目录;未覆盖时为选中或继承的项目目录)解析出 base git 仓库,为新 session 预建一个正规 session worktree(<baseRepo>/.cindy-worktrees/<自动名> + cindy/<自动名> 分支,UI 有徽标,session 关闭时自动 stash 未提交改动后回收),新 session 的 workingDir 即该 worktree 路径,返回里带 worktree_path，项目归属保持不变，包括不绑项目的任务。历史 xdt/<自动名> 分支仍可恢复与回收。适用:新 session 要改代码 / checkout 分支,不能污染当前工作树时(如 PR 修复跟进)。workingDir 不是 git 仓库 / git 未装 / worktree 创建失败 → 返 WORKTREE_UNAVAILABLE(不静默降级);调用方可视情况去掉该参数重试(新 session 将直接使用 working_dir 或默认执行目录)。jump 模式忽略此参数。",
@@ -347,6 +354,7 @@ export function registerSendToSessionTool(
           wake_kind: remote.wakeKind,
           target_title: remote.targetTitle,
           target_last_user_send_at: remote.targetLastUserSendAt,
+          ...(remote.noAutoNotice ? { notice_note: NO_AUTO_NOTICE_NOTE } : {}),
         });
       }
       const result = await deps.sendToSession({
@@ -381,6 +389,7 @@ export function registerSendToSessionTool(
         ...(result.targetDeviceId ? { target_device_id: result.targetDeviceId } : {}),
         agent_kind: result.agentKind,
         wake_kind: result.wakeKind,
+        ...(result.noAutoNotice ? { notice_note: NO_AUTO_NOTICE_NOTE } : {}),
         ...(result.responsibilityRecorded === false ? { responsibility_recorded: false, responsibility_note: "Task creation succeeded, but the responsibility record could not be saved. Do not recreate or resend this task; reconcile the responsibility with the host." } : {}),
         ...(result.wakeKind === "created"
           ? { note: createdNote(result.targetSessionId) }

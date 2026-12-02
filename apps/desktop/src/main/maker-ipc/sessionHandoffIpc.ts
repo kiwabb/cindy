@@ -25,6 +25,21 @@ import { validateRemoteTaskActionReceipt } from './remoteTaskActionReceipt.js';
  */
 const MAX_MESSAGE_CHARS = 200_000;
 
+/**
+ * 发送端带了 idempotencyKey 的投递（宿主发出的派发方通知）用这个前缀拼 clientId：同一来源电脑、同一个 key
+ * 只落一条，重试命中已落库或已排队的同 id 时按已送达返回（register.ts 的持久去重）。
+ */
+export const REMOTE_IDEMPOTENT_CLIENT_ID_PREFIX = 'remote-idempotent:';
+const IDEMPOTENCY_KEY = /^[A-Za-z0-9_-]{8,64}$/;
+const BOT_ID = /^[A-Za-z0-9_.:-]{1,128}$/;
+
+/** 远程派发方：另一台电脑上发来请求的对话（以及它所属的伙伴）。 */
+export interface RemoteDispatchNote {
+  taskId: string;
+  dispatcher: { deviceId: string; sessionId: string; botId?: string };
+  created: boolean;
+  clientId: string;
+}
 export interface SessionHandoffSendParams {
   autoReviewUserText: AgentRequestReceipt | string;
   clientId?: string;
@@ -61,6 +76,8 @@ export function createSessionHandoffHandler(deps: {
   refineTitle?(sessionId: string, subject: string, initialTitle: string): void;
   listProjects?(options: { includeHidden: boolean; offset: number; limit: number }): Promise<unknown>;
   validate?(controllerDeviceId: string, input: { receiptId: string; sessionId?: string; pluginId?: string; targetSessionId: string; message: string; release?: boolean; operation?: string }): Promise<boolean>;
+  /** 派发方通知：发送端请求「停下时通知回来」时，在投递前记下远程派发方（同步入队，先于这一轮的归类）。 */
+  noteDispatch?(note: RemoteDispatchNote): void;
 }) {
   // Claim before the first await. The sender receipt expires after one hour; retain
   // claims longer so transport replay cannot enqueue a second copy in that lifetime.
@@ -92,6 +109,12 @@ export function createSessionHandoffHandler(deps: {
       throwIpcError('INVALID_PARAMS', 'Invalid sender.sessionId');
     }
     const senderSessionTitle = sanitizeSourceName(sender.title);
+    // 派发方通知的可选字段：格式不对只当没带，不拒绝消息（它们不是权限依据）。
+    const idempotencyKey = typeof request.idempotencyKey === 'string' && IDEMPOTENCY_KEY.test(request.idempotencyKey)
+      ? request.idempotencyKey : undefined;
+    const wantsNotice = request.dispatcherNotice === 1 && !plugin;
+    const senderBotId = wantsNotice && typeof request.senderBotId === 'string' && BOT_ID.test(request.senderBotId)
+      ? request.senderBotId : undefined;
     const senderPluginName = plugin ? sanitizeSourceName(sender.name) : undefined;
     const actor = plugin ? { pluginId: senderPluginId! } : { sessionId: senderSessionId! };
     if (typeof request.taskActionReceipt !== 'string' || !deps.validate) {
@@ -127,9 +150,15 @@ export function createSessionHandoffHandler(deps: {
       }
       created = opened;
     }
+    const clientId = idempotencyKey ? `${REMOTE_IDEMPOTENT_CLIENT_ID_PREFIX}${controllerDeviceId}:${idempotencyKey}`
+      : `remote-task-action:${receiptId}`;
+    if (wantsNotice && deps.noteDispatch) {
+      deps.noteDispatch({ taskId: targetSessionId, created: !!created, clientId,
+        dispatcher: { deviceId: controllerDeviceId, sessionId: senderSessionId!, ...(senderBotId ? { botId: senderBotId } : {}) } });
+    }
     const result = await deps.send({
       autoReviewUserText: plugin ? body : { kind: 'agent-request', request: requestSource ?? { userText: null } },
-      clientId: `remote-task-action:${receiptId}`,
+      clientId,
       forceQueue: true,
       taskActionDeliveryGuard,
       targetSessionId,
@@ -186,6 +215,7 @@ export function registerSessionHandoffIpc(
       ...(deps.create ? { ordinaryCreateVersion: 1 } : {}),
       ...(deps.create && deps.refineTitle ? { ordinaryCreateAutoTitle: 1 } : {}),
       ...(deps.listProjects ? { projectCatalogVersion: 1 } : {}),
+      ...(deps.noteDispatch ? { dispatcherNoticeVersion: 1 } : {}),
     };
     if (request.action === 'list-projects') {
       if (!deps.listProjects) throwIpcError('UNSUPPORTED_CAPABILITY', 'Project catalog is unavailable');

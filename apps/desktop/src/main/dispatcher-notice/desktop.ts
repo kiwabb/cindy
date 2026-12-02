@@ -9,7 +9,7 @@
 import type { BrowserWindow } from 'electron';
 import { activeOwnerScopeKey, isAppSessionBoundaryPending, ownerScopedUserDataPath } from '../appSessionState.js';
 import { withCrossProcessLock } from '../device-link/crossProcessLock.js';
-import { getMobileNotifyGeneration, sendMobileSessionNotify } from '../device-link/index.js';
+import { getMobileNotifyGeneration, getSelfDeviceId, isDevicePresenceOnline, onDesktopPeerOnline, sendMobileSessionNotify } from '../device-link/index.js';
 import { runOutsideDeviceLinkInvokeContext } from '../device-link/invoke-context.js';
 import { runTaskActionRequest } from '../maker-ipc/taskActionAuthorization.js';
 import { getResolvedMainLocale } from '../i18n.desktop.js';
@@ -23,7 +23,7 @@ import type { AgentInputProjection } from '../../shared/agentInputQueue.js';
 import type { PersistedInputRow } from './classify.js';
 import { createDispatcherNoticeService, type ActivityTransition, type DispatcherNoticeService, type ProjectionFacts } from './service.js';
 import { createDispatcherNoticeStore } from './store.js';
-import { getDispatcherNoticeBridge, registerDispatcherNoticeHooks } from './hooks.js';
+import { getDispatcherNoticeBridge, getDispatcherNoticeRemoteSender, registerDispatcherNoticeHooks, type RemoteDispatchInput } from './hooks.js';
 import type { InteractionDecision, InteractionRequest } from '@cindy/maker-core';
 import { forwardedAnswerText } from './noticeText.js';
 
@@ -137,7 +137,8 @@ function createService(scope: string): DispatcherNoticeService {
     isActive: (taskId) => requireBridge().isActive(taskId),
     isResumeQueued: (taskId) => requireBridge().isResumeQueued(taskId),
     async targetState(target: DispatcherRef) {
-      if (target.deviceId !== LOCAL_DEVICE) return 'unsupported';
+      // 另一台电脑上的对话这里看不到状态：交给投递结果判断（对方拒收就提醒主人）。
+      if (target.deviceId !== LOCAL_DEVICE) return getDispatcherNoticeRemoteSender() ? 'available' : 'unsupported';
       const session = await db().queryOne<{ status: string }>('SELECT status FROM sessions WHERE id = ?', [target.sessionId]);
       if (session?.status !== 'active') return 'unavailable';
       const bot = await db().queryOne<{ status: string }>(`
@@ -158,6 +159,16 @@ function createService(scope: string): DispatcherNoticeService {
         return false;
       },
       withdraw: (target, clientId) => getDispatcherNoticeBridge()?.withdraw(target.sessionId, clientId),
+    },
+    remote: {
+      send: async (input) => {
+        const sender = getDispatcherNoticeRemoteSender();
+        if (!sender) return 'rejected';
+        assertCurrent();
+        return sender(input);
+      },
+      isOnline: (deviceId) => isDevicePresenceOnline(deviceId),
+      selfDeviceId: () => getSelfDeviceId(),
     },
     alertOwner({ taskId, title, body, eventId }) {
       try {
@@ -236,6 +247,13 @@ function taskMessage(senderTaskId: string, target: DispatcherRef): void {
   guard('message', service => service.noteTaskMessage(senderTaskId, target));
 }
 
+/** 同步入队（serial），保证先于这条消息落库后的归类。 */
+function remoteDispatch(input: RemoteDispatchInput): void {
+  guard('remote-dispatch', service => service.noteRemoteDispatch(input));
+}
+
+let peerOnlineUnsubscribe: (() => void) | null = null;
+
 /** 启动时调用一次：确保当前账号有实例并安排启动扫描。 */
 async function interceptQuestion(sessionId: string, request: InteractionRequest): Promise<InteractionDecision | null> {
   if (request.kind !== 'ask_user_question') return null;
@@ -255,6 +273,9 @@ async function interceptQuestion(sessionId: string, request: InteractionRequest)
 }
 
 export function initDispatcherNotice(): void {
-  registerDispatcherNoticeHooks({ onProjection, taskCreated, taskMessage, interceptQuestion });
+  registerDispatcherNoticeHooks({ onProjection, taskCreated, taskMessage, remoteDispatch, interceptQuestion });
+  // 另一台电脑上线：把发给它、还在待发区的通知立即补送。
+  peerOnlineUnsubscribe?.();
+  peerOnlineUnsubscribe = onDesktopPeerOnline(deviceId => guard('peer-online', service => service.onPeerOnline(deviceId)));
   guard('init', async () => undefined);
 }

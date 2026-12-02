@@ -76,7 +76,8 @@ export function createDispatcherNoticeStore(options: {
       await fs.mkdir(options.dir, { recursive: true });
       return options.lock(file + '.lock', async () => {
         const next = change((await readFile(file, taskId)) ?? emptyRecord(taskId));
-        if (next === null || (!next.relation && !next.chain && next.sent.length === 0)) {
+        if (next === null || (!next.relation && !next.chain && next.sent.length === 0
+          && !next.outbox?.length && !next.remoteInputs?.length)) {
           await fs.rm(file, { force: true });
           return next;
         }

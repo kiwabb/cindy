@@ -11,6 +11,7 @@ import { XdtHelperToolRegistry } from '../lizi_xdtHelperToolRegistry.js';
 import type { XdtHelperToolResult } from '../lizi_xdtHelperToolRegistry.js';
 import {
   createdNote,
+  NO_AUTO_NOTICE_NOTE,
   parseQualifiedSessionId,
   registerSendToSessionTool,
   type SendToRemoteSessionCallback,
@@ -607,6 +608,17 @@ describe('send_to_session → 另一台电脑上的任务', () => {
       ok: true, target_session_id: remoteId, target_device_id: 'mbp', agent_kind: 'codex',
       wake_kind: 'queued', target_title: 'remote task', target_last_user_send_at: null,
     });
+  });
+
+  // 2026-12-02 派发方通知第二期：对方电脑是旧版、不会自动通知时，回执带一句兜底，调用方据此请对方发回。
+  it('对方电脑不支持自动通知时回执带 notice_note, 支持时不带', async () => {
+    const old = remoteSetup({ result: { ok: true, agentKind: 'codex', wakeKind: 'queued', targetTitle: null,
+      targetLastUserSendAt: null, noAutoNotice: true } });
+    expect(parse(await old.registry.call('send_to_session', { target_session_id: remoteId, message: 'hi' })))
+      .toMatchObject({ ok: true, notice_note: NO_AUTO_NOTICE_NOTE });
+    const fresh = remoteSetup();
+    expect(parse(await fresh.registry.call('send_to_session', { target_session_id: remoteId, message: 'hi' })))
+      .not.toHaveProperty('notice_note');
   });
 
   it('投递错误如实透传, 区分没有发出与结果未知', async () => {
