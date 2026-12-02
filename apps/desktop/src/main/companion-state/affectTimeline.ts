@@ -87,9 +87,11 @@ export function projectCompanionAffect(scope: Scope, input: readonly AffectRevis
   const recent = events.filter(event => event.completedAt >= now - DAY);
   const last = events.at(-1);
   const closeness = relationship && (relationship.trust + relationship.intimacy) / 2;
+  const stage: 'getting-close' | 'warm' | 'bonded' | undefined =
+    closeness === undefined ? undefined : closeness < 45 ? 'getting-close' : closeness < 70 ? 'warm' : 'bonded';
   return {
     relationship,
-    stage: closeness === undefined ? undefined : closeness < 45 ? 'getting-close' : closeness < 70 ? 'warm' : 'bonded',
+    stage,
     affect: events.filter(event => event.completedAt >= now - 90 * DAY).slice(-10_000),
     timeline: events.slice(-20_000),
     recentSentiment: recent.at(-1)?.sentiment ?? 'neutral',
@@ -119,8 +121,8 @@ export function companionRelationshipSummary(scope: Scope, events: readonly Affe
   baseline: z.infer<typeof relationshipBaseline>) {
   const { through, ...dimensions } = baseline;
   const afterCheckpoint = events.filter(event => event.completedAt > through);
-  const { relationship, timeline } = projectCompanionAffect(scope, afterCheckpoint, now, dimensions);
-  return { status: 'available' as const, through, relationship, retainedEventCount: timeline.length };
+  const { relationship, stage, timeline } = projectCompanionAffect(scope, afterCheckpoint, now, dimensions);
+  return { status: 'available' as const, through, relationship, stage, retainedEventCount: timeline.length };
 }
 
 /** The caller must supply events from projectCompanionAffect for the current scope. */

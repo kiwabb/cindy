@@ -1409,6 +1409,7 @@ describe.skipIf(!piAvailable)('PiAgent integration (real pi binary + fake gatewa
         piCompanionCharacterTimezone: 'Asia/Shanghai',
         piCompanionOwnerTimezone: 'America/Los_Angeles',
         readPiCompanionMilestone: () => 7,
+        readPiCompanionRelationshipTone: async () => 'warm' as const,
         readPiCompanionLifeSlot: async () => {
           slotReads += 1;
           return available ? {
@@ -1474,6 +1475,7 @@ describe.skipIf(!piAvailable)('PiAgent integration (real pi binary + fake gatewa
           expect(ownerClock).toContain('"weekday"');
           expect(ownerClock).not.toContain('America/Los_Angeles');
           expect(system(body)).toMatch(/<companion_milestone>[\s\S]+?7 elapsed days/);
+          expect(system(body)).toContain('<companion_relationship_tone>');
           expect(system(body)).toContain('not a completed action');
           expect(system(body)).toContain('Illustration slot marker');
           expect(system(body)).not.toContain('<plan>');
@@ -1499,6 +1501,7 @@ describe.skipIf(!piAvailable)('PiAgent integration (real pi binary + fake gatewa
         expect(system(automation)).not.toContain('<companion_character_clock>');
         expect(system(automation)).not.toContain('<companion_owner_clock>');
         expect(system(automation)).not.toContain('<companion_milestone>');
+        expect(system(automation)).not.toContain('<companion_relationship_tone>');
         expect(slotReads).toBe(1);
         available = false;
         const next = await send('back to owner chat without trusted desktop receipt', 'user', false);
@@ -1507,6 +1510,7 @@ describe.skipIf(!piAvailable)('PiAgent integration (real pi binary + fake gatewa
         expect(JSON.stringify(next)).not.toContain('Illustration slot marker');
         expect(system(next)).not.toContain('<companion_owner_clock>');
         expect(system(next)).not.toContain('<companion_milestone>');
+        expect(system(next)).not.toContain('<companion_relationship_tone>');
       } finally {
         await handle?.close();
         rmSync(workingDir, { recursive: true, force: true });

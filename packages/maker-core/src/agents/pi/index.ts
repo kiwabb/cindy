@@ -8412,12 +8412,21 @@ export class PiAgent extends BaseAgent {
                     milestone = { promptHash: promptHash(), days };
                   }
                 }
-                const context: PiCompanionTurnContext = { companion, schedule, characterClock, ownerClock, milestone,
+                let relationshipTone: PiCompanionTurnContext['relationshipTone'];
+                const readTone = opts.readPiCompanionRelationshipTone;
+                if (localCompanionTurn && desktopOwnerInput && handle.supportsHostTurnContext && readTone) {
+                  const stage = await awaitPiCompanionContextIO(Promise.resolve().then(() => readTone(now)).catch(() => undefined), () => undefined);
+                  const remainingChars = availableChars - (characterClock ? clockSize : 0)
+                    - (ownerClock ? JSON.stringify(ownerClock.reading).length : 0)
+                    - (milestone ? String(milestone.days).length : 0);
+                  if (stage && stage.length <= remainingChars) relationshipTone = { promptHash: promptHash(), stage };
+                }
+                const context: PiCompanionTurnContext = { companion, schedule, characterClock, ownerClock, milestone, relationshipTone,
                   ...(memory ? { privateMemory: { promptHash: promptHash(), context: memory } } : {}) };
                 if (!managedPackageRoute.accepted) rejectIfCancelled(sendOpts, 'send');
                 await writeCompanionContext(companionIdentityModePath, context);
                 if (!managedPackageRoute.accepted && sendOpts?.signal?.aborted) {
-                  if (memory || characterClock || ownerClock || milestone) await writeCompanionContext(companionIdentityModePath, { companion: false });
+                  if (memory || characterClock || ownerClock || milestone || relationshipTone) await writeCompanionContext(companionIdentityModePath, { companion: false });
                   rejectIfCancelled(sendOpts, 'send');
                 }
               }

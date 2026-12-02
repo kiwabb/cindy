@@ -609,7 +609,8 @@ export function createDesktopPlanningTool(deps: {
         const events = await readPrivateAffectEvents(root, binding, assertScope);
         if (await readCanonical() !== botId) throw Error('COMPANION_PLANNING_SCOPE_CHANGED');
         assertToolTurn(); assertScope();
-        return { ...companionRelationshipSummary(binding, events, now, baseline),
+        const { stage: _stage, ...summary } = companionRelationshipSummary(binding, events, now, baseline);
+        return { ...summary,
           interpretation: '分数来自主人声明的基线和截止后仍保留的分析，仅作回顾，不能据此判断关系或当前感受。' };
       });
     }

@@ -1,10 +1,12 @@
+import { activeOwnerScopeKey, getActiveAppSession, isAppSessionBoundaryPending, ownerScopedUserDataPath } from '../appSessionState.js';
+import { companionRelationshipSummary, parseCompanionRelationshipBaseline } from '../companion-state/affectTimeline.js';
 import { declaredRelationshipAge } from '../companion-state/originalOutreach.js';
-import { hasCompanionConversationStyle, readCompanionCharacterName, readCompanionMilestoneStart, readCompanionOwnerClockTimezone, readCompanionProfileTimezone } from './companionCharacterName.js';
+import { hasCompanionConversationStyle, readCompanionCharacterName, readCompanionMilestoneStart, readCompanionOwnerClockTimezone, readCompanionProfileTimezone, readCompanionRelationshipToneBaseline } from './companionCharacterName.js';
 import { readCompanionProfilePet } from '../companion-media/profilePet.js';
 import { groupLaneUsesChatWorkspace } from '../../shared/botGroupChat.js';
 import type { CompanionLifeScheduleSlot } from './companionLifeSchedule.js';
 import { buildTeammateGuide as buildBotCapabilityContextPrompt } from './teammateGuide.js';
-import { and, desc, eq, inArray } from 'drizzle-orm';
+import { and, desc, eq, inArray, isNull } from 'drizzle-orm';
 import { buildBotMemoryScopeKey, resolveMemoryScopeKey } from '@cindy/maker-core';
 import { createHash, randomUUID } from 'node:crypto';
 import path from 'node:path';
@@ -1107,6 +1109,43 @@ export async function hydrateBotProfileRuntime(
       const age = declaredRelationshipAge(start, today);
       return age.status === 'available' && age.todayIsMilestone ? age.days : undefined;
     } : undefined;
+  }
+  opts.readPiCompanionRelationshipTone = undefined;
+  const toneDeclaration = readCompanionRelationshipToneBaseline(userContextSource);
+  if (piOwnerPrivateChat && row.role === 'canonical' && !opts.remoteHostId && toneDeclaration) {
+    const { dataOwnerId } = getActiveAppSession();
+    const owner = activeOwnerScopeKey();
+    const root = ownerScopedUserDataPath();
+    if (dataOwnerId) opts.readPiCompanionRelationshipTone = async now => {
+      const baseline = parseCompanionRelationshipBaseline(toneDeclaration, now);
+      if (!baseline) return undefined;
+      const [{ companionHomes }, { getSelfDeviceId }, { readPrivateAffectEvents }] = await Promise.all([
+        import('../companion-cloud/homes.js'), import('../device-link/index.js'), import('../companion-state/affectAnalysis.js'),
+      ]);
+      const assertOwner = () => {
+        const homes = companionHomes.snapshot();
+        const home = homes.actors.find(actor => actor.externalId === row.botId)?.homeDeviceId;
+        if (isAppSessionBoundaryPending() || activeOwnerScopeKey() !== owner || getDbClient().drizzle !== db
+          || homes.demotedBotIds.includes(row.botId) || (home ? home !== getSelfDeviceId() : homes.enabled))
+          throw Error('COMPANION_SCOPE_CHANGED');
+      };
+      const assertBinding = async () => {
+        assertOwner();
+        const [bound] = await db.select({ id: botProfiles.id }).from(botProfiles)
+          .innerJoin(botSessionLinks, eq(botSessionLinks.botId, botProfiles.id))
+          .where(and(eq(botProfiles.id, row.botId), eq(botProfiles.canonicalSessionId, opts.id!),
+            eq(botProfiles.currentVersion, row.profileVersion), eq(botProfiles.status, 'active'), isNull(botProfiles.hiddenAt),
+            eq(botSessionLinks.sessionId, opts.id!), eq(botSessionLinks.role, 'canonical'), isNull(botSessionLinks.archivedAt)))
+          .limit(1);
+        assertOwner();
+        if (!bound) throw Error('COMPANION_SCOPE_CHANGED');
+      };
+      await assertBinding();
+      const scope = { ownerId: dataOwnerId, botId: row.botId };
+      const events = await readPrivateAffectEvents(root, scope, assertOwner);
+      await assertBinding();
+      return companionRelationshipSummary(scope, events, now, baseline).stage;
+    };
   }
   const readLifeSchedule = folderPrompt?.readLifeSchedule;
   if (piOwnerPrivateChat && readLifeSchedule) {

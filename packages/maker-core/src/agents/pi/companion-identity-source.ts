@@ -37,6 +37,7 @@ export interface PiCompanionTurnContext {
   characterClock?: ReturnType<typeof samplePiCompanionCharacterClock>;
   ownerClock?: { promptHash: string; reading: Omit<NonNullable<ReturnType<typeof samplePiCompanionCharacterClock>>, 'timezone' | 'deepNight'> };
   milestone?: { promptHash: string; days: number };
+  relationshipTone?: { promptHash: string; stage: 'getting-close' | 'warm' | 'bonded' };
   schedule?: Awaited<ReturnType<NonNullable<StartSessionOptions['readPiCompanionLifeSlot']>>>;
   privateMemory?: { promptHash: string; context: HostTurnContext };
 }
@@ -74,7 +75,7 @@ export default function companionIdentity(pi: any) {
     });
   }
   pi.on('before_agent_start', (event: { prompt?: string; systemPrompt?: string }) => {
-    let state: { companion?: boolean; schedule?: unknown; characterClock?: { deepNight?: unknown }; ownerClock?: { promptHash?: string; reading?: unknown }; milestone?: { promptHash?: string; days?: number }; privateMemory?: any };
+    let state: { companion?: boolean; schedule?: unknown; characterClock?: { deepNight?: unknown }; ownerClock?: { promptHash?: string; reading?: unknown }; milestone?: { promptHash?: string; days?: number }; relationshipTone?: { promptHash?: string; stage?: string }; privateMemory?: any };
     try {
       state = JSON.parse(readFileSync(contextFile, 'utf8'));
     } catch {
@@ -104,8 +105,8 @@ export default function companionIdentity(pi: any) {
         + (state.characterClock.deepNight === true ? 'For the character’s late-night tone, keep casual replies brief and soft while still answering the user.\n' : '')
         + data + '\n</companion_character_clock>';
     }
-    if (state.privateMemory || state.ownerClock || state.milestone) {
-      const { privateMemory, ownerClock, milestone, ...remaining } = state;
+    if (state.privateMemory || state.ownerClock || state.milestone || state.relationshipTone) {
+      const { privateMemory, ownerClock, milestone, relationshipTone, ...remaining } = state;
       try {
         // Consume and clear before use. Tool rounds continue with Pi's active
         // prompt, and a new input cannot inherit these private snapshots.
@@ -124,6 +125,14 @@ export default function companionIdentity(pi: any) {
               + 'Today is a milestone based on the owner’s declared first chat date: ' + milestone.days + ' elapsed days. '
               + 'If it fits, acknowledge it warmly in this conversation. If it has already come up, respond to it without repeating an announcement. '
               + 'Do not call it a calendar anniversary or infer a relationship stage.\n</companion_milestone>';
+          }
+          if (relationshipTone?.promptHash === inputHash) {
+            const stage = relationshipTone.stage;
+            const tone = stage === 'getting-close' ? 'Be gently curious and keep the warmth light.'
+              : stage === 'warm' ? 'Speak with easy warmth and familiarity when it fits.'
+                : stage === 'bonded' ? 'Use relaxed warmth and comfortable shorthand grounded in shared history.' : '';
+            if (tone) systemPrompt += '\n\n<companion_relationship_tone>\n' + tone
+              + 'This only guides phrasing. Keep the established relationship and SOUL, never assume new intimacy, and respect the owner’s stated preferences.\n</companion_relationship_tone>';
           }
           if (privateMemory?.promptHash === inputHash) {
             systemPrompt = appendHostTurnContext(systemPrompt, privateMemory.context);

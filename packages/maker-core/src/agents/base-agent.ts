@@ -2131,6 +2131,8 @@ export interface StartSessionOptions {
   piCompanionOwnerTimezone?: string;
   /** Opt-in milestone projection for a local Pi owner turn, from the role's current calendar day. */
   readPiCompanionMilestone?: (today: string) => number | undefined;
+  /** Opt-in, owner-bound tone read; the underlying scores never leave Main. */
+  readPiCompanionRelationshipTone?: (now: number) => Promise<'getting-close' | 'warm' | 'bonded' | undefined>;
   /** Host-only current-slot reader for local Pi owner chat. Never accepts a renderer path. */
   readPiCompanionLifeSlot?: () => Promise<{
     date: string; timezone: string; start: string; end: string; activity: string; outfit?: string; location?: string;

@@ -60,6 +60,12 @@ export function readCompanionRelationshipBaseline(profile: string): string | und
     value => value.length > 0 && value.length <= 512)?.name;
 }
 
+export function readCompanionRelationshipToneBaseline(profile: string): string | undefined {
+  const setting = findNameDeclaration(profile.split(/(\r?\n)/), /^(?:对话关系语气|對話關係語氣|Use relationship tone)$/iu,
+    value => /^(?:开启|開啟|on)$/iu.test(value));
+  return setting ? readCompanionRelationshipBaseline(profile) : undefined;
+}
+
 export function readCompanionMilestoneStart(userContext: string): string | undefined {
   const setting = findNameDeclaration(userContext.split(/(\r?\n)/),
     /^(?:对话里程碑|對話里程碑|Share relationship milestones)$/iu,

@@ -516,7 +516,7 @@ it('uses the partner calendar across UTC midnight, year boundary and leap recurr
   expect(select('Asia/Shanghai')).toMatchObject({ kind: 'date', occurrences: [{ day: '2027-01-01' }] });
 });
 
-it('uses an explicit relationship baseline and excludes removed or cross-scope affect events', () => {
+it('uses an explicit relationship baseline and excludes removed or cross-scope affect events', async () => {
   const source = { sessionId: 'session', logicalTurnId: 'root', userMessageId: 'user', assistantMessageId: 'reply' };
   const event: CompanionAffectEvent = {
     ownerId: binding.ownerId, botId: binding.botId, id: companionAffectEventId(binding, source), completedAt: at, version: 1,
@@ -529,10 +529,19 @@ it('uses an explicit relationship baseline and excludes removed or cross-scope a
   expect(projected.relationship).toEqual({ temperature: 53, trust: 52.1, intimacy: 52.4, understanding: 51.8 });
   expect(projected.timeline).toHaveLength(1);
   const checkpoint = parseCompanionRelationshipBaseline(JSON.stringify({ ...baseline, through: at }), at)!;
+  const { readCompanionRelationshipToneBaseline } = await import('../../maker-ipc/companionCharacterName.js');
+  const declaration = '关系基线：' + JSON.stringify(checkpoint);
+  expect(readCompanionRelationshipToneBaseline(declaration)).toBeUndefined();
+  expect(readCompanionRelationshipToneBaseline(declaration + '\n对话关系语气：开启')).toBe(JSON.stringify(checkpoint));
+
   expect(parseCompanionRelationshipBaseline(undefined, at)).toBeUndefined();
   expect(parseCompanionRelationshipBaseline(JSON.stringify(checkpoint), at - 1)).toBeUndefined();
   expect(companionRelationshipSummary(binding, [event], at, checkpoint))
-    .toMatchObject({ relationship: baseline, retainedEventCount: 0 });
+    .toMatchObject({ relationship: baseline, stage: 'warm', retainedEventCount: 0 });
+  for (const [score, stage] of [[44, 'getting-close'], [45, 'warm'], [70, 'bonded']] as const) {
+    expect(companionRelationshipSummary(binding, [event], at, { ...checkpoint, trust: score, intimacy: score }).stage)
+      .toBe(stage);
+  }
   expect(companionRelationshipSummary(binding, [event, event], at, { ...checkpoint, through: at - 1 }))
     .toMatchObject({ relationship: projected.relationship, retainedEventCount: 1 });
   expect(companionRelationshipSummary(binding, [event, { ...event, version: 2, deleted: true }],
