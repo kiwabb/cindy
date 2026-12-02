@@ -71,7 +71,7 @@ type PlanningFile = z.infer<typeof file>;
 
 const hash = (value: unknown) => createHash('sha256').update(JSON.stringify(value)).digest('hex');
 
-function findDuplicate(items: Iterable<PrivatePlanningItem>, candidate: z.infer<typeof itemInput>, exclude?: string) {
+export function findDuplicatePlanningItem(items: Iterable<PrivatePlanningItem>, candidate: z.infer<typeof itemInput>, exclude?: string) {
   for (const entry of items) {
     if (entry.id === exclude) continue;
     if (entry.kind === 'date' && candidate.kind === 'date' && entry.date === candidate.date && entry.label === candidate.label) return entry;
@@ -95,14 +95,14 @@ function apply(state: PlanningFile, input: PrivatePlanningCommand, sourceId: str
     if (!allowed.includes(input.status)) throw Error('COMPANION_PLANNING_STATUS_INVALID');
     if (input.note !== undefined && (existing.kind !== 'bucket' || existing.status !== 'pending' || input.status !== 'done')) throw Error('COMPANION_PLANNING_INVALID_INPUT');
     const note = existing.kind === 'bucket' && input.note !== undefined ? appendCompletionNote(existing.note, input.note) : undefined;
-    if (input.status === 'pending' && findDuplicate(Object.values(state.items), existing, itemId))
+    if (input.status === 'pending' && findDuplicatePlanningItem(Object.values(state.items), existing, itemId))
       throw Error('COMPANION_PLANNING_DUPLICATE');
     state.items[itemId] = item.parse({ ...existing, ...(note !== undefined ? { note } : {}), status: input.status, updatedAt: now, sourceId,
       closedAt: input.status === 'pending' ? undefined : now });
     return itemId;
   }
   if (existing && existing.kind !== input.item.kind) throw Error('COMPANION_PLANNING_KIND_CHANGED');
-  const duplicate = findDuplicate(Object.values(state.items), input.item, existing?.id);
+  const duplicate = findDuplicatePlanningItem(Object.values(state.items), input.item, existing?.id);
   if (!existing && duplicate && duplicate.kind !== 'date') return duplicate.id;
   if (existing && duplicate) throw Error('COMPANION_PLANNING_DUPLICATE');
   const savedId = existing?.id ?? duplicate?.id ?? itemId;

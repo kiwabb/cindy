@@ -133,7 +133,7 @@ it('registers private owner planning, stages CRUD, and saves only on verified pr
     const beforeCapture = f.confirm.mock.calls.length;
     expect(await call({ ...proposal, expected_revision: 0 }))
       .toMatchObject({ ok: false, errorCode: 'COMPANION_PLANNING_INVALID_INPUT' });
-    expect(await call({ action: 'capture', command: { action: 'put', item: { kind: 'bucket', text: 'Outside capture' } } }))
+    expect(await call({ action: 'capture', command: { action: 'put', item: { kind: 'letter', text: 'Outside capture', occasion: 'freeform', content: 'Private text' } } }))
       .toMatchObject({ ok: false, errorCode: 'COMPANION_PLANNING_INVALID_INPUT' });
     expect(f.confirm).toHaveBeenCalledTimes(beforeCapture);
     const dateProposal = { action: 'capture', command: { action: 'put',
@@ -262,6 +262,27 @@ it('registers private owner planning, stages CRUD, and saves only on verified pr
     await reserve(11);
     expect((await call({ action: 'list', kind: 'date' })).result.items).toEqual([]);
     expect((await readDisk()).tombstones[date.id]).toBeDefined();
+    const sharedPlan = { kind: 'bucket', text: '一起去看雪', category: 'travel', note: '等冬天' };
+    const sharedProposal = { action: 'capture', command: { action: 'put', item: sharedPlan } };
+    f.confirm.mockResolvedValueOnce(false);
+    expect((await call(sharedProposal)).result).toMatchObject({ status: 'denied' });
+    expect((await call({ action: 'list', kind: 'bucket' })).result.items).toEqual([]);
+    const shared = (await call(sharedProposal)).result;
+    expect(shared).toMatchObject({ status: 'staged' });
+    expect((await call({ action: 'list', kind: 'bucket' })).result.items).toEqual([]);
+    finish('completed');
+    await waitRevision(7);
+    await waitReceipt(shared.operationId, 'saved');
+
+    await reserve(12);
+    const sharedItem = (await call({ action: 'list', kind: 'bucket' })).result.items[0];
+    expect(sharedItem).toMatchObject({ ...sharedPlan, status: 'pending' });
+    expect((await call({ action: 'list', kind: 'wish' })).result.items).toEqual([]);
+    const confirmCountBeforeDuplicate = f.confirm.mock.calls.length;
+    expect((await call({ ...sharedProposal, command: { action: 'put', item: { ...sharedPlan, category: 'general' } } })).result)
+      .toMatchObject({ status: 'already_recorded', id: sharedItem.id });
+    expect(f.confirm).toHaveBeenCalledTimes(confirmCountBeforeDuplicate);
+    expect((await call({ action: 'list', kind: 'bucket' })).result.items[0].category).toBe('travel');
     f.canonical = false;
     expect(await call({ action: 'list' })).toMatchObject({ ok: false, errorCode: 'CAPABILITY_NOT_AVAILABLE' });
   } finally {

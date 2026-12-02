@@ -26,7 +26,7 @@ import { readPrivateAffectEvents } from './affectAnalysis.js';
 import { projectCompanionAffect, recentAffect, affectTopic, affectTrend } from './affectTimeline.js';
 import { parsePlanningPatch, expandPlanningPatch, parsePlanningByName, resolvePlanningByName } from './planningPatch.js';
 import { elapsedCalendarDays, nextCompanionMilestone, upcomingPersonalDates } from './originalOutreach.js';
-import { createPlanningReceiptStore, createPrivatePlanning, parsePrivatePlanningCommand, readPrivatePlanningSnapshot } from './privatePlanning.js';
+import { createPlanningReceiptStore, createPrivatePlanning, findDuplicatePlanningItem, parsePrivatePlanningCommand, readPrivatePlanningSnapshot } from './privatePlanning.js';
 
 const log = createLogger('companion-planning');
 
@@ -331,7 +331,7 @@ export function createDesktopPlanningTool(deps: {
       ? parsePrivatePlanningCommand(input.command)
       : undefined;
     const capturedItem = capture && command?.action === 'put' && command.id === undefined
-      && (command.item.kind === 'wish' || command.item.kind === 'date') ? command.item : undefined;
+      && command.item.kind !== 'letter' ? command.item : undefined;
     if (conversationalWrite && Object.entries(input).some(([key, value]) =>
       value !== undefined && key !== 'action' && key !== 'command')) throw Error('COMPANION_PLANNING_INVALID_INPUT');
     if (capture && !capturedItem) throw Error('COMPANION_PLANNING_INVALID_INPUT');
@@ -562,9 +562,7 @@ export function createDesktopPlanningTool(deps: {
     if (capturedItem) {
       // A conversational proposal can create a record. An existing record,
       // including a date with a different recurrence, needs an explicit edit.
-      const duplicate = preview.items.find(item => capturedItem.kind === 'date'
-        ? item.kind === 'date' && item.label === capturedItem.label && item.date === capturedItem.date
-        : item.kind === 'wish' && item.status === 'pending' && item.text === capturedItem.text);
+      const duplicate = findDuplicatePlanningItem(preview.items, capturedItem);
       if (duplicate) return { status: 'already_recorded', id: duplicate.id, revision: preview.revision };
     }
     const namedResult = named ? resolvePlanningByName(named, preview.items) : undefined;
