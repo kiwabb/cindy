@@ -1,3 +1,4 @@
+import { z } from 'zod';
 import { createHash } from 'node:crypto';
 import { assertId, assertTime, type Scope } from './types.js';
 import { localClock } from './planning.js';
@@ -95,6 +96,31 @@ export function projectCompanionAffect(scope: Scope, input: readonly AffectRevis
     hasUnfinished: recent.some(event => event.sentiment === 'negative' && event.intensity > .6),
     lastActivityAt: last && last.completedAt >= now - 7 * DAY ? last.completedAt : undefined,
   };
+}
+
+const relationshipScore = z.number().min(0).max(100);
+const relationshipBaseline = z.strictObject({
+  through: z.number().int().nonnegative().max(Number.MAX_SAFE_INTEGER),
+  temperature: relationshipScore, trust: relationshipScore,
+  intimacy: relationshipScore, understanding: relationshipScore,
+});
+
+export function parseCompanionRelationshipBaseline(declaration: string | undefined, now: number) {
+  if (!declaration || declaration.length > 512) return undefined;
+  try {
+    const parsed = relationshipBaseline.safeParse(JSON.parse(declaration));
+    if (parsed.success && parsed.data.through <= now) return parsed.data;
+  } catch { /* Invalid declarations do not establish a baseline. */ }
+  return undefined;
+}
+
+/** Scores only the retained revisions after the owner's explicit checkpoint. */
+export function companionRelationshipSummary(scope: Scope, events: readonly AffectRevision[], now: number,
+  baseline: z.infer<typeof relationshipBaseline>) {
+  const { through, ...dimensions } = baseline;
+  const afterCheckpoint = events.filter(event => event.completedAt > through);
+  const { relationship, timeline } = projectCompanionAffect(scope, afterCheckpoint, now, dimensions);
+  return { status: 'available' as const, through, relationship, retainedEventCount: timeline.length };
 }
 
 /** The caller must supply events from projectCompanionAffect for the current scope. */

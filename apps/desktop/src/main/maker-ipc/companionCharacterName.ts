@@ -55,6 +55,11 @@ export function readCompanionOwnerClockTimezone(userContext: string): string | u
   return undefined;
 }
 
+export function readCompanionRelationshipBaseline(profile: string): string | undefined {
+  return findNameDeclaration(profile.split(/(\r?\n)/), /^(?:关系基线|關係基線|Relationship baseline)$/iu,
+    value => value.length > 0 && value.length <= 512)?.name;
+}
+
 export function readCompanionMilestoneStart(userContext: string): string | undefined {
   const setting = findNameDeclaration(userContext.split(/(\r?\n)/),
     /^(?:对话里程碑|對話里程碑|Share relationship milestones)$/iu,

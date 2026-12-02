@@ -10,7 +10,7 @@ import { promisify } from 'node:util';
 import { describe, expect, it, vi } from 'vitest';
 import { createPrivatePlanning } from '../privatePlanning.js';
 import { selectOriginalOutreach, upcomingPersonalDates } from '../originalOutreach.js';
-import { companionAffectEventId, companionConversationRecap, recentCompanionThread, summarizeCompanionAffect, earliestRetainedDeepEmotion, projectCompanionAffect, type CompanionAffectEvent } from '../affectTimeline.js';
+import { companionAffectEventId, companionConversationRecap, recentCompanionThread, summarizeCompanionAffect, earliestRetainedDeepEmotion, parseCompanionRelationshipBaseline, companionRelationshipSummary, projectCompanionAffect, type CompanionAffectEvent } from '../affectTimeline.js';
 import { bindCompanionStateTurns, finishCompanionStateTurn, withCompanionStateTurn } from '../nativeTurns.js';
 import type { Binding, CompletedTurn } from '../types.js';
 import { createScopedStateFile } from '../store.js';
@@ -528,6 +528,16 @@ it('uses an explicit relationship baseline and excludes removed or cross-scope a
   const projected = projectCompanionAffect(binding, [event, event], at, baseline);
   expect(projected.relationship).toEqual({ temperature: 53, trust: 52.1, intimacy: 52.4, understanding: 51.8 });
   expect(projected.timeline).toHaveLength(1);
+  const checkpoint = parseCompanionRelationshipBaseline(JSON.stringify({ ...baseline, through: at }), at)!;
+  expect(parseCompanionRelationshipBaseline(undefined, at)).toBeUndefined();
+  expect(parseCompanionRelationshipBaseline(JSON.stringify(checkpoint), at - 1)).toBeUndefined();
+  expect(companionRelationshipSummary(binding, [event], at, checkpoint))
+    .toMatchObject({ relationship: baseline, retainedEventCount: 0 });
+  expect(companionRelationshipSummary(binding, [event, event], at, { ...checkpoint, through: at - 1 }))
+    .toMatchObject({ relationship: projected.relationship, retainedEventCount: 1 });
+  expect(companionRelationshipSummary(binding, [event, { ...event, version: 2, deleted: true }],
+    at, { ...checkpoint, through: at - 1 })).toMatchObject({ relationship: baseline, retainedEventCount: 0 });
+
   const more = (ordinal: number, topic: string, completedAt: number): CompanionAffectEvent => {
     const turnSource = { ...source, logicalTurnId: 'recap-' + ordinal };
     return { ...event, source: turnSource, id: companionAffectEventId(binding, turnSource),

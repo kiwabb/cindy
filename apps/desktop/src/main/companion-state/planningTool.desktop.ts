@@ -11,7 +11,7 @@ import { companionHomes } from '../companion-cloud/homes.js';
 import { getSelfDeviceId } from '../device-link/index.js';
 import { getDbClient } from '../localDb/client/current.js';
 import { botProfiles, botProfileVersions, botSessionLinks, sessions } from '../localDb/schema.js';
-import { readCompanionCharacterName, readCompanionFirstChatDate, readCompanionProfileTimezone, readCompanionLetterAddressee } from '../maker-ipc/companionCharacterName.js';
+import { readCompanionCharacterName, readCompanionFirstChatDate, readCompanionRelationshipBaseline, readCompanionProfileTimezone, readCompanionLetterAddressee } from '../maker-ipc/companionCharacterName.js';
 import { withBotProfileLocks } from '../maker-ipc/botProfileLock.js';
 import { localCompanionBindingId } from '../maker-ipc/companionStateAssembly.js';
 import { createLogger } from '../logger.js';
@@ -23,7 +23,7 @@ import { appendCompletionNote, bucketStatistics, filterPlanningList, type Bucket
 import { localClock } from './planning.js';
 import { prepareLetterBrief, letterIndex, type LetterOccasion } from './letterBrief.js';
 import { readPrivateAffectEvents } from './affectAnalysis.js';
-import { projectCompanionAffect, recentAffect, affectTopic, affectTrend, companionConversationRecap, recentCompanionThread, summarizeCompanionAffect, earliestRetainedDeepEmotion } from './affectTimeline.js';
+import { projectCompanionAffect, recentAffect, affectTopic, affectTrend, companionConversationRecap, recentCompanionThread, summarizeCompanionAffect, earliestRetainedDeepEmotion, parseCompanionRelationshipBaseline, companionRelationshipSummary } from './affectTimeline.js';
 import { parsePlanningPatch, expandPlanningPatch, parsePlanningByName, resolvePlanningByName } from './planningPatch.js';
 import { declaredRelationshipAge, elapsedCalendarDays, nextCompanionMilestone, upcomingPersonalDates } from './originalOutreach.js';
 import { createPlanningReceiptStore, createPrivatePlanning, findDuplicatePlanningItem, parsePrivatePlanningCommand, readPrivatePlanningSnapshot } from './privatePlanning.js';
@@ -137,7 +137,7 @@ export function createDesktopPlanningTool(deps: {
   confirm(sessionId: string, tool: string, input: unknown): Promise<boolean>;
 }) {
   return async (context: LiziMcpSessionContext, input: {
-    action: 'history_open' | 'history_recall' | 'local_clocks' | 'life_today' | 'life_now' | 'photo_open' | 'photo_recap' | 'list' | 'stats' | 'upcoming' | 'elapsed' | 'milestone_next' | 'relationship_age' | 'letter_prepare' | 'letter_get' | 'letter_export' | 'affect_recent' | 'conversation_recap' | 'conversation_gap' | 'open_thread' | 'affect_summary' | 'deep_emotion_milestone' | 'affect_topic' | 'affect_trend' | 'bucket_overview' | 'capture' | 'fulfill_wish' | 'forget_date' | 'complete_bucket' | 'drop_bucket' | 'write'; kind?: 'wish' | 'date' | 'bucket' | 'letter'; offset?: number; category?: BucketCategory; status?: PlanningListStatus; urgency?: WishUrgency; days?: number; timezone?: string; date_id?: string; letter_id?: string; occasion?: LetterOccasion; topic?: string;
+    action: 'history_open' | 'history_recall' | 'local_clocks' | 'life_today' | 'life_now' | 'photo_open' | 'photo_recap' | 'list' | 'stats' | 'upcoming' | 'elapsed' | 'milestone_next' | 'relationship_age' | 'relationship_summary' | 'letter_prepare' | 'letter_get' | 'letter_export' | 'affect_recent' | 'conversation_recap' | 'conversation_gap' | 'open_thread' | 'affect_summary' | 'deep_emotion_milestone' | 'affect_topic' | 'affect_trend' | 'bucket_overview' | 'capture' | 'fulfill_wish' | 'forget_date' | 'complete_bucket' | 'drop_bucket' | 'write'; kind?: 'wish' | 'date' | 'bucket' | 'letter'; offset?: number; category?: BucketCategory; status?: PlanningListStatus; urgency?: WishUrgency; days?: number; timezone?: string; date_id?: string; letter_id?: string; occasion?: LetterOccasion; topic?: string;
     history_query?: string;
     history_message_id?: string;
     history_scope?: 'current' | 'previous';
@@ -593,6 +593,24 @@ export function createDesktopPlanningTool(deps: {
           projectCompanionAffect(binding, events, now).timeline,
           { elapsedDays, firstChatDate: readCompanionFirstChatDate(readPlanningUserContext(profile)) },
           readLetterNames(profile)) };
+      });
+    }
+    if (input.action === 'relationship_summary') {
+      if (Object.entries(input).some(([key, value]) => value !== undefined && key !== 'action'))
+        throw Error('COMPANION_PLANNING_INVALID_INPUT');
+      return withBotProfileLocks([botId], async () => {
+        if (await readCanonical() !== botId) throw Error('COMPANION_PLANNING_SCOPE_CHANGED');
+        const profile = await readPlanningProfile(db, botId, sessionId);
+        assertToolTurn(); assertScope();
+        const now = Date.now();
+        const baseline = parseCompanionRelationshipBaseline(
+          readCompanionRelationshipBaseline(readPlanningUserContext(profile)), now);
+        if (!baseline) return { status: 'unavailable' };
+        const events = await readPrivateAffectEvents(root, binding, assertScope);
+        if (await readCanonical() !== botId) throw Error('COMPANION_PLANNING_SCOPE_CHANGED');
+        assertToolTurn(); assertScope();
+        return { ...companionRelationshipSummary(binding, events, now, baseline),
+          interpretation: '分数来自主人声明的基线和截止后仍保留的分析，仅作回顾，不能据此判断关系或当前感受。' };
       });
     }
     if (input.action === 'relationship_age') {
