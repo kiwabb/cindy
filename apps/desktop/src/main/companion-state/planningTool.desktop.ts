@@ -121,7 +121,7 @@ export function createDesktopPlanningTool(deps: {
   confirm(sessionId: string, tool: string, input: unknown): Promise<boolean>;
 }) {
   return async (context: LiziMcpSessionContext, input: {
-    action: 'history_open' | 'history_recall' | 'life_today' | 'life_now' | 'photo_open' | 'photo_recap' | 'list' | 'stats' | 'upcoming' | 'elapsed' | 'milestone_next' | 'letter_prepare' | 'letter_get' | 'letter_export' | 'affect_recent' | 'affect_topic' | 'affect_trend' | 'bucket_overview' | 'capture' | 'fulfill_wish' | 'forget_date' | 'write'; kind?: 'wish' | 'date' | 'bucket' | 'letter'; offset?: number; category?: BucketCategory; status?: PlanningListStatus; urgency?: WishUrgency; days?: number; timezone?: string; date_id?: string; letter_id?: string; occasion?: LetterOccasion; topic?: string;
+    action: 'history_open' | 'history_recall' | 'life_today' | 'life_now' | 'photo_open' | 'photo_recap' | 'list' | 'stats' | 'upcoming' | 'elapsed' | 'milestone_next' | 'letter_prepare' | 'letter_get' | 'letter_export' | 'affect_recent' | 'affect_topic' | 'affect_trend' | 'bucket_overview' | 'capture' | 'fulfill_wish' | 'forget_date' | 'complete_bucket' | 'write'; kind?: 'wish' | 'date' | 'bucket' | 'letter'; offset?: number; category?: BucketCategory; status?: PlanningListStatus; urgency?: WishUrgency; days?: number; timezone?: string; date_id?: string; letter_id?: string; occasion?: LetterOccasion; topic?: string;
     history_query?: string;
     history_message_id?: string;
     history_scope?: 'current' | 'previous';
@@ -319,10 +319,14 @@ export function createDesktopPlanningTool(deps: {
     if (input.topic !== undefined && input.action !== 'affect_topic') throw Error('COMPANION_PLANNING_INVALID_INPUT');
 
     const capture = input.action === 'capture';
-    const fulfillWish = input.action === 'fulfill_wish';
+    const completion = input.action === 'fulfill_wish'
+      ? { kind: 'wish', status: 'fulfilled', already: 'already_fulfilled' } as const
+      : input.action === 'complete_bucket'
+        ? { kind: 'bucket', status: 'done', already: 'already_done' } as const
+        : undefined;
     const forgetDate = input.action === 'forget_date';
-    const conversationalWrite = capture || fulfillWish || forgetDate;
-    const named = (input.action === 'write' || fulfillWish || forgetDate) && typeof input.command === 'object' && input.command !== null
+    const conversationalWrite = capture || completion !== undefined || forgetDate;
+    const named = (input.action === 'write' || completion || forgetDate) && typeof input.command === 'object' && input.command !== null
       && 'action' in input.command && input.command.action === 'by_name' ? parsePlanningByName(input.command) : undefined;
     if (named && input.kind !== undefined) throw Error('COMPANION_PLANNING_INVALID_INPUT');
     const patch = input.action === 'write' && typeof input.command === 'object' && input.command !== null
@@ -335,9 +339,10 @@ export function createDesktopPlanningTool(deps: {
     if (conversationalWrite && Object.entries(input).some(([key, value]) =>
       value !== undefined && key !== 'action' && key !== 'command')) throw Error('COMPANION_PLANNING_INVALID_INPUT');
     if (capture && !capturedItem) throw Error('COMPANION_PLANNING_INVALID_INPUT');
-    if (fulfillWish && !(named
-      ? named.operation === 'status' && named.kind === 'wish' && named.status === 'fulfilled'
-      : command?.action === 'status' && command.status === 'fulfilled' && command.note === undefined)) {
+    if (completion && !(named
+      ? named.operation === 'status' && named.kind === completion.kind && named.status === completion.status
+      : command?.action === 'status' && command.status === completion.status
+        && (completion.kind === 'bucket' || command.note === undefined))) {
       throw Error('COMPANION_PLANNING_INVALID_INPUT');
     }
     if (forgetDate && !(named
@@ -570,11 +575,11 @@ export function createDesktopPlanningTool(deps: {
     const existing = commandId ? preview.items.find(item => item.id === commandId) : undefined;
     if (commandId && !existing) throw Error('COMPANION_PLANNING_ITEM_MISSING');
     if (forgetDate && existing?.kind !== 'date') throw Error('COMPANION_PLANNING_INVALID_INPUT');
-    if (fulfillWish) {
-      if (existing?.kind !== 'wish' || existing.status === 'dismissed')
-        throw Error('COMPANION_PLANNING_INVALID_INPUT');
-      if (existing.status === 'fulfilled')
-        return { status: 'already_fulfilled', id: existing.id, revision: preview.revision };
+    if (completion) {
+      if (existing?.kind !== completion.kind) throw Error('COMPANION_PLANNING_INVALID_INPUT');
+      if (existing.status === completion.status)
+        return { status: completion.already, id: existing.id, revision: preview.revision };
+      if (existing.status !== 'pending') throw Error('COMPANION_PLANNING_INVALID_INPUT');
     }
     const resolvedCommand = patch && existing ? expandPlanningPatch(patch, existing) : namedResult?.command ?? command;
     if (!resolvedCommand) throw Error('COMPANION_PLANNING_INVALID_INPUT');

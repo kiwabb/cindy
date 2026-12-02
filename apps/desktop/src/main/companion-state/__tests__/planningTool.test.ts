@@ -283,6 +283,35 @@ it('registers private owner planning, stages CRUD, and saves only on verified pr
       .toMatchObject({ status: 'already_recorded', id: sharedItem.id });
     expect(f.confirm).toHaveBeenCalledTimes(confirmCountBeforeDuplicate);
     expect((await call({ action: 'list', kind: 'bucket' })).result.items[0].category).toBe('travel');
+    const finishShared = { action: 'complete_bucket', command: {
+      action: 'by_name', operation: 'status', kind: 'bucket', name: sharedItem.text,
+      status: 'done', note: '看到了第一场雪',
+    } };
+    const confirmCountBeforeInvalidCompletion = f.confirm.mock.calls.length;
+    expect(await call({ ...finishShared, command: { ...finishShared.command, status: 'dropped' } }))
+      .toMatchObject({ ok: false, errorCode: 'COMPANION_PLANNING_INVALID_INPUT' });
+    expect(f.confirm).toHaveBeenCalledTimes(confirmCountBeforeInvalidCompletion);
+    f.confirm.mockResolvedValueOnce(false);
+    expect((await call(finishShared)).result).toMatchObject({ status: 'denied' });
+    const finished = (await call(finishShared)).result;
+    expect(finished).toMatchObject({ status: 'staged' });
+    expect(f.confirm).toHaveBeenLastCalledWith('session', 'companion_planning', {
+      command: { action: 'status', id: sharedItem.id, status: 'done', note: '看到了第一场雪' }, target: sharedItem.text,
+    });
+    expect((await call({ action: 'list', kind: 'bucket' })).result.items[0].status).toBe('pending');
+    finish('completed');
+    await waitRevision(8);
+    await waitReceipt(finished.operationId, 'saved');
+
+    await reserve(13);
+    const done = (await call({ action: 'list', kind: 'bucket' })).result.items[0];
+    expect(done).toMatchObject({ id: sharedItem.id, status: 'done' });
+    expect(done.note).toContain(sharedPlan.note);
+    expect(done.note).toContain('看到了第一场雪');
+    const confirmCountBeforeRepeatedCompletion = f.confirm.mock.calls.length;
+    expect((await call(finishShared)).result).toMatchObject({ status: 'already_done', id: sharedItem.id });
+    expect(f.confirm).toHaveBeenCalledTimes(confirmCountBeforeRepeatedCompletion);
+    expect((await call({ action: 'list', kind: 'bucket' })).result.items[0].note).toBe(done.note);
     f.canonical = false;
     expect(await call({ action: 'list' })).toMatchObject({ ok: false, errorCode: 'CAPABILITY_NOT_AVAILABLE' });
   } finally {
