@@ -1,7 +1,7 @@
 const characterLabels = /^(?:角色名(?:称|稱)?|Character name)$/iu;
 const addresseeLabels = /^(?:收信人|收件人|Addressee|User name)$/iu;
 
-function findNameDeclaration(lines: string[], labels: RegExp): { index: number; prefix: string; name: string } | null | undefined {
+function findNameDeclaration(lines: string[], labels: RegExp, validate = isCharacterName): { index: number; prefix: string; name: string } | null | undefined {
   let found: { index: number; prefix: string; name: string } | undefined;
   let fence: string | undefined;
   for (let index = 0; index < lines.length; index += 2) {
@@ -17,7 +17,7 @@ function findNameDeclaration(lines: string[], labels: RegExp): { index: number; 
     const declaration = /^([ ]{0,3}(?:[-*][ \t]+)?([^ \t:：][^:：]*)[:：][ \t]*)(.*)$/u.exec(line);
     if (!declaration || !labels.test(declaration[2]!.trim())) continue;
     const name = declaration[3]!.trim();
-    if (found || !isCharacterName(name)) return null;
+    if (found || !validate(name)) return null;
     found = { index, prefix: declaration[1]!, name };
   }
   return found;
@@ -33,6 +33,12 @@ export function readCompanionCharacterName(soul: string): string | undefined {
 
 export function readCompanionLetterAddressee(userContext: string): string | undefined {
   return findNameDeclaration(userContext.split(/(\r?\n)/), addresseeLabels)?.name;
+}
+
+/** An explicit profile setting, independent of a generated daily plan. */
+export function readCompanionCharacterTimezone(soul: string): string | undefined {
+  return findNameDeclaration(soul.split(/(\r?\n)/), /^(?:时区|時區|Timezone|Time zone)$/iu,
+    value => /^(?:UTC|[a-z][a-z_+-]*(?:\/[a-z0-9_+-]+)+)$/iu.test(value) && value.length <= 80)?.name;
 }
 
 /** Preserve the surrounding Markdown, including examples inside fenced blocks. */

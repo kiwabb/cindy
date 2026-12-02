@@ -11,7 +11,7 @@ import { companionHomes } from '../companion-cloud/homes.js';
 import { getSelfDeviceId } from '../device-link/index.js';
 import { getDbClient } from '../localDb/client/current.js';
 import { botProfiles, botProfileVersions, botSessionLinks, sessions } from '../localDb/schema.js';
-import { readCompanionCharacterName, readCompanionLetterAddressee } from '../maker-ipc/companionCharacterName.js';
+import { readCompanionCharacterName, readCompanionCharacterTimezone, readCompanionLetterAddressee } from '../maker-ipc/companionCharacterName.js';
 import { withBotProfileLocks } from '../maker-ipc/botProfileLock.js';
 import { localCompanionBindingId } from '../maker-ipc/companionStateAssembly.js';
 import { createLogger } from '../logger.js';
@@ -64,7 +64,7 @@ async function readCanonicalPlanningBot(db: ReturnType<typeof getDbClient>, sess
   return row?.botId;
 }
 
-async function readLetterNames(db: ReturnType<typeof getDbClient>, botId: string, sessionId: string) {
+async function readPlanningProfile(db: ReturnType<typeof getDbClient>, botId: string, sessionId: string) {
   const [profile] = await db.drizzle.select({
     displayName: botProfiles.displayName,
     identitySource: botProfileVersions.identitySource,
@@ -75,6 +75,10 @@ async function readLetterNames(db: ReturnType<typeof getDbClient>, botId: string
       eq(botProfileVersions.version, botSessionLinks.profileVersion)))
     .where(and(eq(botSessionLinks.botId, botId), eq(botSessionLinks.sessionId, sessionId),
       eq(botSessionLinks.role, 'canonical'), isNull(botSessionLinks.archivedAt))).limit(1);
+  return profile;
+}
+
+function readLetterNames(profile: Awaited<ReturnType<typeof readPlanningProfile>>) {
   if (!profile) return {};
   const senderName = readCompanionCharacterName(profile.identitySource) ?? profile.displayName.trim();
   let recipientName: string | undefined;
@@ -83,6 +87,22 @@ async function readLetterNames(db: ReturnType<typeof getDbClient>, botId: string
     if (typeof config?.userContextSource === 'string') recipientName = readCompanionLetterAddressee(config.userContextSource);
   } catch { /* An unreadable profile cannot supply a recipient name. */ }
   return { ...(senderName ? { senderName } : {}), ...(recipientName ? { recipientName } : {}) };
+}
+
+function companionCalendarDay(now: number, requested: string | undefined, soul: string) {
+  if (requested !== undefined) {
+    try {
+      return { timezone: requested, today: localClock(now, requested).day, timezoneSource: 'requested' };
+    } catch { throw Error('COMPANION_PLANNING_INVALID_INPUT'); }
+  }
+  const character = readCompanionCharacterTimezone(soul);
+  if (character) {
+    try {
+      return { timezone: character, today: localClock(now, character).day, timezoneSource: 'character' };
+    } catch { /* An invalid stored time zone does not prevent calendar queries. */ }
+  }
+  const timezone = Intl.DateTimeFormat().resolvedOptions().timeZone;
+  return { timezone, today: localClock(now, timezone).day, timezoneSource: 'system' };
 }
 
 export async function isDesktopPlanningToolAvailable(context: LiziMcpSessionContext): Promise<boolean> {
@@ -436,10 +456,9 @@ export function createDesktopPlanningTool(deps: {
       return withBotProfileLocks([botId], async () => {
         if (await readCanonical() !== botId) throw Error('COMPANION_PLANNING_SCOPE_CHANGED');
         const now = Date.now();
-        const timezone = input.timezone ?? Intl.DateTimeFormat().resolvedOptions().timeZone;
-        let today: string;
-        try { today = localClock(now, timezone).day; }
-        catch { throw Error('COMPANION_PLANNING_INVALID_INPUT'); }
+        const profile = await readPlanningProfile(db, botId, sessionId);
+        assertToolTurn(); assertScope();
+        const calendar = companionCalendarDay(now, input.timezone, profile?.identitySource ?? '');
         const events = await readPrivateAffectEvents(root, binding, assertScope);
         assertToolTurn(); assertScope();
         let elapsedDays: number | undefined;
@@ -448,13 +467,12 @@ export function createDesktopPlanningTool(deps: {
           assertToolTurn(); assertScope();
           const date = snapshot.items.find(item => item.id === input.date_id && item.kind === 'date');
           if (!date || date.kind !== 'date') throw Error('COMPANION_PLANNING_ITEM_MISSING');
-          elapsedDays = elapsedCalendarDays(date.date, today).days;
+          elapsedDays = elapsedCalendarDays(date.date, calendar.today).days;
         }
-        const names = await readLetterNames(db, botId, sessionId);
         if (await readCanonical() !== botId) throw Error('COMPANION_PLANNING_SCOPE_CHANGED');
         assertToolTurn(); assertScope();
-        return { timezone, ...prepareLetterBrief(input.occasion!, today, now,
-          projectCompanionAffect(binding, events, now).timeline, elapsedDays, names) };
+        return { ...calendar, ...prepareLetterBrief(input.occasion!, calendar.today, now,
+          projectCompanionAffect(binding, events, now).timeline, elapsedDays, readLetterNames(profile)) };
       });
     }
     if (input.action === 'elapsed' || input.action === 'milestone_next') {
@@ -469,13 +487,12 @@ export function createDesktopPlanningTool(deps: {
         assertToolTurn(); assertScope();
         const date = result.items.find(item => item.id === input.date_id && item.kind === 'date');
         if (!date || date.kind !== 'date') throw Error('COMPANION_PLANNING_ITEM_MISSING');
-        const timezone = input.timezone ?? Intl.DateTimeFormat().resolvedOptions().timeZone;
-        let today: string;
-        try { today = localClock(Date.now(), timezone).day; }
-        catch { throw Error('COMPANION_PLANNING_INVALID_INPUT'); }
-        return { revision: result.revision, id: date.id, label: date.label, date: date.date, timezone, today,
-          ...(input.action === 'milestone_next' ? nextCompanionMilestone(date.date, today)
-            : elapsedCalendarDays(date.date, today)) };
+        const profile = input.timezone === undefined ? await readPlanningProfile(db, botId, sessionId) : undefined;
+        assertToolTurn(); assertScope();
+        const calendar = companionCalendarDay(Date.now(), input.timezone, profile?.identitySource ?? '');
+        return { revision: result.revision, id: date.id, label: date.label, date: date.date, ...calendar,
+          ...(input.action === 'milestone_next' ? nextCompanionMilestone(date.date, calendar.today)
+            : elapsedCalendarDays(date.date, calendar.today)) };
       });
     }
     if (input.action === 'upcoming') {
@@ -485,13 +502,12 @@ export function createDesktopPlanningTool(deps: {
         if (await readCanonical() !== botId) throw Error('COMPANION_PLANNING_SCOPE_CHANGED');
         const result = await store.read();
         assertToolTurn(); assertScope();
-        const timezone = input.timezone ?? Intl.DateTimeFormat().resolvedOptions().timeZone;
-        let today: string;
-        try { today = localClock(Date.now(), timezone).day; }
-        catch { throw Error('COMPANION_PLANNING_INVALID_INPUT'); }
-        const occurrences = upcomingPersonalDates(result.items, today, input.days ?? 7);
+        const profile = input.timezone === undefined ? await readPlanningProfile(db, botId, sessionId) : undefined;
+        assertToolTurn(); assertScope();
+        const calendar = companionCalendarDay(Date.now(), input.timezone, profile?.identitySource ?? '');
+        const occurrences = upcomingPersonalDates(result.items, calendar.today, input.days ?? 7);
         const offset = input.offset ?? 0;
-        return { revision: result.revision, timezone, today, items: occurrences.slice(offset, offset + 5), next_offset: offset + 5 < occurrences.length ? offset + 5 : null };
+        return { revision: result.revision, ...calendar, items: occurrences.slice(offset, offset + 5), next_offset: offset + 5 < occurrences.length ? offset + 5 : null };
       });
     }
     if (input.action === 'stats') {

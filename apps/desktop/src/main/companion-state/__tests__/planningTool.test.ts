@@ -9,13 +9,13 @@ import { finishCompanionStateTurn, withCompanionStateTurn } from '../nativeTurns
 
 const f = vi.hoisted(() => {
   const fixture = { root: '', db: {} as unknown, canonical: true, epoch: 1, generation: 0,
-    letterProfile: true, durable: true, durableLookups: 0, confirm: vi.fn(async () => true) };
+    letterProfile: true, characterTimezone: 'Asia/Shanghai', durable: true, durableLookups: 0, confirm: vi.fn(async () => true) };
   const select = (fields: Record<string, unknown>) => {
     const chain = { from: () => chain, innerJoin: () => chain, where: () => chain,
       limit: async () => {
         if (!fixture.canonical) return [];
         if ('identitySource' in fields) return fixture.letterProfile ? [{
-          displayName: '入口', identitySource: '角色名：落款名\nDo not return this line.',
+          displayName: '入口', identitySource: `角色名：落款名\n时区：${fixture.characterTimezone}\nDo not return this line.`,
           capabilitiesJson: JSON.stringify({ userContextSource: '收信人：收信名\nDo not return this line.' }),
         }] : [];
         return [{ botId: 'bot', id: 'session' }];
@@ -97,6 +97,25 @@ it('registers private owner planning, stages CRUD, and saves only on verified pr
       weekday: expect.any(String), writingRules: expect.arrayContaining([expect.stringContaining('落款')]),
     });
     expect(brief.elapsedDays).toBeUndefined();
+    const clock = vi.spyOn(Date, 'now').mockReturnValue(Date.parse('2026-12-01T18:00:00Z'));
+    try {
+      expect((await call({ action: 'upcoming' })).result).toMatchObject({
+        timezone: 'Asia/Shanghai', timezoneSource: 'character', today: '2026-12-02', items: [],
+      });
+      expect((await call({ action: 'upcoming', timezone: 'America/Los_Angeles' })).result).toMatchObject({
+        timezone: 'America/Los_Angeles', timezoneSource: 'requested', today: '2026-12-01',
+      });
+      expect((await call({ action: 'letter_prepare', occasion: 'freeform' })).result).toMatchObject({
+        timezoneSource: 'character', today: '2026-12-02', weekday: 'Wednesday',
+      });
+      f.characterTimezone = 'Not/A_Zone';
+      expect((await call({ action: 'upcoming' })).result).toMatchObject({ timezoneSource: 'system' });
+      expect(await call({ action: 'upcoming', timezone: 'Not/A_Zone' }))
+        .toMatchObject({ ok: false, errorCode: 'COMPANION_PLANNING_INVALID_INPUT' });
+    } finally {
+      clock.mockRestore();
+    }
+
     expect(JSON.stringify(brief)).not.toContain('Do not return this line.');
     expect(await call({ ...briefInput, history_query: 'irrelevant' }))
       .toMatchObject({ ok: false, errorCode: 'COMPANION_PLANNING_INVALID_INPUT' });
