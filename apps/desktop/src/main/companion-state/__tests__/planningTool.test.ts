@@ -312,6 +312,40 @@ it('registers private owner planning, stages CRUD, and saves only on verified pr
     expect((await call(finishShared)).result).toMatchObject({ status: 'already_done', id: sharedItem.id });
     expect(f.confirm).toHaveBeenCalledTimes(confirmCountBeforeRepeatedCompletion);
     expect((await call({ action: 'list', kind: 'bucket' })).result.items[0].note).toBe(done.note);
+    const drop = (id: string) => ({ action: 'drop_bucket', command: { action: 'status', id, status: 'dropped' } });
+    const beforeClosedDrop = f.confirm.mock.calls.length;
+    expect(await call(drop(done.id))).toMatchObject({ ok: false, errorCode: 'COMPANION_PLANNING_INVALID_INPUT' });
+    expect(f.confirm).toHaveBeenCalledTimes(beforeClosedDrop);
+
+    const abandonedPlan = { ...sharedPlan, text: '一起坐火车看海' };
+    expect((await call({ action: 'capture', command: { action: 'put', item: abandonedPlan } })).result.status).toBe('staged');
+    finish('completed');
+    await waitRevision(9);
+
+    await reserve(14);
+    const pending = (await call({ action: 'list', kind: 'bucket', status: 'pending' })).result.items[0];
+    const dropByName = { action: 'drop_bucket', command: {
+      action: 'by_name', operation: 'status', kind: 'bucket', name: pending.text, status: 'dropped',
+    } };
+    f.confirm.mockResolvedValueOnce(false);
+    expect((await call(dropByName)).result).toMatchObject({ status: 'denied' });
+    const dropped = (await call(dropByName)).result;
+    expect(dropped).toMatchObject({ status: 'staged' });
+    expect(f.confirm).toHaveBeenLastCalledWith('session', 'companion_planning', {
+      command: drop(pending.id).command, target: pending.text,
+    });
+    expect((await call({ action: 'list', kind: 'bucket', status: 'pending' })).result.items).toHaveLength(1);
+    finish('completed');
+    await waitRevision(10);
+    await waitReceipt(dropped.operationId, 'saved');
+
+    await reserve(15);
+    expect((await call({ action: 'list', kind: 'bucket', status: 'pending' })).result.items).toEqual([]);
+    expect((await call({ action: 'list', kind: 'bucket', status: 'dropped' })).result.items)
+      .toMatchObject([{ ...abandonedPlan, id: pending.id, status: 'dropped' }]);
+    const beforeRepeatedDrop = f.confirm.mock.calls.length;
+    expect((await call(drop(pending.id))).result).toMatchObject({ status: 'already_dropped', id: pending.id });
+    expect(f.confirm).toHaveBeenCalledTimes(beforeRepeatedDrop);
     f.canonical = false;
     expect(await call({ action: 'list' })).toMatchObject({ ok: false, errorCode: 'CAPABILITY_NOT_AVAILABLE' });
   } finally {
