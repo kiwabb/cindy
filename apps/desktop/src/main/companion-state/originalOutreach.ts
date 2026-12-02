@@ -159,3 +159,12 @@ export function selectOriginalOutreach(input: {
     * (input.lastActivityAt === undefined || input.now - input.lastActivityAt > 12 * HOUR ? 1.5 : 1);
   return input.roll <= probability ? { kind: 'random', probability } : null;
 }
+
+const MEMORY_MILESTONES = [50, 100, 200, 500, 1000] as const;
+
+/** HerAndHim's count thresholds applied to the currently retained private facts. */
+export function companionMemoryMilestoneProgress(count: number) {
+  const reached = MEMORY_MILESTONES.filter(threshold => threshold <= count);
+  const next = MEMORY_MILESTONES.find(threshold => threshold > count) ?? null;
+  return { count, reached, next, remaining: next === null ? null : next - count };
+}

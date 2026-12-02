@@ -94,3 +94,12 @@ it('shows unknown rather than invented moods for empty trend days', async()=>{
   expect(trend).toHaveLength(14);
   expect(trend.every(day => day.count === 0 && day.sentiment === null && day.intensity === null)).toBe(true);
 });
+
+it('reports progress against the original retained memory thresholds', async () => {
+  const { companionMemoryMilestoneProgress } = await import('../originalOutreach.js');
+  expect(companionMemoryMilestoneProgress(0)).toEqual({ count: 0, reached: [], next: 50, remaining: 50 });
+  expect(companionMemoryMilestoneProgress(49)).toMatchObject({ reached: [], next: 50, remaining: 1 });
+  expect(companionMemoryMilestoneProgress(50)).toEqual({ count: 50, reached: [50], next: 100, remaining: 50 });
+  expect(companionMemoryMilestoneProgress(500)).toMatchObject({ reached: [50, 100, 200, 500], next: 1000 });
+  expect(companionMemoryMilestoneProgress(1000)).toMatchObject({ reached: [50, 100, 200, 500, 1000], next: null, remaining: null });
+});
