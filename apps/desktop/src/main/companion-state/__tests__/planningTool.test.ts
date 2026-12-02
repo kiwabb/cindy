@@ -129,7 +129,20 @@ it('registers private owner planning, stages CRUD, and saves only on verified pr
     expect(f.confirm).not.toHaveBeenCalled();
     f.confirm.mockResolvedValueOnce(false);
     expect((await call({ action: 'write', expected_revision: 0, command: { action: 'put', item } })).result.status).toBe('denied');
-    const approved = (await call({ action: 'write', expected_revision: 0, command: { action: 'put', item } })).result;
+    const proposal = { action: 'capture', command: { action: 'put', item } };
+    const beforeCapture = f.confirm.mock.calls.length;
+    expect(await call({ ...proposal, expected_revision: 0 }))
+      .toMatchObject({ ok: false, errorCode: 'COMPANION_PLANNING_INVALID_INPUT' });
+    expect(await call({ action: 'capture', command: { action: 'put', item: { kind: 'bucket', text: 'Outside capture' } } }))
+      .toMatchObject({ ok: false, errorCode: 'COMPANION_PLANNING_INVALID_INPUT' });
+    expect(f.confirm).toHaveBeenCalledTimes(beforeCapture);
+    const dateProposal = { action: 'capture', command: { action: 'put',
+      item: { kind: 'date', label: 'Fixture interview', date: '2026-12-14', yearly: false } } };
+    f.confirm.mockResolvedValueOnce(false);
+    expect((await call(dateProposal)).result).toMatchObject({ status: 'denied' });
+    expect(f.confirm).toHaveBeenLastCalledWith('session', 'companion_planning',
+      expect.objectContaining({ command: dateProposal.command }));
+    const approved = (await call(proposal)).result;
     expect(approved).toMatchObject({ status: 'staged', operationId: expect.any(String) });
     await waitReceipt(approved.operationId, 'pending');
     expect((await call({ action: 'list' })).result.items).toEqual([]);
@@ -141,6 +154,11 @@ it('registers private owner planning, stages CRUD, and saves only on verified pr
 
     await reserve(2);
     const created = (await call({ action: 'list', kind: 'wish' })).result.items[0];
+    const beforeDuplicate = f.confirm.mock.calls.length;
+    expect((await call(proposal)).result).toMatchObject({ status: 'already_recorded', id: created.id });
+    expect(f.confirm).toHaveBeenCalledTimes(beforeDuplicate);
+    expect(await call({ ...proposal, command: { action: 'put', id: created.id, item } }))
+      .toMatchObject({ ok: false, errorCode: 'COMPANION_PLANNING_INVALID_INPUT' });
     expect(created).toMatchObject(item);
     expect(created.sourceId).toBeUndefined();
     expect((await call({ action: 'write', expected_revision: 1,

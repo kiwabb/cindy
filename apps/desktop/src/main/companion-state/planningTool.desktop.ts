@@ -121,7 +121,7 @@ export function createDesktopPlanningTool(deps: {
   confirm(sessionId: string, tool: string, input: unknown): Promise<boolean>;
 }) {
   return async (context: LiziMcpSessionContext, input: {
-    action: 'history_open' | 'history_recall' | 'life_today' | 'life_now' | 'photo_open' | 'photo_recap' | 'list' | 'stats' | 'upcoming' | 'elapsed' | 'milestone_next' | 'letter_prepare' | 'letter_get' | 'letter_export' | 'affect_recent' | 'affect_topic' | 'affect_trend' | 'bucket_overview' | 'write'; kind?: 'wish' | 'date' | 'bucket' | 'letter'; offset?: number; category?: BucketCategory; status?: PlanningListStatus; urgency?: WishUrgency; days?: number; timezone?: string; date_id?: string; letter_id?: string; occasion?: LetterOccasion; topic?: string;
+    action: 'history_open' | 'history_recall' | 'life_today' | 'life_now' | 'photo_open' | 'photo_recap' | 'list' | 'stats' | 'upcoming' | 'elapsed' | 'milestone_next' | 'letter_prepare' | 'letter_get' | 'letter_export' | 'affect_recent' | 'affect_topic' | 'affect_trend' | 'bucket_overview' | 'capture' | 'write'; kind?: 'wish' | 'date' | 'bucket' | 'letter'; offset?: number; category?: BucketCategory; status?: PlanningListStatus; urgency?: WishUrgency; days?: number; timezone?: string; date_id?: string; letter_id?: string; occasion?: LetterOccasion; topic?: string;
     history_query?: string;
     history_message_id?: string;
     history_scope?: 'current' | 'previous';
@@ -323,11 +323,17 @@ export function createDesktopPlanningTool(deps: {
     if (named && input.kind !== undefined) throw Error('COMPANION_PLANNING_INVALID_INPUT');
     const patch = input.action === 'write' && typeof input.command === 'object' && input.command !== null
       && 'action' in input.command && input.command.action === 'patch' ? parsePlanningPatch(input.command) : undefined;
-    const command = input.action === 'write' && !patch && !named ? parsePrivatePlanningCommand(input.command) : undefined;
+    const capture = input.action === 'capture';
+    const command = (input.action === 'write' || capture) && !patch && !named
+      ? parsePrivatePlanningCommand(input.command)
+      : undefined;
+    const capturedItem = capture && command?.action === 'put' && command.id === undefined
+      && (command.item.kind === 'wish' || command.item.kind === 'date') ? command.item : undefined;
+    if (capture && (!capturedItem || Object.entries(input).some(([key, value]) =>
+      value !== undefined && key !== 'action' && key !== 'command'))) throw Error('COMPANION_PLANNING_INVALID_INPUT');
     if ((patch && (patch.item.kind === 'letter') !== (input.kind === 'letter'))
       || (command?.action === 'put' && (command.item.kind === 'letter') !== (input.kind === 'letter'))
       || (command?.action === 'status' && input.kind === 'letter')) throw Error('COMPANION_PLANNING_INVALID_INPUT');
-    const expectedRevision = input.expected_revision;
     const namespace = input.kind === 'letter' ? 'letters' : 'planning';
     const adapters = createDesktopCompanionAdapters(binding, { assertCurrent: assertScope });
     let approved: string | undefined;
@@ -534,12 +540,21 @@ export function createDesktopPlanningTool(deps: {
       });
     }
 
-    if (input.letter_id !== undefined || input.occasion !== undefined || input.date_id !== undefined || (!command && !patch && !named) || expectedRevision === undefined || (input.kind !== undefined && input.kind !== 'letter') || input.offset !== undefined || input.category !== undefined || input.status !== undefined || input.urgency !== undefined || input.days !== undefined || input.timezone !== undefined)
+    if (input.letter_id !== undefined || input.occasion !== undefined || input.date_id !== undefined || (!command && !patch && !named) || (!capture && input.expected_revision === undefined) || (input.kind !== undefined && input.kind !== 'letter') || input.offset !== undefined || input.category !== undefined || input.status !== undefined || input.urgency !== undefined || input.days !== undefined || input.timezone !== undefined)
       throw Error('COMPANION_PLANNING_INVALID_INPUT');
     ownerTurn.assertCanStage();
     const preview = await store.read();
     assertToolTurn(); assertScope();
+    const expectedRevision = capture ? preview.revision : input.expected_revision!;
     if (preview.revision !== expectedRevision) throw Error('COMPANION_CAS_CONFLICT');
+    if (capturedItem) {
+      // A conversational proposal can create a record. An existing record,
+      // including a date with a different recurrence, needs an explicit edit.
+      const duplicate = preview.items.find(item => capturedItem.kind === 'date'
+        ? item.kind === 'date' && item.label === capturedItem.label && item.date === capturedItem.date
+        : item.kind === 'wish' && item.status === 'pending' && item.text === capturedItem.text);
+      if (duplicate) return { status: 'already_recorded', id: duplicate.id, revision: preview.revision };
+    }
     const namedResult = named ? resolvePlanningByName(named, preview.items) : undefined;
     const commandId = patch?.id ?? command?.id ?? namedResult?.item.id;
     const existing = commandId ? preview.items.find(item => item.id === commandId) : undefined;
