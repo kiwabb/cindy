@@ -169,6 +169,8 @@ it('registers private owner planning, stages CRUD, and saves only on verified pr
     await reserve(3);
     expect((await call({ action: 'list' })).result.items).toMatchObject([{ id: created.id, text: 'Fixture corrected' }]);
     const fulfill = { action: 'fulfill_wish', command: { action: 'status', id: created.id, status: 'fulfilled' } };
+    expect(await call({ action: 'forget_date', command: { action: 'delete', id: created.id } }))
+      .toMatchObject({ ok: false, errorCode: 'COMPANION_PLANNING_INVALID_INPUT' });
     const confirmCount = f.confirm.mock.calls.length;
     expect(await call({ ...fulfill, command: { ...fulfill.command, status: 'dismissed' } }))
       .toMatchObject({ ok: false, errorCode: 'COMPANION_PLANNING_INVALID_INPUT' });
@@ -235,6 +237,31 @@ it('registers private owner planning, stages CRUD, and saves only on verified pr
 
     await reserve(9);
     expect((await call({ action: 'list' })).result).toMatchObject({ revision: 4, items: [] });
+    const savedDate = (await call(dateProposal)).result;
+    expect(savedDate).toMatchObject({ status: 'staged' });
+    finish('completed');
+    await waitRevision(5);
+
+    await reserve(10);
+    const date = (await call({ action: 'list', kind: 'date' })).result.items[0];
+    const forget = { action: 'forget_date', command: { action: 'by_name', operation: 'delete', kind: 'date', name: date.label } };
+    f.confirm.mockResolvedValueOnce(false);
+    expect((await call(forget)).result).toMatchObject({ status: 'denied' });
+    expect((await call({ action: 'list', kind: 'date' })).result.items).toMatchObject([{ id: date.id }]);
+    const removed = (await call(forget)).result;
+    expect(removed).toMatchObject({ status: 'staged' });
+    expect(f.confirm).toHaveBeenLastCalledWith('session', 'companion_planning', {
+      command: { action: 'delete', id: date.id },
+      target: 'Fixture interview（2026-12-14，仅此一次）',
+    });
+    expect((await call({ action: 'list', kind: 'date' })).result.items).toMatchObject([{ id: date.id }]);
+    finish('completed');
+    await waitRevision(6);
+    await waitReceipt(removed.operationId, 'saved');
+
+    await reserve(11);
+    expect((await call({ action: 'list', kind: 'date' })).result.items).toEqual([]);
+    expect((await readDisk()).tombstones[date.id]).toBeDefined();
     f.canonical = false;
     expect(await call({ action: 'list' })).toMatchObject({ ok: false, errorCode: 'CAPABILITY_NOT_AVAILABLE' });
   } finally {

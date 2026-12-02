@@ -121,7 +121,7 @@ export function createDesktopPlanningTool(deps: {
   confirm(sessionId: string, tool: string, input: unknown): Promise<boolean>;
 }) {
   return async (context: LiziMcpSessionContext, input: {
-    action: 'history_open' | 'history_recall' | 'life_today' | 'life_now' | 'photo_open' | 'photo_recap' | 'list' | 'stats' | 'upcoming' | 'elapsed' | 'milestone_next' | 'letter_prepare' | 'letter_get' | 'letter_export' | 'affect_recent' | 'affect_topic' | 'affect_trend' | 'bucket_overview' | 'capture' | 'fulfill_wish' | 'write'; kind?: 'wish' | 'date' | 'bucket' | 'letter'; offset?: number; category?: BucketCategory; status?: PlanningListStatus; urgency?: WishUrgency; days?: number; timezone?: string; date_id?: string; letter_id?: string; occasion?: LetterOccasion; topic?: string;
+    action: 'history_open' | 'history_recall' | 'life_today' | 'life_now' | 'photo_open' | 'photo_recap' | 'list' | 'stats' | 'upcoming' | 'elapsed' | 'milestone_next' | 'letter_prepare' | 'letter_get' | 'letter_export' | 'affect_recent' | 'affect_topic' | 'affect_trend' | 'bucket_overview' | 'capture' | 'fulfill_wish' | 'forget_date' | 'write'; kind?: 'wish' | 'date' | 'bucket' | 'letter'; offset?: number; category?: BucketCategory; status?: PlanningListStatus; urgency?: WishUrgency; days?: number; timezone?: string; date_id?: string; letter_id?: string; occasion?: LetterOccasion; topic?: string;
     history_query?: string;
     history_message_id?: string;
     history_scope?: 'current' | 'previous';
@@ -320,8 +320,9 @@ export function createDesktopPlanningTool(deps: {
 
     const capture = input.action === 'capture';
     const fulfillWish = input.action === 'fulfill_wish';
-    const conversationalWrite = capture || fulfillWish;
-    const named = (input.action === 'write' || fulfillWish) && typeof input.command === 'object' && input.command !== null
+    const forgetDate = input.action === 'forget_date';
+    const conversationalWrite = capture || fulfillWish || forgetDate;
+    const named = (input.action === 'write' || fulfillWish || forgetDate) && typeof input.command === 'object' && input.command !== null
       && 'action' in input.command && input.command.action === 'by_name' ? parsePlanningByName(input.command) : undefined;
     if (named && input.kind !== undefined) throw Error('COMPANION_PLANNING_INVALID_INPUT');
     const patch = input.action === 'write' && typeof input.command === 'object' && input.command !== null
@@ -339,6 +340,9 @@ export function createDesktopPlanningTool(deps: {
       : command?.action === 'status' && command.status === 'fulfilled' && command.note === undefined)) {
       throw Error('COMPANION_PLANNING_INVALID_INPUT');
     }
+    if (forgetDate && !(named
+      ? named.operation === 'delete' && named.kind === 'date'
+      : command?.action === 'delete')) throw Error('COMPANION_PLANNING_INVALID_INPUT');
     if ((patch && (patch.item.kind === 'letter') !== (input.kind === 'letter'))
       || (command?.action === 'put' && (command.item.kind === 'letter') !== (input.kind === 'letter'))
       || (command?.action === 'status' && input.kind === 'letter')) throw Error('COMPANION_PLANNING_INVALID_INPUT');
@@ -567,6 +571,7 @@ export function createDesktopPlanningTool(deps: {
     const commandId = patch?.id ?? command?.id ?? namedResult?.item.id;
     const existing = commandId ? preview.items.find(item => item.id === commandId) : undefined;
     if (commandId && !existing) throw Error('COMPANION_PLANNING_ITEM_MISSING');
+    if (forgetDate && existing?.kind !== 'date') throw Error('COMPANION_PLANNING_INVALID_INPUT');
     if (fulfillWish) {
       if (existing?.kind !== 'wish' || existing.status === 'dismissed')
         throw Error('COMPANION_PLANNING_INVALID_INPUT');
@@ -579,7 +584,9 @@ export function createDesktopPlanningTool(deps: {
       if (existing?.kind !== 'bucket' || existing.status !== 'pending' || resolvedCommand.status !== 'done') throw Error('COMPANION_PLANNING_INVALID_INPUT');
       appendCompletionNote(existing.note, resolvedCommand.note);
     }
-    const target = existing && (existing.kind === 'date' ? existing.label : existing.text);
+    const target = existing && (existing.kind === 'date'
+      ? forgetDate ? `${existing.label}（${existing.date}，${existing.yearly ? '每年重复' : '仅此一次'}）` : existing.label
+      : existing.text);
     // Host supplied target label makes correction/deletion meaningful even when the
     // model shows only an opaque item id. Do not approve or log provenance text.
     ownerTurn.assertCanStage();
