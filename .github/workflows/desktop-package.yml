@@ -21,8 +21,16 @@ concurrency:
 
 jobs:
   package:
-    if: github.repository == 'kiwabb/cindy' && github.ref == 'refs/heads/main'
-    runs-on: macos-26
+    # Only main feeds the update channel. A manual run with publish off may build any
+    # branch, so packaging changes can be timed and smoke-tested before they merge.
+    if: >-
+      github.repository == 'kiwabb/cindy' &&
+      (github.ref == 'refs/heads/main' ||
+      (github.event_name == 'workflow_dispatch' && !inputs.publish))
+    # The maintainer's Apple Silicon Mac. Hosted macOS runners have 7 GB of memory and
+    # swap for 25 minutes bundling the main process alone. This repository is public,
+    # so fork pull requests must keep requiring approval before any workflow runs.
+    runs-on: [self-hosted, macOS, ARM64, cindy-mac]
     timeout-minutes: 90
     env:
       # Installed apps fetch engines on demand. Packaging stages its own pinned ripgrep.
@@ -36,17 +44,17 @@ jobs:
           lfs: true
           persist-credentials: false
 
-      - name: Setup pnpm
-        uses: pnpm/action-setup@0977fd99725f1db4007ccb2928dbb4e90d06cc86 # v6
-        with:
-          run_install: false
-
       - name: Setup Node.js
         uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
         with:
           node-version: 24
-          cache: pnpm
-          cache-dependency-path: pnpm-lock.yaml
+
+      # Corepack ships with Node and keeps the pnpm release pinned in package.json on
+      # this machine, so nothing is reinstalled or downloaded on later runs.
+      - name: Enable the pinned pnpm
+        run: |
+          corepack enable pnpm
+          pnpm --version
 
       - name: Check native Apple Silicon runner
         run: node -e 'if (process.platform !== "darwin" || process.arch !== "arm64") process.exit(1)'
@@ -58,6 +66,10 @@ jobs:
           import { personalRevisionForRun } from './apps/desktop/scripts/ci/personal-update-metadata.mjs';
           console.log(`CINDY_PERSONAL_UPDATE_REVISION=${personalRevisionForRun(process.env.GITHUB_RUN_ID, process.env.GITHUB_RUN_ATTEMPT)}`);
           JS
+
+      # A store of its own, apart from the maintainer's everyday one.
+      - name: Keep the pnpm store between runs
+        run: echo "pnpm_config_store_dir=$RUNNER_TOOL_CACHE/pnpm-store" >> "$GITHUB_ENV"
 
       - name: Install dependencies
         run: pnpm install --frozen-lockfile
@@ -92,6 +104,10 @@ jobs:
           shasum -a 256 -c SHA256SUMS
 
       - name: Upload downloadable app
+        id: upload
+        # This runner's connections to GitHub are occasionally reset. One reset while
+        # finalizing would otherwise discard a finished build, so try the upload twice.
+        continue-on-error: true
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: cindy-macos-arm64
@@ -100,9 +116,20 @@ jobs:
           retention-days: 14
           compression-level: 0
 
+      - name: Upload downloadable app again after a dropped connection
+        if: steps.upload.outcome == 'failure'
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: cindy-macos-arm64
+          path: apps/desktop/release/artifacts/global/unversioned/darwin-arm64/
+          if-no-files-found: error
+          retention-days: 14
+          compression-level: 0
+          overwrite: true
+
   release:
     needs: package
-    if: github.event_name == 'push' || inputs.publish
+    if: github.ref == 'refs/heads/main' && (github.event_name == 'push' || inputs.publish)
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:
