@@ -9,6 +9,8 @@ import { finishCompanionStateTurn, withCompanionStateTurn } from '../nativeTurns
 
 const f = vi.hoisted(() => {
   const fixture = { root: '', db: {} as unknown, canonical: true, epoch: 1, generation: 0,
+    gapRow: undefined as { currentAt: number; previousAt: number } | undefined,
+    queryOne: vi.fn(async (_sql: string, _params: unknown[]) => fixture.gapRow),
     letterProfile: true, characterTimezone: 'Asia/Shanghai', userTimezone: 'America/Los_Angeles', durable: true, durableLookups: 0, confirm: vi.fn(async () => true) };
   const select = (fields: Record<string, unknown>) => {
     const chain = { from: () => chain, innerJoin: () => chain, where: () => chain,
@@ -30,7 +32,7 @@ const f = vi.hoisted(() => {
     };
     return chain;
   };
-  fixture.db = { drizzle: { select } };
+  fixture.db = { drizzle: { select }, queryOne: fixture.queryOne };
   return fixture;
 });
 vi.mock('electron', () => ({ app: { getPath: () => f.root } }));
@@ -91,6 +93,21 @@ it('registers private owner planning, stages CRUD, and saves only on verified pr
     await reserve(1);
     expect((await call({ action: 'list' })).result).toMatchObject({ revision: 0, items: [] });
     expect((await call({ action: 'conversation_recap' })).result).toMatchObject({ days: 7, count: 0, topics: [] });
+    expect((await call({ action: 'conversation_gap' })).result).toEqual({ status: 'unavailable' });
+    expect(await call({ action: 'conversation_gap', history_scope: 'previous' }))
+      .toMatchObject({ ok: false, errorCode: 'COMPANION_PLANNING_INVALID_INPUT' });
+    const currentAt = Date.UTC(2026, 11, 1, 18);
+    f.gapRow = { currentAt, previousAt: currentAt - 95 * 60_000 };
+    const gap = (await call({ action: 'conversation_gap' })).result;
+    expect(gap).toMatchObject({ status: 'available', elapsedMinutes: 95, interval: 'hours' });
+    expect(f.queryOne).toHaveBeenLastCalledWith(expect.stringContaining('autoResume'), ['session', 'user-1']);
+    const sql = f.queryOne.mock.calls.at(-1)?.[0] ?? '';
+    expect(sql).toContain('rewind_at IS NULL');
+    expect(sql).toContain('cleared_at');
+    expect(sql).not.toMatch(/\bcontent\b/);
+    f.gapRow = { currentAt, previousAt: currentAt };
+    expect((await call({ action: 'conversation_gap' })).result).toMatchObject({ status: 'available', elapsedMinutes: 0, interval: 'minutes' });
+    f.gapRow = undefined;
     expect(await call({ action: 'conversation_recap', offset: 1 }))
       .toMatchObject({ ok: false, errorCode: 'COMPANION_PLANNING_INVALID_INPUT' });
     const briefInput = { action: 'letter_prepare', occasion: 'anniversary', timezone: 'Asia/Shanghai' };

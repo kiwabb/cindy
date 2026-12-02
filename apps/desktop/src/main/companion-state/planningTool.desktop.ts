@@ -137,7 +137,7 @@ export function createDesktopPlanningTool(deps: {
   confirm(sessionId: string, tool: string, input: unknown): Promise<boolean>;
 }) {
   return async (context: LiziMcpSessionContext, input: {
-    action: 'history_open' | 'history_recall' | 'local_clocks' | 'life_today' | 'life_now' | 'photo_open' | 'photo_recap' | 'list' | 'stats' | 'upcoming' | 'elapsed' | 'milestone_next' | 'letter_prepare' | 'letter_get' | 'letter_export' | 'affect_recent' | 'conversation_recap' | 'affect_topic' | 'affect_trend' | 'bucket_overview' | 'capture' | 'fulfill_wish' | 'forget_date' | 'complete_bucket' | 'drop_bucket' | 'write'; kind?: 'wish' | 'date' | 'bucket' | 'letter'; offset?: number; category?: BucketCategory; status?: PlanningListStatus; urgency?: WishUrgency; days?: number; timezone?: string; date_id?: string; letter_id?: string; occasion?: LetterOccasion; topic?: string;
+    action: 'history_open' | 'history_recall' | 'local_clocks' | 'life_today' | 'life_now' | 'photo_open' | 'photo_recap' | 'list' | 'stats' | 'upcoming' | 'elapsed' | 'milestone_next' | 'letter_prepare' | 'letter_get' | 'letter_export' | 'affect_recent' | 'conversation_recap' | 'conversation_gap' | 'affect_topic' | 'affect_trend' | 'bucket_overview' | 'capture' | 'fulfill_wish' | 'forget_date' | 'complete_bucket' | 'drop_bucket' | 'write'; kind?: 'wish' | 'date' | 'bucket' | 'letter'; offset?: number; category?: BucketCategory; status?: PlanningListStatus; urgency?: WishUrgency; days?: number; timezone?: string; date_id?: string; letter_id?: string; occasion?: LetterOccasion; topic?: string;
     history_query?: string;
     history_message_id?: string;
     history_scope?: 'current' | 'previous';
@@ -207,6 +207,43 @@ export function createDesktopPlanningTool(deps: {
         const wall = (reading: NonNullable<typeof owner>) => Date.parse(`${reading.date}T${reading.time}:00Z`);
         return { sampledAt: new Date(now).toISOString(), character, owner,
           ownerOffsetFromCharacterMinutes: character && owner ? (wall(owner) - wall(character)) / 60_000 : null };
+      });
+    }
+
+    if (input.action === 'conversation_gap') {
+      if (Object.entries(input).some(([key, value]) => value !== undefined && key !== 'action'))
+        throw Error('COMPANION_PLANNING_INVALID_INPUT');
+      return withBotProfileLocks([botId], async () => {
+        if (await readCanonical() !== botId) throw Error('COMPANION_PLANNING_SCOPE_CHANGED');
+        // Compare against the exact current user message, rather than the wall
+        // clock or the latest row, which can include this message or an assistant.
+        const row = await db.queryOne<{ currentAt: number; previousAt: number }>(`
+          SELECT anchor.created_at AS currentAt, previous.created_at AS previousAt
+          FROM messages AS anchor
+          JOIN sessions s ON s.id = anchor.session_id
+          JOIN messages AS previous ON previous.session_id = s.id
+          WHERE anchor.session_id = ? AND anchor.client_id = ? AND anchor.role = 'user'
+            AND anchor.rewind_at IS NULL AND anchor.created_at > coalesce(s.cleared_at, -1)
+            AND previous.role = 'user' AND previous.rewind_at IS NULL
+            AND previous.created_at > coalesce(s.cleared_at, -1)
+            AND (previous.created_at < anchor.created_at OR
+              (previous.created_at = anchor.created_at AND previous.rowid < anchor.rowid))
+            AND CASE WHEN previous.agent_meta IS NULL THEN 1
+              WHEN json_valid(previous.agent_meta) THEN
+                json_type(previous.agent_meta, '$.autoResume') IS NOT 'true'
+                AND coalesce(json_extract(previous.agent_meta, '$.origin.kind'), 'user') IN ('user', 'desktop')
+                AND coalesce(json_extract(previous.agent_meta, '$.origin.surface'), '') <> 'im'
+              ELSE 0 END
+          ORDER BY previous.created_at DESC, previous.rowid DESC
+          LIMIT 1
+        `, [sessionId, ownerTurn.userMessageId]);
+        if (await readCanonical() !== botId) throw Error('COMPANION_PLANNING_SCOPE_CHANGED');
+        assertToolTurn(); assertScope();
+        if (!row || !Number.isSafeInteger(row.currentAt) || !Number.isSafeInteger(row.previousAt)
+          || row.previousAt < 0 || row.currentAt < row.previousAt) return { status: 'unavailable' };
+        const elapsedMinutes = Math.floor((row.currentAt - row.previousAt) / 60_000);
+        const interval = elapsedMinutes < 60 ? 'minutes' : elapsedMinutes < 1440 ? 'hours' : 'days';
+        return { status: 'available', elapsedMinutes, interval };
       });
     }
 
