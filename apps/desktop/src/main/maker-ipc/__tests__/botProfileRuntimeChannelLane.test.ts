@@ -46,7 +46,8 @@ describe('Pi companion identity is selected by the persisted Bot lane', () => {
     ['codex', 'canonical', false],
     ['claude-code', 'canonical', false],
   ] as const)('selects %s %s only for a Pi owner chat', async (agentKind, role, enabled) => {
-    if (role) seed(role, null);
+    if (role) seed(role, null, { memory: false, mcpMode: 'inherit', toolsetMode: 'inherit',
+      userContextSource: '时区：America/Los_Angeles\n对话时钟：开启' });
     else state.rows = [[]];
     const opts = { id: 'same-title-and-workspace', agentKind, workingDir: '/bots/bot/workspace', model: 'm' } as MakerSessionCreateOpts;
     const readLifeSchedule = vi.fn(async (_soul: string) => undefined);
@@ -56,10 +57,19 @@ describe('Pi companion identity is selected by the persisted Bot lane', () => {
     expect(opts.botRuntimeProfile?.piOwnerPrivateChat === true).toBe(enabled);
     expect(typeof opts.readPiCompanionLifeSlot === 'function').toBe(enabled);
     expect(opts.piCompanionCharacterTimezone).toBe(enabled ? 'Asia/Shanghai' : undefined);
+    expect(opts.piCompanionOwnerTimezone).toBe(enabled ? 'America/Los_Angeles' : undefined);
     expect(readLifeSchedule).not.toHaveBeenCalled();
     if (enabled) {
       await opts.readPiCompanionLifeSlot?.();
       expect(readLifeSchedule).toHaveBeenCalledWith(SOUL.trim());
+    }
+  });
+  it('requires an explicit, unambiguous clock opt-in separate from the timezone', async () => {
+    const opts = { id: 'clock', agentKind: 'pi', workingDir: '/bots/bot/workspace', model: 'm' } as MakerSessionCreateOpts;
+    for (const sharing of ['', '\n对话时钟：关闭', '\n对话时钟：开启\nShare local clock: off']) {
+      seed('canonical', null, { memory: false, userContextSource: '时区：America/Los_Angeles' + sharing });
+      await hydrateBotProfileRuntime(opts, {}, { persistSnapshot: false });
+      expect(opts.piCompanionOwnerTimezone).toBeUndefined();
     }
   });
 });

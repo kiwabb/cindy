@@ -2127,6 +2127,8 @@ export interface StartSessionOptions {
   botRuntimeProfile?: BotRuntimeProfile;
   /** Explicit fictional character timezone resolved by the host for local Pi owner chat. */
   piCompanionCharacterTimezone?: string;
+  /** Owner-profile opt-in for local Pi private replies. Never taken from request arguments. */
+  piCompanionOwnerTimezone?: string;
   /** Host-only current-slot reader for local Pi owner chat. Never accepts a renderer path. */
   readPiCompanionLifeSlot?: () => Promise<{
     date: string; timezone: string; start: string; end: string; activity: string; outfit?: string; location?: string;

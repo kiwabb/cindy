@@ -35,6 +35,7 @@ export function samplePiCompanionCharacterClock(now: number, timezone: string) {
 export interface PiCompanionTurnContext {
   companion: boolean;
   characterClock?: ReturnType<typeof samplePiCompanionCharacterClock>;
+  ownerClock?: { promptHash: string; reading: Omit<NonNullable<ReturnType<typeof samplePiCompanionCharacterClock>>, 'timezone' | 'deepNight'> };
   schedule?: Awaited<ReturnType<NonNullable<StartSessionOptions['readPiCompanionLifeSlot']>>>;
   privateMemory?: { promptHash: string; context: HostTurnContext };
 }
@@ -72,7 +73,7 @@ export default function companionIdentity(pi: any) {
     });
   }
   pi.on('before_agent_start', (event: { prompt?: string; systemPrompt?: string }) => {
-    let state: { companion?: boolean; schedule?: unknown; characterClock?: { deepNight?: unknown }; privateMemory?: any };
+    let state: { companion?: boolean; schedule?: unknown; characterClock?: { deepNight?: unknown }; ownerClock?: { promptHash?: string; reading?: unknown }; privateMemory?: any };
     try {
       state = JSON.parse(readFileSync(contextFile, 'utf8'));
     } catch {
@@ -102,15 +103,23 @@ export default function companionIdentity(pi: any) {
         + (state.characterClock.deepNight === true ? 'For the character’s late-night tone, keep casual replies brief and soft while still answering the user.\n' : '')
         + data + '\n</companion_character_clock>';
     }
-    if (state.privateMemory) {
-      const { privateMemory, ...remaining } = state;
+    if (state.privateMemory || state.ownerClock) {
+      const { privateMemory, ownerClock, ...remaining } = state;
       try {
         // Consume and clear before use. Tool rounds continue with Pi's active
-        // prompt, and a new input cannot inherit the private snapshot.
+        // prompt, and a new input cannot inherit these private snapshots.
         writeFileSync(contextFile, JSON.stringify(remaining));
-        if (typeof event.prompt === 'string'
-          && createHash('sha256').update(event.prompt.trim()).digest('hex') === privateMemory.promptHash) {
-          systemPrompt = appendHostTurnContext(systemPrompt, privateMemory.context);
+        if (typeof event.prompt === 'string') {
+          const inputHash = createHash('sha256').update(event.prompt.trim()).digest('hex');
+          if (ownerClock?.reading && ownerClock.promptHash === inputHash) {
+            const data = JSON.stringify(ownerClock.reading).replace(/[<>&]/g, c => '\\u' + c.charCodeAt(0).toString(16).padStart(4, '0'));
+            systemPrompt += '\n\n<companion_owner_clock>\n'
+              + 'When greeting the owner or referring to their day, use this time and weekday. Use the character clock for the character’s own day. '
+              + 'These readings establish no location, schedule, or availability.\n' + data + '\n</companion_owner_clock>';
+          }
+          if (privateMemory?.promptHash === inputHash) {
+            systemPrompt = appendHostTurnContext(systemPrompt, privateMemory.context);
+          }
         }
       } catch {
         // Preserve native chat when optional context cannot be consumed.

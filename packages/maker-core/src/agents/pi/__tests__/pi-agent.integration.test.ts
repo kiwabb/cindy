@@ -35,7 +35,7 @@ import { ANSWER_DELIVERY_PROMPT, PI_ANSWER_DELIVERY_PROMPT } from '@cindy/maker-
 import { PiRpcProcess } from '../rpc-client.js';
 import * as sessionJsonlScan from '../session-jsonl-scan.js';
 import { providerCatalogForPi, providerModelGenerationRecord, providerPresetModelRecord, BUNDLED_CATALOG } from '@cindy/model-providers';
-import { assembleSystemPromptSections, MODEL_REQUEST_CONTROL, TASK_SYSTEM_PROMPT, TurnPermissionPolicyUnsupportedError, type AgentDeps, type AgentSessionHandle } from '../../base-agent.js';
+import { assembleSystemPromptSections, MAIN_OWNED_SEND_CONTEXT, MODEL_REQUEST_CONTROL, TASK_SYSTEM_PROMPT, TurnPermissionPolicyUnsupportedError, type AgentDeps, type AgentSessionHandle } from '../../base-agent.js';
 import type { AgentEvent } from '../../../types/events.js';
 import type { Logger } from '../../../interfaces/logger.js';
 
@@ -1407,6 +1407,7 @@ describe.skipIf(!piAvailable)('PiAgent integration (real pi binary + fake gatewa
       let available = true;
       const opts = {
         piCompanionCharacterTimezone: 'Asia/Shanghai',
+        piCompanionOwnerTimezone: 'America/Los_Angeles',
         readPiCompanionLifeSlot: async () => {
           slotReads += 1;
           return available ? {
@@ -1425,10 +1426,13 @@ describe.skipIf(!piAvailable)('PiAgent integration (real pi binary + fake gatewa
       };
       let handle: AgentSessionHandle | undefined;
       try {
-        const send = async (text: string, kind: 'user' | 'scheduler' = 'user') => {
+        const send = async (text: string, kind: 'user' | 'scheduler' = 'user', desktop = kind === 'user') => {
           const current = handle!;
           const settled = (async () => { for await (const event of current.events()) if (event.type === 'done') break; })();
-          await current.send({ type: 'user', content: text }, { origin: { kind } });
+          await current.send({ type: 'user', content: text }, {
+            origin: { kind },
+            ...(desktop ? { [MAIN_OWNED_SEND_CONTEXT]: { origin: { kind: 'desktop' }, rawChannelText: text } } : {}),
+          });
           await settled;
           return JSON.parse(seenRequests.at(-1)!.body);
         };
@@ -1464,6 +1468,10 @@ describe.skipIf(!piAvailable)('PiAgent integration (real pi binary + fake gatewa
         for (const body of turnRequests) {
           expect(system(body)).toContain('<companion_life_plan>');
           expect(system(body)).toMatch(/<companion_character_clock>\n[^<]*Asia\/Shanghai[^<]*<\/companion_character_clock>/);
+          const ownerClock = system(body).match(/<companion_owner_clock>[\s\S]+?<\/companion_owner_clock>/)?.[0];
+          expect(ownerClock).toContain('greeting the owner');
+          expect(ownerClock).toContain('"weekday"');
+          expect(ownerClock).not.toContain('America/Los_Angeles');
           expect(system(body)).toContain('not a completed action');
           expect(system(body)).toContain('Illustration slot marker');
           expect(system(body)).not.toContain('<plan>');
@@ -1487,12 +1495,14 @@ describe.skipIf(!piAvailable)('PiAgent integration (real pi binary + fake gatewa
         expect(system(automation)).not.toContain('You are the companion described');
         expect(system(automation)).not.toContain('<companion_life_plan>');
         expect(system(automation)).not.toContain('<companion_character_clock>');
+        expect(system(automation)).not.toContain('<companion_owner_clock>');
         expect(slotReads).toBe(1);
         available = false;
-        const next = await send('back to owner chat');
+        const next = await send('back to owner chat without trusted desktop receipt', 'user', false);
         expect(slotReads).toBe(2);
         expect(system(next)).toMatch(/^You are the companion described/);
         expect(JSON.stringify(next)).not.toContain('Illustration slot marker');
+        expect(system(next)).not.toContain('<companion_owner_clock>');
       } finally {
         await handle?.close();
         rmSync(workingDir, { recursive: true, force: true });

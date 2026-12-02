@@ -8377,23 +8377,37 @@ export class PiAgent extends BaseAgent {
                 if (schedule && (memory?.text.length ?? 0) + JSON.stringify(schedule).length > HOST_TURN_CONTEXT_TEXT_LIMIT) {
                   schedule = undefined;
                 }
+                const localCompanionTurn = companion && !remote && !hosted && !managedPackageRoute.accepted
+                  && !promptText.trimStart().startsWith('/');
+                const now = Date.now();
                 const timezone = opts.piCompanionCharacterTimezone;
-                const clock = companion && !remote && !hosted && timezone && !managedPackageRoute.accepted
-                  && !promptText.trimStart().startsWith('/')
-                  ? samplePiCompanionCharacterClock(Date.now(), timezone) : undefined;
-                const clockFits = clock && (memory?.text.length ?? 0)
-                  + (schedule ? JSON.stringify(schedule).length : 0) + JSON.stringify(clock).length <= HOST_TURN_CONTEXT_TEXT_LIMIT;
-                const context: PiCompanionTurnContext = { companion, schedule,
-                  ...(clockFits ? { characterClock: clock } : {}), ...(memory ? {
-                  privateMemory: {
-                    promptHash: createHash('sha256').update(escapeLeadingSlashCommand(promptText, runtimeCapabilityManifest).trim()).digest('hex'),
-                    context: memory,
-                  },
-                } : {}) };
+                const clock = localCompanionTurn && timezone ? samplePiCompanionCharacterClock(now, timezone) : undefined;
+                const availableChars = HOST_TURN_CONTEXT_TEXT_LIMIT - (memory?.text.length ?? 0)
+                  - (schedule ? JSON.stringify(schedule).length : 0);
+                const clockSize = clock ? JSON.stringify(clock).length : 0;
+                const characterClock = clockSize <= availableChars ? clock : undefined;
+                const ownerTimezone = opts.piCompanionOwnerTimezone;
+                let ownerClock: PiCompanionTurnContext['ownerClock'];
+                const promptHash = () => createHash('sha256')
+                  .update(escapeLeadingSlashCommand(promptText, runtimeCapabilityManifest).trim()).digest('hex');
+                const desktopOwnerInput = sendOpts?.[MAIN_OWNED_SEND_CONTEXT]?.origin.kind === 'desktop'
+                  && !sendOpts?.[MODEL_REQUEST_CONTROL] && !sendOpts?.[ASYNC_QUESTION_ANSWER];
+                if (localCompanionTurn && desktopOwnerInput && handle.supportsHostTurnContext && ownerTimezone) {
+                  const sample = samplePiCompanionCharacterClock(now, ownerTimezone);
+                  if (sample) {
+                    const { date, time, weekday, phase } = sample;
+                    const reading = { date, time, weekday, phase };
+                    if (JSON.stringify(reading).length <= availableChars - (characterClock ? clockSize : 0)) {
+                      ownerClock = { promptHash: promptHash(), reading };
+                    }
+                  }
+                }
+                const context: PiCompanionTurnContext = { companion, schedule, characterClock, ownerClock,
+                  ...(memory ? { privateMemory: { promptHash: promptHash(), context: memory } } : {}) };
                 if (!managedPackageRoute.accepted) rejectIfCancelled(sendOpts, 'send');
                 await writeCompanionContext(companionIdentityModePath, context);
                 if (!managedPackageRoute.accepted && sendOpts?.signal?.aborted) {
-                  if (memory || clockFits) await writeCompanionContext(companionIdentityModePath, { companion: false });
+                  if (memory || characterClock || ownerClock) await writeCompanionContext(companionIdentityModePath, { companion: false });
                   rejectIfCancelled(sendOpts, 'send');
                 }
               }

@@ -42,6 +42,14 @@ export function readCompanionProfileTimezone(profile: string): string | undefine
     value => /^(?:UTC|[a-z][a-z_+-]*(?:\/[a-z0-9_+-]+)+)$/iu.test(value) && value.length <= 80)?.name;
 }
 
+/** The regular timezone declaration is usable on demand without this opt-in. */
+export function readCompanionOwnerClockTimezone(userContext: string): string | undefined {
+  const setting = findNameDeclaration(userContext.split(/(\r?\n)/), /^(?:对话时钟|對話時鐘|Share local clock)$/iu,
+    value => /^(?:开启|開啟|关闭|關閉|on|off)$/iu.test(value));
+  if (setting && /^(?:开启|開啟|on)$/iu.test(setting.name)) return readCompanionProfileTimezone(userContext);
+  return undefined;
+}
+
 export function withCompanionCharacterName(soul: string, requestedName: string): string {
   return withProfileDeclaration(soul, requestedName, characterLabels, 'Character name', isCharacterName);
 }
