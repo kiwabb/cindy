@@ -204,6 +204,39 @@ export function affectTopic(events: readonly CompanionAffectEvent[], topic: stri
   return { count: matches.length, sentiment: score > .2 ? 'positive' : score < -.2 ? 'negative' : 'neutral', intensity };
 }
 
+/** Inclusive local-date browsing over the scoped chronological projection. */
+export function companionAffectTimelinePage(timeline: readonly CompanionAffectEvent[], now: number,
+  timezone: string, from: string, to: string, offset = 0) {
+  const dayStart = (date: string) => {
+    const stamp = /^\d{4}-\d{2}-\d{2}$/.test(date) ? Date.parse(date + 'T00:00:00Z') : NaN;
+    if (!Number.isFinite(stamp) || new Date(stamp).toISOString().slice(0, 10) !== date)
+      throw Error('COMPANION_PLANNING_INVALID_INPUT');
+    return stamp;
+  };
+  const span = (dayStart(to) - dayStart(from)) / DAY;
+  if (span < 0 || span >= 90 || !Number.isSafeInteger(offset) || offset < 0)
+    throw Error('COMPANION_PLANNING_INVALID_INPUT');
+  const format = new Intl.DateTimeFormat('en-CA', {
+    timeZone: timezone, year: 'numeric', month: '2-digit', day: '2-digit',
+  });
+  const items: Array<{ eventId: string; date: string; completedAt: number; topic: string; summary: string }> = [];
+  let count = 0;
+  for (const event of timeline) {
+    if (event.completedAt > now) continue;
+    const { year, month, day } = Object.fromEntries(
+      format.formatToParts(event.completedAt).map(part => [part.type, part.value]),
+    );
+    const date = `${year.padStart(4, '0')}-${month}-${day}`;
+    if (date < from || date > to) continue;
+    if (count >= offset && items.length < 5) {
+      const { id: eventId, completedAt, topic, summary } = event;
+      items.push({ eventId, date, completedAt, topic, summary });
+    }
+    count++;
+  }
+  return { from, to, timezone, count, items, next_offset: offset + items.length < count ? offset + items.length : null };
+}
+
 /** Fourteen local calendar days, retaining empty days as unknown. */
 export function affectTrend(events: readonly CompanionAffectEvent[], now: number, timezone: string) {
   const today = localClock(now, timezone).day;

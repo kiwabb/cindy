@@ -10,7 +10,7 @@ import { promisify } from 'node:util';
 import { describe, expect, it, vi } from 'vitest';
 import { createPrivatePlanning } from '../privatePlanning.js';
 import { selectOriginalOutreach, upcomingPersonalDates } from '../originalOutreach.js';
-import { companionAffectEventId, companionConversationRecap, recentCompanionThread, summarizeCompanionAffect, earliestRetainedDeepEmotion, parseCompanionRelationshipBaseline, companionRelationshipSummary, projectCompanionAffect, type CompanionAffectEvent } from '../affectTimeline.js';
+import { companionAffectEventId, companionAffectTimelinePage, companionConversationRecap, recentCompanionThread, summarizeCompanionAffect, earliestRetainedDeepEmotion, parseCompanionRelationshipBaseline, companionRelationshipSummary, projectCompanionAffect, type CompanionAffectEvent } from '../affectTimeline.js';
 import { bindCompanionStateTurns, finishCompanionStateTurn, withCompanionStateTurn } from '../nativeTurns.js';
 import type { Binding, CompletedTurn } from '../types.js';
 import { createScopedStateFile } from '../store.js';
@@ -555,8 +555,16 @@ it('uses an explicit relationship baseline and excludes removed or cross-scope a
   const recentTopics = [more(1, 'Fixture', at + 1), more(2, 'Second', at + 2),
     ...Array.from({ length: 5 }, (_, idx) => more(idx + 3, 'Topic ' + idx, at + idx + 3)),
     more(8, 'Expired', at - 8 * 86_400_000), more(9, 'Future', at + 20)];
-  const recap = companionConversationRecap(projectCompanionAffect(binding, [event, ...recentTopics,
-    { ...recentTopics[1]!, version: 2, deleted: true }], at + 10).timeline, at + 10);
+  const timeline = projectCompanionAffect(binding, [event, ...recentTopics,
+    { ...recentTopics[1]!, version: 2, deleted: true }], at + 10).timeline;
+  const recap = companionConversationRecap(timeline, at + 10);
+  const page = (timezone: string, day: string, offset = 0) =>
+    companionAffectTimelinePage(timeline, at + 10, timezone, day, day, offset);
+  expect(page('UTC', '2026-12-01')).toMatchObject({ count: 7, next_offset: 5 });
+  expect(page('Pacific/Kiritimati', '2026-12-01')).toMatchObject({ count: 0, items: [] });
+  const lastPage = page('Pacific/Kiritimati', '2026-12-02', 5);
+  expect(lastPage).toMatchObject({ count: 7, items: [{ topic: 'Topic 3' }, { topic: 'Topic 4' }], next_offset: null });
+  expect(() => page('UTC', '2026-02-30')).toThrow('COMPANION_PLANNING_INVALID_INPUT');
   const strong = more(10, 'Strong', at + 3);
   const follow = { ...more(11, 'Follow up', at + 4), sentiment: 'negative', intensity: 0.6 } as const;
   const greeting = { ...more(12, 'Greeting', at + 5), sentiment: 'negative' } as const;
