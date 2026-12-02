@@ -103,3 +103,17 @@ it('reports progress against the original retained memory thresholds', async () 
   expect(companionMemoryMilestoneProgress(500)).toMatchObject({ reached: [50, 100, 200, 500], next: 1000 });
   expect(companionMemoryMilestoneProgress(1000)).toMatchObject({ reached: [50, 100, 200, 500, 1000], next: null, remaining: null });
 });
+
+it('uses the original proactive milestones and reports when outreach was last delivered', async () => {
+  const { companionOutreachMilestoneProgress } = await import('../originalOutreach.js');
+  expect(companionOutreachMilestoneProgress(0, null)).toEqual({
+    count: 0, lastDeliveredAt: null, reached: [], next: 10, remaining: 10,
+  });
+  expect(companionOutreachMilestoneProgress(9, 1000)).toMatchObject({ next: 10, remaining: 1 });
+  expect(companionOutreachMilestoneProgress(10, 1000)).toEqual({
+    count: 10, lastDeliveredAt: '1970-01-01T00:00:01.000Z', reached: [10], next: 50, remaining: 40,
+  });
+  expect(companionOutreachMilestoneProgress(500, 1000)).toMatchObject({
+    reached: [10, 50, 100, 200, 500], next: null, remaining: null,
+  });
+});

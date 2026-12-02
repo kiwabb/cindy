@@ -15,6 +15,7 @@ import { readCompanionCharacterName, readCompanionFirstChatDate, readCompanionRe
 import { hasNativeMemoryBinding } from '../maker-ipc/nativeMemoryTurn.js';
 import { withBotProfileLocks } from '../maker-ipc/botProfileLock.js';
 import { localCompanionBindingId } from '../maker-ipc/companionStateAssembly.js';
+import { COMPANION_FOLLOW_UP_CLIENT_PREFIX } from '../../shared/companionFollowUpMessage.js';
 import { createLogger } from '../logger.js';
 import { createDesktopCompanionAdapters } from './desktop.js';
 import { captureCompanionOwnerTurn } from './nativeTurns.js';
@@ -26,10 +27,26 @@ import { prepareLetterBrief, letterIndex, type LetterOccasion } from './letterBr
 import { readPrivateAffectEvents } from './affectAnalysis.js';
 import { projectCompanionAffect, recentAffect, companionAffectTimelinePage, companionAffectTopicDirectory, affectTopic, affectTrend, companionConversationRecap, recentCompanionThread, summarizeCompanionAffect, earliestRetainedDeepEmotion, parseCompanionRelationshipBaseline, companionRelationshipSummary } from './affectTimeline.js';
 import { parsePlanningPatch, expandPlanningPatch, parsePlanningByName, resolvePlanningByName } from './planningPatch.js';
-import { companionMemoryMilestoneProgress, declaredRelationshipAge, describeCompanionConversationGap, elapsedCalendarDays, nextCompanionMilestone, upcomingPersonalDates } from './originalOutreach.js';
+import { companionMemoryMilestoneProgress, companionOutreachMilestoneProgress, declaredRelationshipAge, describeCompanionConversationGap, elapsedCalendarDays, nextCompanionMilestone, upcomingPersonalDates } from './originalOutreach.js';
 import { createPlanningReceiptStore, createPrivatePlanning, findDuplicatePlanningItem, parsePrivatePlanningCommand, readPrivatePlanningSnapshot } from './privatePlanning.js';
 
 const log = createLogger('companion-planning');
+const autonomousClientIdPattern = COMPANION_FOLLOW_UP_CLIENT_PREFIX + 'auto-' + '[0-9a-f]'.repeat(64);
+
+// A history link alone does not prove a session was ever a canonical chat.
+const previousCanonicalSession = `
+  s.id <> ?
+  AND s.source = 'bot' AND s.status = 'archived'
+  AND s.remote_host_id IS NULL AND s.agent_device_id IS NULL
+  AND EXISTS (
+    SELECT 1 FROM bot_session_links l
+    WHERE l.session_id = s.id AND l.bot_id = ? AND l.role = 'history'
+  )
+  AND EXISTS (
+    SELECT 1 FROM bot_lifecycle_events e
+    WHERE e.session_id = s.id AND e.bot_id = ?
+      AND e.event_type IN ('canonical-created', 'canonical-recovered')
+  )`;
 
 function writeLetterExport(destination: string, title: string, content: string): void {
   const staging = path.join(path.dirname(destination), `.companion-letter-${randomUUID()}.tmp`);
@@ -138,7 +155,7 @@ export function createDesktopPlanningTool(deps: {
   confirm(sessionId: string, tool: string, input: unknown): Promise<boolean>;
 }) {
   return async (context: LiziMcpSessionContext, input: {
-    action: 'history_open' | 'history_recall' | 'local_clocks' | 'life_today' | 'life_now' | 'photo_open' | 'photo_recap' | 'list' | 'stats' | 'upcoming' | 'elapsed' | 'milestone_next' | 'relationship_age' | 'memory_milestone' | 'relationship_summary' | 'letter_prepare' | 'letter_get' | 'letter_export' | 'affect_recent' | 'conversation_recap' | 'conversation_gap' | 'open_thread' | 'affect_summary' | 'deep_emotion_milestone' | 'affect_topic' | 'affect_topics' | 'affect_trend' | 'affect_timeline' | 'bucket_overview' | 'capture' | 'fulfill_wish' | 'forget_date' | 'complete_bucket' | 'drop_bucket' | 'write'; kind?: 'wish' | 'date' | 'bucket' | 'letter'; offset?: number; category?: BucketCategory; status?: PlanningListStatus; urgency?: WishUrgency; days?: number; timezone?: string; date_id?: string; letter_id?: string; occasion?: LetterOccasion; topic?: string;
+    action: 'history_open' | 'history_recall' | 'local_clocks' | 'life_today' | 'life_now' | 'photo_open' | 'photo_recap' | 'list' | 'stats' | 'upcoming' | 'elapsed' | 'milestone_next' | 'relationship_age' | 'memory_milestone' | 'outreach_milestone' | 'relationship_summary' | 'letter_prepare' | 'letter_get' | 'letter_export' | 'affect_recent' | 'conversation_recap' | 'conversation_gap' | 'open_thread' | 'affect_summary' | 'deep_emotion_milestone' | 'affect_topic' | 'affect_topics' | 'affect_trend' | 'affect_timeline' | 'bucket_overview' | 'capture' | 'fulfill_wish' | 'forget_date' | 'complete_bucket' | 'drop_bucket' | 'write'; kind?: 'wish' | 'date' | 'bucket' | 'letter'; offset?: number; category?: BucketCategory; status?: PlanningListStatus; urgency?: WishUrgency; days?: number; timezone?: string; date_id?: string; letter_id?: string; occasion?: LetterOccasion; topic?: string;
     timeline_query?: string;
     date_from?: string;
     date_to?: string;
@@ -286,21 +303,7 @@ export function createDesktopPlanningTool(deps: {
 
       return withBotProfileLocks([botId], async () => {
         if (await readCanonical() !== botId) throw Error('COMPANION_PLANNING_SCOPE_CHANGED');
-        // Archiving a bot can relabel non-canonical links as history too.
-        // Require a recorded canonical creation or replacement for old chats.
-        const sessionFilter = scope === 'previous' ? `
-          s.id <> ?
-          AND s.source = 'bot' AND s.status = 'archived'
-          AND s.remote_host_id IS NULL AND s.agent_device_id IS NULL
-          AND EXISTS (
-            SELECT 1 FROM bot_session_links l
-            WHERE l.session_id = s.id AND l.bot_id = ? AND l.role = 'history'
-          )
-          AND EXISTS (
-            SELECT 1 FROM bot_lifecycle_events e
-            WHERE e.session_id = s.id AND e.bot_id = ?
-              AND e.event_type IN ('canonical-created', 'canonical-recovered')
-          )` : 's.id = ?';
+        const sessionFilter = scope === 'previous' ? previousCanonicalSession : 's.id = ?';
         const sessionArgs = scope === 'previous' ? [sessionId, botId, botId] : [sessionId];
         const visibleMessages = `
           (${sessionFilter}) AND m.role IN ('user', 'assistant')
@@ -650,6 +653,32 @@ export function createDesktopPlanningTool(deps: {
         const { stage: _stage, ...summary } = companionRelationshipSummary(binding, events, now, baseline);
         return { ...summary,
           interpretation: '分数来自主人声明的基线和截止后仍保留的分析，仅作回顾，不能据此判断关系或当前感受。' };
+      });
+    }
+    if (input.action === 'outreach_milestone') {
+      if (Object.entries(input).some(([key, value]) => value !== undefined && key !== 'action'))
+        throw Error('COMPANION_PLANNING_INVALID_INPUT');
+      return withBotProfileLocks([botId], async () => {
+        if (await readCanonical() !== botId) throw Error('COMPANION_PLANNING_SCOPE_CHANGED');
+        assertToolTurn(); assertScope();
+        // Claims and quota receipts may outlive the messages the owner can still see.
+        const row = await db.queryOne<{ count: number; lastDeliveredAt: number | null }>(`
+          SELECT count(DISTINCT m.client_id) AS count, max(m.created_at) AS lastDeliveredAt
+          FROM messages m JOIN sessions s ON s.id = m.session_id
+          WHERE (s.id = ? OR (${previousCanonicalSession}))
+            AND m.role = 'assistant' AND m.client_id GLOB ?
+            AND m.rewind_at IS NULL AND m.created_at > coalesce(s.cleared_at, -1)
+            AND CASE WHEN json_valid(m.agent_meta)
+              THEN json_extract(m.agent_meta, '$.origin.kind') = 'scheduler' ELSE 0 END
+        `, [sessionId, sessionId, botId, botId, autonomousClientIdPattern]);
+        if (await readCanonical() !== botId) throw Error('COMPANION_PLANNING_SCOPE_CHANGED');
+        assertToolTurn(); assertScope();
+        if (!row || !Number.isSafeInteger(row.count) || row.count < 0 ||
+          (row.count === 0 ? row.lastDeliveredAt !== null
+            : row.lastDeliveredAt === null || !Number.isFinite(new Date(row.lastDeliveredAt).getTime())))
+          return { status: 'unavailable' };
+        return { status: 'available', basis: 'retained_autonomous_publications',
+          ...companionOutreachMilestoneProgress(row.count, row.lastDeliveredAt) };
       });
     }
     if (input.action === 'memory_milestone') {

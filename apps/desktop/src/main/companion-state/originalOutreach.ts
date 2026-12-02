@@ -164,7 +164,20 @@ const MEMORY_MILESTONES = [50, 100, 200, 500, 1000] as const;
 
 /** HerAndHim's count thresholds applied to the currently retained private facts. */
 export function companionMemoryMilestoneProgress(count: number) {
-  const reached = MEMORY_MILESTONES.filter(threshold => threshold <= count);
-  const next = MEMORY_MILESTONES.find(threshold => threshold > count) ?? null;
+  return countMilestoneProgress(count, MEMORY_MILESTONES);
+}
+
+const OUTREACH_MILESTONES = [10, 50, 100, 200, 500] as const;
+
+export function companionOutreachMilestoneProgress(count: number, lastDeliveredAt: number | null) {
+  return {
+    ...countMilestoneProgress(count, OUTREACH_MILESTONES),
+    lastDeliveredAt: lastDeliveredAt === null ? null : new Date(lastDeliveredAt).toISOString(),
+  };
+}
+
+function countMilestoneProgress(count: number, milestones: readonly number[]) {
+  const reached = milestones.filter(threshold => threshold <= count);
+  const next = milestones.find(threshold => threshold > count) ?? null;
   return { count, reached, next, remaining: next === null ? null : next - count };
 }
