@@ -139,6 +139,14 @@ export function recentCompanionThread(events: readonly CompanionAffectEvent[], n
   return { topic, eventId: id, summary, completedAt };
 }
 
+/** The input is the scoped, chronological projection of retained analysis revisions. */
+export function earliestRetainedDeepEmotion(timeline: readonly CompanionAffectEvent[]) {
+  const event = timeline.find(item => item.sentiment === 'negative' && item.intensity > 0.7);
+  if (!event) return { event: null };
+  const { id, topic, summary, completedAt, intensity } = event;
+  return { event: { eventId: id, topic, summary, completedAt, intensity } };
+}
+
 export function summarizeCompanionAffect(events: readonly CompanionAffectEvent[], now: number) {
   const recent = recentAffect(events, now);
   const byTopic = new Map<string, { topic: string; count: number; positive: number; neutral: number; negative: number }>();

@@ -10,7 +10,7 @@ import { promisify } from 'node:util';
 import { describe, expect, it, vi } from 'vitest';
 import { createPrivatePlanning } from '../privatePlanning.js';
 import { selectOriginalOutreach, upcomingPersonalDates } from '../originalOutreach.js';
-import { companionAffectEventId, companionConversationRecap, recentCompanionThread, summarizeCompanionAffect, projectCompanionAffect, type CompanionAffectEvent } from '../affectTimeline.js';
+import { companionAffectEventId, companionConversationRecap, recentCompanionThread, summarizeCompanionAffect, earliestRetainedDeepEmotion, projectCompanionAffect, type CompanionAffectEvent } from '../affectTimeline.js';
 import { bindCompanionStateTurns, finishCompanionStateTurn, withCompanionStateTurn } from '../nativeTurns.js';
 import type { Binding, CompletedTurn } from '../types.js';
 import { createScopedStateFile } from '../store.js';
@@ -551,6 +551,12 @@ it('uses an explicit relationship baseline and excludes removed or cross-scope a
       { topic: 'Second', count: 1, positive: 1 },
       { count: 1 },
     ] });
+  expect(earliestRetainedDeepEmotion(projectCompanionAffect(binding, [greeting, follow, strong], at + 10).timeline))
+    .toEqual({ event: { eventId: greeting.id, topic: greeting.topic, summary: greeting.summary,
+      completedAt: greeting.completedAt, intensity: greeting.intensity } });
+  expect(earliestRetainedDeepEmotion(projectCompanionAffect(binding,
+    [greeting, { ...greeting, version: 2, deleted: true }, follow, strong], at + 10).timeline))
+    .toEqual({ event: null });
   expect(summarizeCompanionAffect([follow], at + 10)).toMatchObject({
     sentiment: 'negative', topics: [{ topic: follow.topic, negative: 1, neutral: 0, positive: 0 }],
   });
