@@ -35,7 +35,7 @@ it('computes an empty upcoming date window and rejects invalid windows', async()
 });
 
 it('calculates elapsed calendar days and original relationship landmarks', async()=>{
-  const { elapsedCalendarDays, nextCompanionMilestone } = await import('../originalOutreach.js');
+  const { declaredRelationshipAge, elapsedCalendarDays, nextCompanionMilestone } = await import('../originalOutreach.js');
   expect(elapsedCalendarDays('2024-02-28','2024-03-01')).toEqual({days:2,landmark:false,approximateAge:{years:0,months:0,days:2}});
   expect(elapsedCalendarDays('2024-12-31','2025-01-07')).toEqual({days:7,landmark:true,approximateAge:{years:0,months:0,days:7}});
   expect(elapsedCalendarDays('2025-01-02','2025-01-01')).toEqual({days:-1,landmark:false});
@@ -46,6 +46,15 @@ it('calculates elapsed calendar days and original relationship landmarks', async
     date: '2023-12-31', targetDays: 1460, daysUntil: 364,
   });
   expect(()=>elapsedCalendarDays('2025-02-29','2025-03-01')).toThrow('COMPANION_DATE_INVALID');
+  const { readCompanionFirstChatDate } = await import('../../maker-ipc/companionCharacterName.js');
+  const declaration = '首次对话日期：2024-12-31';
+  expect(declaredRelationshipAge(readCompanionFirstChatDate(declaration), '2025-01-07'))
+    .toMatchObject({ status: 'available', days: 7, todayIsMilestone: true, next: { targetDays: 30 } });
+  expect(readCompanionFirstChatDate(declaration + '\nFirst chat date: 2025-01-02')).toBeUndefined();
+  expect(declaredRelationshipAge(readCompanionFirstChatDate(''), '2025-01-07')).toEqual({ status: 'unavailable' });
+  expect(declaredRelationshipAge('2025-01-02', '2025-01-01')).toEqual({ status: 'unavailable' });
+  expect(declaredRelationshipAge('2025-02-29', '2025-03-01')).toEqual({ status: 'unavailable' });
+
 });
 
 it('returns an empty letter index when there are no letters', async()=>{

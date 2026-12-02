@@ -42,6 +42,19 @@ export function nextCompanionMilestone(start: string, today: string) {
   return { todayIsMilestone: elapsed.landmark, next: { date, targetDays, daysUntil } };
 }
 
+/** The start is an explicit owner declaration, never inferred from retained history. */
+export function declaredRelationshipAge(start: string | undefined, today: string) {
+  if (!start) return { status: 'unavailable' as const };
+  try {
+    const elapsed = elapsedCalendarDays(start, today);
+    if (elapsed.days < 0) return { status: 'unavailable' as const };
+    return { status: 'available' as const, firstChatDate: start, ...elapsed, ...nextCompanionMilestone(start, today) };
+  } catch (error) {
+    if (error instanceof Error && error.message === 'COMPANION_DATE_INVALID') return { status: 'unavailable' as const };
+    throw error;
+  }
+}
+
 export function upcomingPersonalDates(items: readonly PrivatePlanningItem[], today: string, days = 7): DateOccurrence[] {
   const base = Date.parse(today + 'T00:00:00Z');
   if (!Number.isFinite(base) || new Date(base).toISOString().slice(0, 10) !== today

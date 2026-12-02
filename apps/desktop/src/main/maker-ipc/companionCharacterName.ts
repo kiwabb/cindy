@@ -42,6 +42,11 @@ export function readCompanionProfileTimezone(profile: string): string | undefine
     value => /^(?:UTC|[a-z][a-z_+-]*(?:\/[a-z0-9_+-]+)+)$/iu.test(value) && value.length <= 80)?.name;
 }
 
+export function readCompanionFirstChatDate(profile: string): string | undefined {
+  return findNameDeclaration(profile.split(/(\r?\n)/), /^(?:首次对话日期|首次對話日期|First chat date)$/iu,
+    value => /^\d{4}-\d{2}-\d{2}$/.test(value))?.name;
+}
+
 /** The regular timezone declaration is usable on demand without this opt-in. */
 export function readCompanionOwnerClockTimezone(userContext: string): string | undefined {
   const setting = findNameDeclaration(userContext.split(/(\r?\n)/), /^(?:对话时钟|對話時鐘|Share local clock)$/iu,
