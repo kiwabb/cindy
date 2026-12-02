@@ -1406,6 +1406,7 @@ describe.skipIf(!piAvailable)('PiAgent integration (real pi binary + fake gatewa
       let slotReads = 0;
       let available = true;
       const opts = {
+        piCompanionCharacterTimezone: 'Asia/Shanghai',
         readPiCompanionLifeSlot: async () => {
           slotReads += 1;
           return available ? {
@@ -1444,6 +1445,7 @@ describe.skipIf(!piAvailable)('PiAgent integration (real pi binary + fake gatewa
         expect(system(legacy)).toMatch(/^You are (an expert|a) coding assistant/);
         expect(slotReads).toBe(0);
         expect(system(legacy)).not.toContain('<companion_life_plan>');
+        expect(system(legacy)).not.toContain('<companion_character_clock>');
         const resumeSessionId = handle.id;
         await handle.close();
         handle = await agent.startSession({
@@ -1461,6 +1463,7 @@ describe.skipIf(!piAvailable)('PiAgent integration (real pi binary + fake gatewa
         expect(slotReads).toBe(1);
         for (const body of turnRequests) {
           expect(system(body)).toContain('<companion_life_plan>');
+          expect(system(body)).toMatch(/<companion_character_clock>\n[^<]*Asia\/Shanghai[^<]*<\/companion_character_clock>/);
           expect(system(body)).toContain('not a completed action');
           expect(system(body)).toContain('Illustration slot marker');
           expect(system(body)).not.toContain('<plan>');
@@ -1483,6 +1486,7 @@ describe.skipIf(!piAvailable)('PiAgent integration (real pi binary + fake gatewa
         expect(system(automation)).toMatch(/^You are (an expert|a) coding assistant/);
         expect(system(automation)).not.toContain('You are the companion described');
         expect(system(automation)).not.toContain('<companion_life_plan>');
+        expect(system(automation)).not.toContain('<companion_character_clock>');
         expect(slotReads).toBe(1);
         available = false;
         const next = await send('back to owner chat');

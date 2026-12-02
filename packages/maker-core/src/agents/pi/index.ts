@@ -5,7 +5,7 @@ import {
   CINDY_PI_COMPANION_IDENTITY_EXTENSION,
   CINDY_PI_COMPANION_IDENTITY_MODE,
   CINDY_PI_COMPANION_CONTEXT_READY, CINDY_PI_COMPANION_CONTEXT_CLOSED, type PiCompanionTurnContext,
-  CINDY_PI_COMPANION_IDENTITY_SOURCE,
+  CINDY_PI_COMPANION_IDENTITY_SOURCE, samplePiCompanionCharacterClock,
 } from './companion-identity-source.js';
 import { NATIVE_SUBSCRIPTION_ACCOUNT } from '../../interfaces/auth-adapter.js';
 import { getPiExtensionUiCapability } from './extension-ui-capabilities.js';
@@ -8377,7 +8377,14 @@ export class PiAgent extends BaseAgent {
                 if (schedule && (memory?.text.length ?? 0) + JSON.stringify(schedule).length > HOST_TURN_CONTEXT_TEXT_LIMIT) {
                   schedule = undefined;
                 }
-                const context: PiCompanionTurnContext = { companion, schedule, ...(memory ? {
+                const timezone = opts.piCompanionCharacterTimezone;
+                const clock = companion && !remote && !hosted && timezone && !managedPackageRoute.accepted
+                  && !promptText.trimStart().startsWith('/')
+                  ? samplePiCompanionCharacterClock(Date.now(), timezone) : undefined;
+                const clockFits = clock && (memory?.text.length ?? 0)
+                  + (schedule ? JSON.stringify(schedule).length : 0) + JSON.stringify(clock).length <= HOST_TURN_CONTEXT_TEXT_LIMIT;
+                const context: PiCompanionTurnContext = { companion, schedule,
+                  ...(clockFits ? { characterClock: clock } : {}), ...(memory ? {
                   privateMemory: {
                     promptHash: createHash('sha256').update(escapeLeadingSlashCommand(promptText, runtimeCapabilityManifest).trim()).digest('hex'),
                     context: memory,
@@ -8386,7 +8393,7 @@ export class PiAgent extends BaseAgent {
                 if (!managedPackageRoute.accepted) rejectIfCancelled(sendOpts, 'send');
                 await writeCompanionContext(companionIdentityModePath, context);
                 if (!managedPackageRoute.accepted && sendOpts?.signal?.aborted) {
-                  if (memory) await writeCompanionContext(companionIdentityModePath, { companion: false });
+                  if (memory || clockFits) await writeCompanionContext(companionIdentityModePath, { companion: false });
                   rejectIfCancelled(sendOpts, 'send');
                 }
               }

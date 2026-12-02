@@ -2125,6 +2125,8 @@ export interface StartSessionOptions {
    * it must never be converted into natural-language capability claims.
    */
   botRuntimeProfile?: BotRuntimeProfile;
+  /** Explicit fictional character timezone resolved by the host for local Pi owner chat. */
+  piCompanionCharacterTimezone?: string;
   /** Host-only current-slot reader for local Pi owner chat. Never accepts a renderer path. */
   readPiCompanionLifeSlot?: () => Promise<{
     date: string; timezone: string; start: string; end: string; activity: string; outfit?: string; location?: string;

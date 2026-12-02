@@ -16,7 +16,7 @@ import { MemoryStorage, memoryScopeDirName, resolveMemoryScopeKey } from '@cindy
 import type { MakerSessionCreateOpts } from '../sessionRequest';
 import { BOT_IM_CHANNELS_VENDOR_KEY, type BotImChannel } from '../../../shared/botImConnection';
 
-const SOUL = '我是小满，主人的老搭档。\n\n说话简短直接，群里少说话。\n';
+const SOUL = '我是小满，主人的老搭档。\n\n说话简短直接，群里少说话。\n时区：Asia/Shanghai\n';
 
 function seed(
   role: string,
@@ -55,6 +55,7 @@ describe('Pi companion identity is selected by the persisted Bot lane', () => {
     }, { persistSnapshot: false });
     expect(opts.botRuntimeProfile?.piOwnerPrivateChat === true).toBe(enabled);
     expect(typeof opts.readPiCompanionLifeSlot === 'function').toBe(enabled);
+    expect(opts.piCompanionCharacterTimezone).toBe(enabled ? 'Asia/Shanghai' : undefined);
     expect(readLifeSchedule).not.toHaveBeenCalled();
     if (enabled) {
       await opts.readPiCompanionLifeSlot?.();

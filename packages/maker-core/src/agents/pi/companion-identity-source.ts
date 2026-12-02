@@ -11,8 +11,30 @@ export const CINDY_PI_COMPANION_IDENTITY_MODE = 'cindy-companion-identity-mode';
 export const CINDY_PI_COMPANION_CONTEXT_READY = 'cindy:companion-context-ready:';
 export const CINDY_PI_COMPANION_CONTEXT_CLOSED = 'cindy:companion-context-closed:';
 
+/** Sample the character's fictional local clock once for a new root turn. */
+export function samplePiCompanionCharacterClock(now: number, timezone: string) {
+  try {
+    const formatter = new Intl.DateTimeFormat('en-CA', {
+      timeZone: timezone, year: 'numeric', month: '2-digit', day: '2-digit',
+      weekday: 'long', hour: '2-digit', minute: '2-digit', hourCycle: 'h23',
+    });
+    const { year, month, day, weekday, hour, minute } = Object.fromEntries(
+      formatter.formatToParts(now).map(part => [part.type, part.value]),
+    );
+    const localHour = Number(hour);
+    const phase = localHour < 5 || localHour >= 23 ? 'late night / early morning'
+      : localHour < 12 ? 'morning' : localHour < 14 ? 'midday'
+        : localHour < 18 ? 'afternoon' : 'evening / night';
+    return { timezone: formatter.resolvedOptions().timeZone, date: `${year}-${month}-${day}`,
+      time: `${hour}:${minute}`, weekday, phase, deepNight: localHour >= 1 && localHour < 7 };
+  } catch {
+    return undefined;
+  }
+}
+
 export interface PiCompanionTurnContext {
   companion: boolean;
+  characterClock?: ReturnType<typeof samplePiCompanionCharacterClock>;
   schedule?: Awaited<ReturnType<NonNullable<StartSessionOptions['readPiCompanionLifeSlot']>>>;
   privateMemory?: { promptHash: string; context: HostTurnContext };
 }
@@ -50,7 +72,7 @@ export default function companionIdentity(pi: any) {
     });
   }
   pi.on('before_agent_start', (event: { prompt?: string; systemPrompt?: string }) => {
-    let state: { companion?: boolean; schedule?: unknown; privateMemory?: any };
+    let state: { companion?: boolean; schedule?: unknown; characterClock?: { deepNight?: unknown }; privateMemory?: any };
     try {
       state = JSON.parse(readFileSync(contextFile, 'utf8'));
     } catch {
@@ -72,6 +94,13 @@ export default function companionIdentity(pi: any) {
       + 'For this current slot, use the snapshot without querying the schedule tool again. '
       + 'For the full day or another date, use the normal on-demand lookup if available.\n'
         + data + '\n</companion_life_plan>';
+    }
+    if (state.characterClock) {
+      const data = JSON.stringify(state.characterClock).replace(/[<>&]/g, c => '\\u' + c.charCodeAt(0).toString(16).padStart(4, '0'));
+      systemPrompt += '\n\n<companion_character_clock>\n'
+        + 'This clock is for the fictional character only. Use it when referring to your own time of day. It conveys no facts about the owner or completed activities.\n'
+        + (state.characterClock.deepNight === true ? 'For the character’s late-night tone, keep casual replies brief and soft while still answering the user.\n' : '')
+        + data + '\n</companion_character_clock>';
     }
     if (state.privateMemory) {
       const { privateMemory, ...remaining } = state;

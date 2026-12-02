@@ -1,4 +1,4 @@
-import { hasCompanionConversationStyle, readCompanionCharacterName } from './companionCharacterName.js';
+import { hasCompanionConversationStyle, readCompanionCharacterName, readCompanionProfileTimezone } from './companionCharacterName.js';
 import { readCompanionProfilePet } from '../companion-media/profilePet.js';
 import { groupLaneUsesChatWorkspace } from '../../shared/botGroupChat.js';
 import type { CompanionLifeScheduleSlot } from './companionLifeSchedule.js';
@@ -1098,6 +1098,9 @@ export async function hydrateBotProfileRuntime(
     buildBotVolatileTier(promptInput),
   ].filter(Boolean).join('\n\n');
   const piOwnerPrivateChat = opts.agentKind === 'pi' && (row.role === 'canonical' || row.role === 'thread');
+  if (piOwnerPrivateChat && !opts.remoteHostId) {
+    opts.piCompanionCharacterTimezone = readCompanionProfileTimezone(identity);
+  }
   const readLifeSchedule = folderPrompt?.readLifeSchedule;
   if (piOwnerPrivateChat && readLifeSchedule) {
     opts.readPiCompanionLifeSlot = () => readLifeSchedule(identity);

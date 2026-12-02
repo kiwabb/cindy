@@ -18,7 +18,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 vi.setConfig({ testTimeout: 30_000 });
 
 import { CINDY_BRIDGE_EXTENSION_SOURCE } from "../cindy-bridge-source.js";
-import { CINDY_PI_COMPANION_IDENTITY_MODE } from "../companion-identity-source.js";
+import { CINDY_PI_COMPANION_IDENTITY_MODE, samplePiCompanionCharacterClock } from "../companion-identity-source.js";
 import { CINDY_SUBAGENT_EXTENSION_SOURCE } from "../cindy-subagent-source.js";
 import { piCacheRouteKey } from '../cache-compatibility.js';
 import * as piSubagentRuns from '../pi-subagent-runs.js';
@@ -335,6 +335,15 @@ describe("Pi provider-aware model routing", () => {
       rmSync(agentHome, { recursive: true, force: true });
       rmSync(cwd, { recursive: true, force: true });
     }
+  });
+
+  it('samples a companion clock across local midnight and the end of deep night', () => {
+    const at = (hour: number) => samplePiCompanionCharacterClock(Date.UTC(2026, 11, 1, hour), 'Asia/Shanghai');
+    expect(at(18)).toMatchObject({ date: '2026-12-02', time: '02:00', weekday: 'Wednesday',
+      phase: 'late night / early morning', deepNight: true });
+    expect(at(22)).toMatchObject({ time: '06:00', phase: 'morning', deepNight: true });
+    expect(at(23)).toMatchObject({ time: '07:00', phase: 'morning', deepNight: false });
+    expect(samplePiCompanionCharacterClock(Date.UTC(2026, 11, 1), 'Not/A_Timezone')).toBeUndefined();
   });
 
   // Unit, real PiAgent send with RPC and one filesystem fault injected. A
