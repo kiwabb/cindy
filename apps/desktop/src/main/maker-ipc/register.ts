@@ -1272,7 +1272,7 @@ import {
   type HandoffWireMessage,
 } from './agentHandoff.js';
 import { readMessageSourcePluginRelay, sanitizeSourceName } from '@cindy/maker-shared/message-source';
-import { REMOTE_IDEMPOTENT_CLIENT_ID_PREFIX, registerSessionHandoffIpc } from './sessionHandoffIpc.js';
+import { registerSessionHandoffIpc } from './sessionHandoffIpc.js';
 import {
   installLocalAgentVisibleSessionHost,
   hasLocalAgentVisibleRuntime,
@@ -12562,7 +12562,7 @@ export function registerMakerIpc(maker: Maker, options: RegisterMakerIpcOptions)
         const qClientId = explicitClientId ?? createId();
         // 跨电脑派发方通知的重试带同一个 id：已落库或已排队就按已送达返回，不落第二条。
         const durableScriptDelivery = qClientId.startsWith('schedule-delivery:')
-          || qClientId.startsWith(REMOTE_IDEMPOTENT_CLIENT_ID_PREFIX);
+          || qClientId.startsWith('remote-idempotent:'); // = sessionHandoffIpc.ts REMOTE_IDEMPOTENT_CLIENT_ID_PREFIX
         if (durableScriptDelivery) {
           await inputCoordinator.ensureQueueRestored(targetSessionId);
           const persisted = await getPersistedInputClientIds(targetSessionId, [qClientId]);
