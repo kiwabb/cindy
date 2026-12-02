@@ -1,0 +1,15 @@
+diff --git a/dist/VitePlugin.js b/dist/VitePlugin.js
+index 19bcd7afdb49fb3dbdcf99c08de1872523a437f0..8637a961d1fb0ba949b430df7e77be2cac1749db 100644
+--- a/dist/VitePlugin.js
++++ b/dist/VitePlugin.js
+@@ -96,7 +96,9 @@ class VitePlugin extends plugin_base_1.PluginBase {
+                                     return results;
+                                 },
+                             },
+-                        ], { concurrent: true });
++                            // Cindy: one after the other. Both groups share this Node process, and the main
++                            // and renderer graphs together outgrow its heap, so running them at once is slower.
++                        ], { concurrent: false });
+                     }, 'Building production Vite bundles'),
+                 ],
+                 postStart: async (_config, child) => {
