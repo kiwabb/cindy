@@ -121,6 +121,24 @@ export function companionConversationRecap(events: readonly CompanionAffectEvent
   return { days, count: recent.length, topics };
 }
 
+/** Pick a recent conversation thread from existing, source-validated summaries. */
+export function recentCompanionThread(events: readonly CompanionAffectEvent[], now: number) {
+  const candidates = recentAffect(events, now, 2).reverse();
+  let best: (typeof candidates)[number] | undefined;
+  let bestScore = -Infinity;
+  for (const candidate of candidates) {
+    if (!candidate.summary.trim() || ['', 'general', 'greeting'].includes(candidate.topic.trim().toLowerCase())) continue;
+    const score = candidate.intensity + (candidate.sentiment === 'negative' ? 0.5 : 0);
+    if (score > bestScore) {
+      best = candidate;
+      bestScore = score;
+    }
+  }
+  if (!best) return { topic: null };
+  const { topic, id, summary, completedAt } = best;
+  return { topic, eventId: id, summary, completedAt };
+}
+
 /** Aggregate only source-validated events; no match is unknown, not neutral. */
 export function affectTopic(events: readonly CompanionAffectEvent[], topic: string) {
   const key = topic.trim().toLocaleLowerCase('und');

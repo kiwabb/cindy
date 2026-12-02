@@ -1,3 +1,4 @@
+import Database from 'better-sqlite3';
 import { mkdtemp, readFile, readdir, realpath, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
@@ -9,8 +10,7 @@ import { finishCompanionStateTurn, withCompanionStateTurn } from '../nativeTurns
 
 const f = vi.hoisted(() => {
   const fixture = { root: '', db: {} as unknown, canonical: true, epoch: 1, generation: 0,
-    gapRow: undefined as { currentAt: number; previousAt: number } | undefined,
-    queryOne: vi.fn(async (_sql: string, _params: unknown[]) => fixture.gapRow),
+    queryOne: vi.fn(async (_sql: string, _params: unknown[]): Promise<unknown> => undefined),
     letterProfile: true, characterTimezone: 'Asia/Shanghai', userTimezone: 'America/Los_Angeles', durable: true, durableLookups: 0, confirm: vi.fn(async () => true) };
   const select = (fields: Record<string, unknown>) => {
     const chain = { from: () => chain, innerJoin: () => chain, where: () => chain,
@@ -93,21 +93,44 @@ it('registers private owner planning, stages CRUD, and saves only on verified pr
     await reserve(1);
     expect((await call({ action: 'list' })).result).toMatchObject({ revision: 0, items: [] });
     expect((await call({ action: 'conversation_recap' })).result).toMatchObject({ days: 7, count: 0, topics: [] });
-    expect((await call({ action: 'conversation_gap' })).result).toEqual({ status: 'unavailable' });
-    expect(await call({ action: 'conversation_gap', history_scope: 'previous' }))
-      .toMatchObject({ ok: false, errorCode: 'COMPANION_PLANNING_INVALID_INPUT' });
-    const currentAt = Date.UTC(2026, 11, 1, 18);
-    f.gapRow = { currentAt, previousAt: currentAt - 95 * 60_000 };
-    const gap = (await call({ action: 'conversation_gap' })).result;
-    expect(gap).toMatchObject({ status: 'available', elapsedMinutes: 95, interval: 'hours' });
-    expect(f.queryOne).toHaveBeenLastCalledWith(expect.stringContaining('autoResume'), ['session', 'user-1']);
-    const sql = f.queryOne.mock.calls.at(-1)?.[0] ?? '';
-    expect(sql).toContain('rewind_at IS NULL');
-    expect(sql).toContain('cleared_at');
-    expect(sql).not.toMatch(/\bcontent\b/);
-    f.gapRow = { currentAt, previousAt: currentAt };
-    expect((await call({ action: 'conversation_gap' })).result).toMatchObject({ status: 'available', elapsedMinutes: 0, interval: 'minutes' });
-    f.gapRow = undefined;
+    const sqlite = new Database(':memory:');
+    try {
+      sqlite.exec(`
+        CREATE TABLE sessions (id TEXT PRIMARY KEY, cleared_at INTEGER);
+        CREATE TABLE messages (session_id TEXT, client_id TEXT, role TEXT, created_at INTEGER, rewind_at INTEGER, agent_meta TEXT);
+        INSERT INTO sessions VALUES ('session', 1000), ('other', NULL);
+      `);
+      f.queryOne.mockImplementation(async (sql, params) => sqlite.prepare(sql).get(...params));
+      const readGap = async () => (await call({ action: 'conversation_gap' })).result;
+      const insert = sqlite.prepare('INSERT INTO messages VALUES (?, ?, ?, ?, ?, ?)');
+      const currentAt = 6_000_000;
+      insert.run('session', 'cleared', 'user', 1000, null, null);
+      expect(await readGap()).toEqual({ status: 'unavailable' });
+      insert.run('session', 'user-1', 'user', currentAt, null, null);
+      expect(await readGap()).toEqual({ status: 'unavailable' });
+      insert.run('session', 'assistant', 'assistant', currentAt - 1, null, null);
+      insert.run('session', 'rewound', 'user', currentAt - 2, 9, null);
+      insert.run('session', 'resume', 'user', currentAt - 3, null, '{"autoResume":true}');
+      insert.run('session', 'scheduler', 'user', currentAt - 4, null, '{"origin":{"kind":"scheduler"}}');
+      insert.run('session', 'im', 'user', currentAt - 5, null, '{"origin":{"kind":"user","surface":"im"}}');
+      insert.run('session', 'corrupt', 'user', currentAt - 6, null, '{broken');
+      insert.run('other', 'unrelated', 'user', currentAt - 7, null, null);
+      insert.run('session', 'later-row', 'user', currentAt, null, null);
+      insert.run('session', 'prior', 'user', currentAt - 95 * 60_000, null, '{}');
+      expect(await readGap()).toEqual({ status: 'available', elapsedMinutes: 95, interval: 'hours' });
+      sqlite.prepare("UPDATE messages SET created_at = ? WHERE client_id = 'prior'").run(currentAt);
+      // At the same time, only a row positioned before the anchor is eligible.
+      expect(await readGap()).toEqual({ status: 'unavailable' });
+      sqlite.prepare("UPDATE messages SET rowid = 0 WHERE client_id = 'prior'").run();
+      expect(await readGap()).toEqual({ status: 'available', elapsedMinutes: 0, interval: 'minutes' });
+      expect(await call({ action: 'conversation_gap', history_scope: 'previous' }))
+        .toMatchObject({ ok: false, errorCode: 'COMPANION_PLANNING_INVALID_INPUT' });
+      expect(f.queryOne).toHaveBeenLastCalledWith(expect.not.stringMatching(/\bcontent\b/), ['session', 'user-1']);
+    } finally {
+      f.queryOne.mockReset();
+      sqlite.close();
+    }
+    expect((await call({ action: 'open_thread' })).result).toEqual({ topic: null });
     expect(await call({ action: 'conversation_recap', offset: 1 }))
       .toMatchObject({ ok: false, errorCode: 'COMPANION_PLANNING_INVALID_INPUT' });
     const briefInput = { action: 'letter_prepare', occasion: 'anniversary', timezone: 'Asia/Shanghai' };
