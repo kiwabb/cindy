@@ -1,4 +1,5 @@
 const characterLabels = /^(?:角色名(?:称|稱)?|Character name)$/iu;
+const conversationStyleLabels = /^(?:对话风格|對話風格|Conversation style)$/iu;
 const addresseeLabels = /^(?:收信人|收件人|Addressee|User name)$/iu;
 
 function findNameDeclaration(lines: string[], labels: RegExp, validate = isCharacterName): { index: number; prefix: string; name: string } | null | undefined {
@@ -41,16 +42,39 @@ export function readCompanionCharacterTimezone(soul: string): string | undefined
     value => /^(?:UTC|[a-z][a-z_+-]*(?:\/[a-z0-9_+-]+)+)$/iu.test(value) && value.length <= 80)?.name;
 }
 
-/** Preserve the surrounding Markdown, including examples inside fenced blocks. */
 export function withCompanionCharacterName(soul: string, requestedName: string): string {
-  const name = requestedName.trim();
-  if (!isCharacterName(name)) throw new Error('Invalid character name');
+  return withProfileDeclaration(soul, requestedName, characterLabels, 'Character name', isCharacterName);
+}
+
+function isConversationStyle(value: string): boolean {
+  return value.length > 0 && [...value].length <= 300 && !/[\p{Cc}\p{Zl}\p{Zp}]/u.test(value);
+}
+
+export function hasCompanionConversationStyle(soul: string): boolean {
+  return Boolean(findNameDeclaration(soul.split(/(\r?\n)/), conversationStyleLabels, isConversationStyle));
+}
+
+export function withCompanionConversationStyle(soul: string, style: string | null): string {
+  return withProfileDeclaration(soul, style, conversationStyleLabels, 'Conversation style', isConversationStyle);
+}
+
+/** Preserve the surrounding Markdown, including examples inside fenced blocks. */
+function withProfileDeclaration(soul: string, requested: string | null, labels: RegExp, label: string,
+  validate: (value: string) => boolean): string {
+  const value = requested === null ? null : requested.trim();
+  if (value !== null && !validate(value)) throw new Error('Invalid profile declaration');
   const lines = soul.split(/(\r?\n)/);
-  const existing = findNameDeclaration(lines, characterLabels);
-  if (existing === null) throw new Error('Conflicting or invalid character name declarations');
-  if (!existing) return `Character name: ${name}${soul ? (lines[1] ?? '\n') + soul : ''}`;
-  if (existing.name === name) return soul;
+  const existing = findNameDeclaration(lines, labels, validate);
+  if (existing === null) throw new Error('Conflicting or invalid profile declarations');
+  if (value === null) {
+    if (!existing) return soul;
+    if (existing.index === lines.length - 1 && existing.index > 0) lines.splice(existing.index - 1, 2);
+    else lines.splice(existing.index, 2);
+    return lines.join('');
+  }
+  if (!existing) return `${label}: ${value}${soul ? (lines[1] ?? '\n') + soul : ''}`;
+  if (existing.name === value) return soul;
   const trailingSpace = lines[existing.index]!.match(/[ \t]*$/)?.[0] ?? '';
-  lines[existing.index] = existing.prefix + name + trailingSpace;
+  lines[existing.index] = existing.prefix + value + trailingSpace;
   return lines.join('');
 }

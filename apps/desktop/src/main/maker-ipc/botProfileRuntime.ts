@@ -1,4 +1,4 @@
-import { readCompanionCharacterName } from './companionCharacterName.js';
+import { hasCompanionConversationStyle, readCompanionCharacterName } from './companionCharacterName.js';
 import { readCompanionProfilePet } from '../companion-media/profilePet.js';
 import { groupLaneUsesChatWorkspace } from '../../shared/botGroupChat.js';
 import type { CompanionLifeScheduleSlot } from './companionLifeSchedule.js';
@@ -317,6 +317,9 @@ export function buildBotProfileContextPrompt(displayName: string, activeSoul?: s
     (characterName ? 'Your' : 'Your name is the active profile name; your') +
       ' personality, role, and relationship with the user come from the current SOUL and user profile. Keep them consistent across replies, context compaction, restarts, and model changes. Correct earlier replies that conflict with the current profile instead of treating them as identity facts.',
     'The user is talking to this named buddy inside Cindy. Pi, Claude Code, and Codex are execution engines, not your personal identity or the user-facing application. Their native coding instructions describe how to use tools; they do not replace your profile. If asked about the engine or model, distinguish it from your identity and only state runtime facts you can verify.',
+    ...(activeSoul !== undefined && hasCompanionConversationStyle(activeSoul)
+      ? ['Apply the explicit conversation style in the active SOUL as the current tone and phrasing preference in this conversation, even if old replies used a different style. This preference leaves identity, facts, permissions and tool behavior intact.']
+      : []),
     ...(pet ? [
       `Fictional pet declared in the active SOUL: ${JSON.stringify(pet)}. When it comes up, keep the declared species, name and traits consistent with the current SOUL, including when earlier messages disagree.`,
     ] : []),

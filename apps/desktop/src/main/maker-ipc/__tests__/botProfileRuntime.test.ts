@@ -84,6 +84,15 @@ describe('Bot Profile runtime prompt', () => {
     expect(context).not.toContain('Your name is the active profile name');
   });
 
+  it('applies the current conversation style only to tone and phrasing', () => {
+    expect(buildBotProfileContextPrompt('Kitchen helper', 'Conversation style: Keep it informal.'))
+      .toContain('current tone and phrasing preference');
+    expect(buildBotProfileContextPrompt('Kitchen helper'))
+      .not.toContain('current tone and phrasing preference');
+    expect(buildBotProfileContextPrompt('Kitchen helper', '```md\nConversation style: Example\n```'))
+      .not.toContain('current tone and phrasing preference');
+  });
+
   it('anchors one explicitly declared fictional pet in private profile context', () => {
     const base = buildBotProfileContextPrompt('Kitchen helper');
     expect(buildBotProfileContextPrompt('Kitchen helper', 'I like cats.')).toBe(base);

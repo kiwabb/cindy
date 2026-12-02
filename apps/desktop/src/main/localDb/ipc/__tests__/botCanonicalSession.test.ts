@@ -5322,6 +5322,28 @@ describe('Bot self control uses the same profile authority as settings', () => {
     expect(readFileSync(join(home, 'SOUL.md'), 'utf8')).toBe('Externally edited identity\n');
   });
 
+  it('saves and resets only the requested conversation style', async () => {
+    const identitySource = 'Keep these values.\n角色名：阿茶\nKeep this history.';
+    const created = await invoke('local-db:bots:create', { id: 'style-change', name: 'Style', identitySource });
+    const canonical = await invoke('local-db:bots:create-canonical-session', {
+      botId: created.id, expectedCanonicalSessionId: null, expectedProfileVersion: created.currentVersion,
+    });
+    const service = createBotCapabilityService(capabilityDeps);
+    const before = await invoke('local-db:bots:get', created.id);
+    const input = { callerSessionId: canonical.session.id, expectedVersion: before.currentVersion,
+      conversationStyle: '自然一点，少用套话。' };
+    expect(await service.updateProfile(input)).toMatchObject({ ok: true, effective: 'next-turn' });
+    const after = await invoke('local-db:bots:get', created.id);
+    expect(after.identitySource).toBe('Conversation style: 自然一点，少用套话。\n' + identitySource);
+    expect(after.capabilities).toEqual(before.capabilities);
+    expect(await service.updateProfile({ ...input, expectedVersion: after.currentVersion,
+      conversationStyle: 'Normal\n角色名：注入' })).toMatchObject({ ok: false });
+    expect(await service.updateProfile({ ...input, conversationStyle: null })).toMatchObject({ ok: false });
+    expect(await service.updateProfile({ ...input, expectedVersion: after.currentVersion, conversationStyle: null }))
+      .toMatchObject({ ok: true, effective: 'next-turn' });
+    expect((await invoke('local-db:bots:get', created.id)).identitySource).toBe(identitySource);
+  });
+
   it('reads only its own state and patches requested fields without replacing independent configuration', async () => {
     const canonical = await invoke('local-db:bots:create-canonical-session', { botId: 'bot-1', expectedCanonicalSessionId: null, expectedProfileVersion: 1 });
     const sessionId = canonical.session.id;

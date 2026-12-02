@@ -5,11 +5,12 @@ import { and, eq } from 'drizzle-orm';
 import { botProfiles, botProfileVersions, botSessionLinks, sessions } from '../localDb/schema.js';
 import { getDbClient } from '../localDb/client/current.js';
 import { updateBotProfile } from '../localDb/ipc/bots.js';
-import { withCompanionCharacterName } from './companionCharacterName.js';
+import { withCompanionCharacterName, withCompanionConversationStyle } from './companionCharacterName.js';
 import { readBotProfileFolder } from './botProfileFolder.js';
 import { activeOwnerScopeKey, isAppSessionBoundaryPending, ownerScopedUserDataPath } from '../appSessionState.js';
 import { listCustomMcpServers } from '../maker-host/custom-mcp-store.desktop.js';
 import { normalizeBotToolCapabilities } from '../../shared/botCapabilitySelection.js';
+import { buildDefaultBotIdentity } from '../../shared/botProfileDefaults.js';
 import { readBotProjectMode } from '../../shared/botProjectMode.js';
 import { BOT_BASELINE_PLUGIN_IDS } from '../maker-host/plugins/types.js';
 import type { AgentKind, Maker } from '@cindy/maker-core';
@@ -347,13 +348,15 @@ export function createBotCapabilityService(deps: BotCapabilityServiceDeps) {
       }
     },
     async updateProfile(input: Parameters<NonNullable<BotCapabilityCallbacks['updateProfile']>>[0]) {
-      if (input.characterName !== undefined) {
+      const { characterName, conversationStyle } = input;
+      if (characterName !== undefined || conversationStyle !== undefined) {
         try {
           const ctx = await context(input.callerSessionId);
           const userDataDir = ownerScopedUserDataPath();
           if (ctx.role !== 'canonical' || ctx.canonicalSessionId !== input.callerSessionId || ctx.remoteHostId ||
               ctx.version !== input.expectedVersion || input.name !== undefined || input.description !== undefined ||
-              input.identitySource !== undefined || input.modelChain !== undefined) throw new Error('Invalid character name update');
+              input.identitySource !== undefined || input.modelChain !== undefined ||
+              (characterName !== undefined && conversationStyle !== undefined)) throw new Error('Invalid profile declaration update');
           const assertUnchanged = async () => {
             await assertTaskActionCurrent();
             const current = await context(input.callerSessionId);
@@ -367,7 +370,10 @@ export function createBotCapabilityService(deps: BotCapabilityServiceDeps) {
             await assertTaskActionCurrent();
             ctx.assertOwner();
           };
-          const identitySource = withCompanionCharacterName(ctx.identitySource, input.characterName);
+          const patched = conversationStyle !== undefined
+            ? withCompanionConversationStyle(ctx.identitySource, conversationStyle)
+            : withCompanionCharacterName(ctx.identitySource, characterName!);
+          const identitySource = patched.trim() || buildDefaultBotIdentity(ctx.displayName, ctx.description);
           await assertUnchanged();
           if (identitySource !== ctx.identitySource) {
             await updateBotProfile({ id: ctx.botId, identitySource }, ctx.version, assertUnchanged);
@@ -375,9 +381,11 @@ export function createBotCapabilityService(deps: BotCapabilityServiceDeps) {
           ctx.assertOwner();
           const saved = await readBotProfileFolder(userDataDir, ctx.botId, { strict: true });
           ctx.assertOwner();
-          if (saved.identitySource.trim() !== identitySource.trim()) throw new Error('Character name save was not confirmed');
+          if (saved.identitySource.trim() !== identitySource.trim()) throw new Error('Profile declaration save was not confirmed');
           return { ok: true as const, effective: 'next-turn' as const };
         } catch {
+          if (conversationStyle !== undefined) return { ok: false as const, errorCode: 'BOT_CONVERSATION_STYLE_UPDATE_FAILED',
+            message: '未能确认对话风格已保存。请在本机伙伴主对话检查 SOUL 声明和当前伙伴版本后重试。' };
           return { ok: false as const, errorCode: 'BOT_CHARACTER_NAME_UPDATE_FAILED',
             message: '未能确认角色名已保存。请在本机伙伴主对话重试，先检查 SOUL 的角色名声明和当前伙伴版本。' };
         }
