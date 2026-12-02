@@ -168,30 +168,52 @@ it('registers private owner planning, stages CRUD, and saves only on verified pr
 
     await reserve(3);
     expect((await call({ action: 'list' })).result.items).toMatchObject([{ id: created.id, text: 'Fixture corrected' }]);
-    const cancelled = (await call({ action: 'write', expected_revision: 2, command: { action: 'delete', id: created.id } })).result;
+    const fulfill = { action: 'fulfill_wish', command: { action: 'status', id: created.id, status: 'fulfilled' } };
+    const confirmCount = f.confirm.mock.calls.length;
+    expect(await call({ ...fulfill, command: { ...fulfill.command, status: 'dismissed' } }))
+      .toMatchObject({ ok: false, errorCode: 'COMPANION_PLANNING_INVALID_INPUT' });
+    expect(f.confirm).toHaveBeenCalledTimes(confirmCount);
+    const cancelled = (await call(fulfill)).result;
     expect(cancelled.status).toBe('staged');
     finish('failed');
     finish('completed');
     await waitReceipt(cancelled.operationId, 'not_saved');
     await reserve(4);
     expect((await call({ action: 'list' })).result.items).toHaveLength(1);
-    expect((await call({ action: 'write', expected_revision: 2, command: { action: 'delete', id: created.id } })).result.status).toBe('staged');
+    const approvedFulfillment = (await call({ action: 'fulfill_wish', command: {
+      action: 'by_name', operation: 'status', kind: 'wish', name: 'Fixture corrected', status: 'fulfilled',
+    } })).result;
+    expect(approvedFulfillment).toMatchObject({ status: 'staged' });
+    expect(f.confirm).toHaveBeenLastCalledWith('session', 'companion_planning', {
+      command: fulfill.command, target: 'Fixture corrected',
+    });
+    expect((await call({ action: 'list' })).result.items).toMatchObject([{ id: created.id, status: 'pending' }]);
     finish('completed');
     await waitRevision(3);
+    await waitReceipt(approvedFulfillment.operationId, 'saved');
 
     await reserve(5);
+    expect((await call({ action: 'list' })).result.items).toMatchObject([{ id: created.id, status: 'fulfilled' }]);
+    const confirmationsBeforeRepeat = f.confirm.mock.calls.length;
+    expect((await call(fulfill)).result).toMatchObject({ status: 'already_fulfilled', id: created.id });
+    expect(f.confirm).toHaveBeenCalledTimes(confirmationsBeforeRepeat);
+    expect((await call({ action: 'write', expected_revision: 3, command: { action: 'delete', id: created.id } })).result.status).toBe('staged');
+    finish('completed');
+    await waitRevision(4);
+
+    await reserve(6);
     expect((await call({ action: 'list' })).result.items).toEqual([]);
     f.durable = false;
     const before = f.durableLookups;
-    const missing = (await call({ action: 'write', expected_revision: 3, command: { action: 'put', item } })).result;
+    const missing = (await call({ action: 'write', expected_revision: 4, command: { action: 'put', item } })).result;
     expect(missing.status).toBe('staged');
     finish('completed');
     await waitReceipt(missing.operationId, 'not_saved');
     expect(f.durableLookups).toBe(before + 1);
     f.durable = true;
-    await reserve(6);
-    expect((await call({ action: 'list' })).result).toMatchObject({ revision: 3, items: [] });
-    const write = { action: 'write', expected_revision: 3, command: { action: 'put', item } };
+    await reserve(7);
+    expect((await call({ action: 'list' })).result).toMatchObject({ revision: 4, items: [] });
+    const write = { action: 'write', expected_revision: 4, command: { action: 'put', item } };
     const controller = new AbortController();
     let decide!: (approved: boolean) => void;
     const confirmation = new Promise<boolean>(resolve => { decide = resolve; });
@@ -205,14 +227,14 @@ it('registers private owner planning, stages CRUD, and saves only on verified pr
     const beforeRevocation = f.durableLookups;
     finish('completed');
 
-    await reserve(7);
-    expect((await call({ action: 'write', expected_revision: 3, command: { action: 'put', item } })).result.status).toBe('staged');
+    await reserve(8);
+    expect((await call({ action: 'write', expected_revision: 4, command: { action: 'put', item } })).result.status).toBe('staged');
     f.epoch++;
     finish('completed');
     expect(f.durableLookups).toBe(beforeRevocation);
 
-    await reserve(8);
-    expect((await call({ action: 'list' })).result).toMatchObject({ revision: 3, items: [] });
+    await reserve(9);
+    expect((await call({ action: 'list' })).result).toMatchObject({ revision: 4, items: [] });
     f.canonical = false;
     expect(await call({ action: 'list' })).toMatchObject({ ok: false, errorCode: 'CAPABILITY_NOT_AVAILABLE' });
   } finally {
