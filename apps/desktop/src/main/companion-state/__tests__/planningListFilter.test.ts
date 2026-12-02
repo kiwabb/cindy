@@ -54,6 +54,16 @@ it('calculates elapsed calendar days and original relationship landmarks', async
   expect(declaredRelationshipAge(readCompanionFirstChatDate(''), '2025-01-07')).toEqual({ status: 'unavailable' });
   expect(declaredRelationshipAge('2025-01-02', '2025-01-01')).toEqual({ status: 'unavailable' });
   expect(declaredRelationshipAge('2025-02-29', '2025-03-01')).toEqual({ status: 'unavailable' });
+  const { prepareLetterBrief } = await import('../letterBrief.js');
+  const today = '2025-01-07';
+  const now = Date.parse(today);
+  const firstChatDate = readCompanionFirstChatDate(declaration);
+  expect(prepareLetterBrief('anniversary', today, now, [], { elapsedDays: 2, firstChatDate }))
+    .toMatchObject({ elapsedDays: 2, relationshipAgeDays: 7 });
+  expect(prepareLetterBrief('anniversary', today, now, [], {})).not.toHaveProperty('relationshipAgeDays');
+  expect(prepareLetterBrief('anniversary', today, now, [], { firstChatDate: '2025-02-29' }))
+    .not.toHaveProperty('relationshipAgeDays');
+
 
 });
 

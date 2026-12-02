@@ -588,7 +588,9 @@ export function createDesktopPlanningTool(deps: {
         if (await readCanonical() !== botId) throw Error('COMPANION_PLANNING_SCOPE_CHANGED');
         assertToolTurn(); assertScope();
         return { ...calendar, ...prepareLetterBrief(input.occasion!, calendar.today, now,
-          projectCompanionAffect(binding, events, now).timeline, elapsedDays, readLetterNames(profile)) };
+          projectCompanionAffect(binding, events, now).timeline,
+          { elapsedDays, firstChatDate: readCompanionFirstChatDate(readPlanningUserContext(profile)) },
+          readLetterNames(profile)) };
       });
     }
     if (input.action === 'relationship_age') {

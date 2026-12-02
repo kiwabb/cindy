@@ -1,4 +1,5 @@
 import type { CompanionAffectEvent } from './affectTimeline.js';
+import { declaredRelationshipAge } from './originalOutreach.js';
 
 export type LetterOccasion = 'anniversary' | 'reunion' | 'comfort' | 'celebrate' | 'apology' | 'freeform';
 const approach: Record<LetterOccasion, string> = {
@@ -12,9 +13,11 @@ const approach: Record<LetterOccasion, string> = {
 
 /** Read-only writing context. The caller supplies only authorized data. */
 export function prepareLetterBrief(occasion: LetterOccasion, today: string, now: number,
-  events: readonly CompanionAffectEvent[], elapsedDays?: number,
+  events: readonly CompanionAffectEvent[], dates: { elapsedDays?: number; firstChatDate?: string },
   names: { senderName?: string; recipientName?: string } = {}) {
   if (!Object.hasOwn(approach, occasion) || !Number.isFinite(now)) throw Error('COMPANION_PLANNING_INVALID_INPUT');
+  const { elapsedDays, firstChatDate } = dates;
+  const age = declaredRelationshipAge(firstChatDate, today);
   const recent = events.filter(event => event.completedAt <= now && event.completedAt >= now - 7 * 86400_000)
     .sort((a, b) => a.completedAt - b.completedAt || a.id.localeCompare(b.id)).at(-1);
   const weekday = new Intl.DateTimeFormat('en', { weekday: 'long', timeZone: 'UTC' })
@@ -26,6 +29,7 @@ export function prepareLetterBrief(occasion: LetterOccasion, today: string, now:
       names.recipientName ? '用已声明的收信称呼开头。' : '没有明确的收信称呼时，用自然的称呼，不猜名字。',
       names.senderName ? '用角色名落款。' : '没有明确的落款名时，不猜名字。',
     ],
+    ...(age.status === 'available' ? { relationshipAgeDays: age.days } : {}),
     ...(recent ? { recentSentiment: recent.sentiment } : {}),
     ...(elapsedDays !== undefined && elapsedDays >= 0 ? { elapsedDays } : {}) };
 }
