@@ -11,7 +11,7 @@ import { readSessionQuota } from './sessionQuota.js';
 import { createSessionToolCatalogExecutor } from '../maker-ipc/sessionToolCatalog.js';
 import { updateProjectInfo } from '../localDb/ipc/projectAliases.js';
 import { deviceName } from '../device-link/deviceName';
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { permissionModeOrAsk } from '@cindy/maker-shared/permission-mode';
 import { gateBuiltinMcpProviders } from './provider-gate.js';
 import { createIMessageMcpServer } from './imessageMcpServer';
@@ -142,7 +142,7 @@ import {
   saveBotSkillForSession,
 } from '../maker-ipc/botSkillService.js';
 import { captureBotCreatedTaskResponsibility } from '../maker-ipc/botTaskCreation.js';
-import { dispatcherNoticeTaskCreated, dispatcherNoticeTaskMessage } from '../dispatcher-notice/hooks.js';
+import { dispatcherNoticeTaskCreated, dispatcherNoticeTaskMessage, installDispatcherNoticeRemoteSender } from '../dispatcher-notice/hooks.js';
 import { runBotProjectsTool } from '../maker-ipc/botLinkedProjects.js';
 import { captureDataOwnerBroadcastScope } from '../device-link/broadcast-tap.js';
 import {
@@ -328,6 +328,35 @@ export function createDesktopMcpProviders(deps: DesktopMcpProvidersDeps): LiziMc
       : [];
     return { sessionId: dispatcherSessionId, ...(row?.title ? { title: row.title } : {}) };
   };
+  /**
+   * 派发方通知：请对方电脑在任务停下、出错、提问时通知回这个对话。对话属于伙伴时带上伙伴 id，
+   * 对方据此把提问转交给伙伴。读失败只少带伙伴 id（问题照旧给主人），不影响投递。
+   */
+  const remoteNoticeRequest = async (dispatcherSessionId: string | undefined) => {
+    if (!dispatcherSessionId) return undefined;
+    const [link] = await (tryGetDbClient()?.drizzle.select({ botId: botSessionLinks.botId }).from(botSessionLinks)
+      .where(and(eq(botSessionLinks.sessionId, dispatcherSessionId), isNull(botSessionLinks.archivedAt))).limit(1)
+      .catch(() => []) ?? []);
+    return link?.botId ? { botId: link.botId } : {};
+  };
+  /** 对方电脑不支持自动通知时给调用方的一句话兜底。 */
+  const noAutoNotice = (result: { dispatcherNotice: boolean }) => result.dispatcherNotice ? {} : { noAutoNotice: true as const };
+  // 任务所在电脑把派发方通知送回另一台电脑上的派发方对话：同一条跨电脑投递通路，来源是这件任务。
+  // 不带「用户原话」回执（这是宿主发出的状态，不是任务代用户转达）；同一条通知重试时 key 不变，对方去重。
+  if (deps.historyRemote) {
+    const noticeHandoff = createRemoteSessionHandoff({ captureAccess: deps.historyRemote.captureAccess, invoke: deps.invokeRemote });
+    installDispatcherNoticeRemoteSender(async ({ target, noticeId, text, taskId, taskTitle }) => {
+      const result = await noticeHandoff({ deviceId: target.deviceId, sessionId: target.sessionId }, {
+        message: text,
+        sender: async () => ({ sessionId: taskId, ...(taskTitle ? { title: taskTitle } : {}) }),
+        idempotencyKey: createHash('sha256').update(noticeId).digest('hex').slice(0, 40),
+      });
+      if (result.ok) return 'delivered';
+      // 没发出（离线、没开远程控制、连不上、本机账号切换中）或结果不确定：进待发区再试；其余是对方明确不收。
+      return ['REMOTE_DEVICE_OFFLINE', 'REMOTE_DISABLED', 'REMOTE_UNAVAILABLE', 'HOST_NOT_READY', 'DELIVERY_UNKNOWN']
+        .includes(result.errorCode) ? 'retry' : 'rejected';
+    });
+  }
 
   const readTaskDigest = createTaskDigestReader(createDesktopTaskDigestDeps({
     invokeRemote: deps.invokeRemote,
@@ -1195,13 +1224,15 @@ export function createDesktopMcpProviders(deps: DesktopMcpProvidersDeps): LiziMc
       ...(remoteSessionHandoff
         ? {
             sendToRemoteSession: async ({ deviceId, sessionId, message, dispatcherSessionId }) => {
+              const dispatcherNotice = await remoteNoticeRequest(dispatcherSessionId);
               const result = await remoteSessionHandoff({ deviceId, sessionId }, {
                 message, sender: () => remoteHandoffSender(dispatcherSessionId),
+                ...(dispatcherNotice ? { dispatcherNotice } : {}),
               });
               if (!result.ok) return result;
               if (dispatcherSessionId) dispatcherNoticeTaskMessage(dispatcherSessionId, { deviceId, sessionId });
               if (result.wakeKind === 'created') return { ok: false, errorCode: 'DELIVERY_UNKNOWN', message: 'Unexpected creation receipt for an existing task.' };
-              return { ...result, wakeKind: result.wakeKind };
+              return { ...result, wakeKind: result.wakeKind, ...(dispatcherSessionId ? noAutoNotice(result) : {}) };
             },
           }
         : {}),
@@ -1226,8 +1257,10 @@ export function createDesktopMcpProviders(deps: DesktopMcpProvidersDeps): LiziMc
           const id = randomUUID();
           const qualifiedId = `${device}::${id}`;
           let recordCreation: Awaited<ReturnType<typeof captureBotCreatedTaskResponsibility>> = null;
+          const dispatcherNotice = await remoteNoticeRequest(dispatcherSessionId);
           const result = await remoteSessionHandoff({ deviceId: device, sessionId: id }, {
             message, sender: () => remoteHandoffSender(dispatcherSessionId),
+            ...(dispatcherNotice ? { dispatcherNotice } : {}),
             create: async () => {
               if (isSessionSharedTaskActive(dispatcherSessionId)) throw new Error('Shared tasks cannot create remote tasks');
               const [source] = await getDbClient().drizzle.select({ permissionMode: sessions.permissionMode })
@@ -1242,7 +1275,7 @@ export function createDesktopMcpProviders(deps: DesktopMcpProvidersDeps): LiziMc
           if (!result.ok) return { ...result,
             ...(['DELIVERY_UNKNOWN', 'CREATED_NOT_DELIVERED'].includes(result.errorCode)
               ? { recoverySessionId: qualifiedId, message: `${result.message} Recovery target_session_id: ${qualifiedId}. Do not repeat create.` } : {}) };
-          const accepted = { ...result, targetSessionId: qualifiedId, targetDeviceId: device };
+          const accepted = { ...result, targetSessionId: qualifiedId, targetDeviceId: device, ...noAutoNotice(result) };
           // Opened from a group: the group shows the task as a card (bot-group-chat.md §10).
           reportGroupTaskCreated(dispatcherSessionId, { taskId: id, deviceId: device, title: result.targetTitle || title?.trim() || normalizeAutoTitle(message) });
           if (recordCreation) {

@@ -9,6 +9,12 @@
 import {
   forwardTarget,
   LOCAL_DEVICE,
+  noteRemoteInput,
+  OUTBOX_MAX_AGE_MS,
+  OUTBOX_MAX_ATTEMPTS,
+  outboxRetryDelayMs,
+  type OutboxEntry,
+  type NoticeKind,
   onDispatchFailed,
   onQuestionForwarded,
   onInteractionResolved,
@@ -62,6 +68,9 @@ export interface ProjectionFacts {
 
 export type TargetState = 'available' | 'unavailable' | 'unsupported';
 
+/** 发往另一台电脑的结果：送到了；没送到但可以再试（离线、没开远程控制、结果不确定）；对方明确不收。 */
+export type RemoteOutcome = 'delivered' | 'retry' | 'rejected';
+
 
 
 export interface DispatcherNoticeDeps {
@@ -99,19 +108,38 @@ export interface DispatcherNoticeDeps {
     withdraw(target: DispatcherRef, clientId: string): void;
   };
   alertOwner(input: { taskId: string; title: string; body: string; eventId: string }): void;
+  /** 另一台电脑上的派发方：经远程控制通道投递（noticeId 重试时不变，对方据此去重）。缺省 = 本机不支持跨电脑通知。 */
+  remote?: {
+    send(input: { target: DispatcherRef; noticeId: string; text: string; taskId: string; taskTitle: string }): Promise<RemoteOutcome>;
+    /** 对方电脑当前是否在线（离线时待发区不白试，等它上线）。 */
+    isOnline(deviceId: string): boolean;
+    /** 本机在对方眼里的设备 id：通知里用 `本机id::任务id` 指代任务，对方才能直接回信或查看。 */
+    selfDeviceId(): string | null;
+  };
+  /** 稍后再做一次（默认 setTimeout）；测试注入以便同步推进。 */
+  later?(ms: number, run: () => void): void;
 }
 
 const OWNER_ALERT = {
   zh: {
     unavailable: (title: string) => `任务「${title}」有状态变化，但派发它的对话已归档、删除或暂停，请直接查看任务。`,
+    remoteFailed: (title: string) => `任务「${title}」有状态变化，但没能通知到另一台电脑上派发它的对话，请直接查看任务。`,
   },
   en: {
     unavailable: (title: string) => `Task "${title}" changed state, but the conversation that dispatched it is archived, deleted or paused. Check the task.`,
+    remoteFailed: (title: string) => `Task "${title}" changed state, but the conversation on another computer that dispatched it could not be notified. Check the task.`,
   },
 } as const;
 
+/** 对方离线时，待发区多久醒一次（只核对是否过期，不发）。 */
+const OUTBOX_OFFLINE_CHECK_MS = 30 * 60_000;
+
 export function createDispatcherNoticeService(deps: DispatcherNoticeDeps) {
   const chains = new Map<string, Promise<void>>();
+  const later = deps.later ?? ((ms: number, run: () => void) => { const timer = setTimeout(run, ms); timer.unref?.(); });
+  /** 待发区里有通知的任务 → 最早该处理的时刻（内存索引；启动扫描时从磁盘补齐）。 */
+  const outboxDue = new Map<string, number>();
+  let flushTimerAt: number | null = null;
   /** 还挂着请求的任务（内存索引，给高频的投影回调做快速过滤）。 */
   const open = new Set<string>();
   /** 已处理过的投递失败（同一条输入只通知一次；进程内即可，重启后横幅也会重来一次由去重 id 兜住）。 */
@@ -132,8 +160,45 @@ export function createDispatcherNoticeService(deps: DispatcherNoticeDeps) {
   /** 每一步的环境：排队探测。 */
   const env: CoreEnv = { queued };
 
+  const taskRefFor = (target: DispatcherRef, taskId: string): string => {
+    if (target.deviceId === LOCAL_DEVICE) return taskId;
+    const self = deps.remote?.selfDeviceId();
+    return self ? `${self}::${taskId}` : taskId;
+  };
+
+  async function sendRemote(taskId: string, entry: { id: string; kind: NoticeKind; target: DispatcherRef; text: string; title: string }): Promise<RemoteOutcome> {
+    if (!deps.remote) return 'rejected';
+    let outcome: RemoteOutcome;
+    try {
+      outcome = await deps.remote.send({ target: entry.target, noticeId: entry.id, text: entry.text, taskId, taskTitle: entry.title });
+    } catch {
+      outcome = 'retry';
+    }
+    // 与本机投递同一行日志（不记正文），多记目标电脑与结果。
+    deps.log.info('dispatcher notice delivered', { taskId, targetDeviceId: entry.target.deviceId,
+      targetSessionId: entry.target.sessionId, kind: entry.kind, remote: true, outcome, at: deps.now() });
+    return outcome;
+  }
+
+  function trackOutbox(taskId: string, entries: readonly OutboxEntry[] | undefined): void {
+    if (!entries?.length) { outboxDue.delete(taskId); return; }
+    outboxDue.set(taskId, Math.min(...entries.map(entry => Math.min(entry.nextAt, entry.createdAt + OUTBOX_MAX_AGE_MS))));
+    scheduleFlush();
+  }
+
+  function scheduleFlush(): void {
+    if (!outboxDue.size) return;
+    const due = Math.min(...outboxDue.values());
+    if (flushTimerAt !== null && flushTimerAt <= due) return;
+    flushTimerAt = due;
+    later(Math.max(1_000, due - deps.now()), () => {
+      if (flushTimerAt === due) flushTimerAt = null;
+      void flushOutbox();
+    });
+  }
+
   /** 执行动作；返回所有投递是否都被接收（转交提问据此决定是否退回卡片）。 */
-  async function apply(taskId: string, actions: NoticeAction[], options: { alertOnFailure?: boolean } = {}): Promise<boolean> {
+  async function apply(taskId: string, actions: NoticeAction[], options: { alertOnFailure?: boolean; outboxOnFailure?: boolean } = {}): Promise<boolean> {
     if (!actions.length) return true;
     let allDelivered = true;
     const alertOnFailure = options.alertOnFailure ?? true;
@@ -145,10 +210,27 @@ export function createDispatcherNoticeService(deps: DispatcherNoticeDeps) {
         continue;
       }
       const { notice } = action;
-      const text = buildNoticeText(notice, { title, lang });
+      const text = buildNoticeText(notice, { title, lang, taskRef: taskRefFor(notice.target, taskId) });
+      if (notice.target.deviceId !== LOCAL_DEVICE) {
+        // 另一台电脑：经远程控制通道送进那边的对话；没送到就进待发区，对方上线或本机重启时补送。
+        const outcome = await sendRemote(taskId, { id: notice.id, kind: notice.kind, target: notice.target, text, title });
+        if (outcome === 'delivered') continue;
+        allDelivered = false;
+        if (outcome === 'retry' && (options.outboxOnFailure ?? true)) {
+          const now = deps.now();
+          const entry: OutboxEntry = { id: notice.id, kind: notice.kind, target: notice.target, text, title,
+            createdAt: now, attempts: 1, nextAt: now + outboxRetryDelayMs(1) };
+          const written = await deps.store.update(taskId, current => ({ ...current,
+            outbox: [...(current.outbox ?? []).filter(item => item.id !== entry.id), entry] }));
+          trackOutbox(taskId, written?.outbox);
+          continue;
+        }
+        if (alertOnFailure) deps.alertOwner({ taskId, title, body: OWNER_ALERT[lang].remoteFailed(clip(title, 80)), eventId: notice.id });
+        continue;
+      }
       const state = await deps.targetState(notice.target);
       if (state !== 'available') {
-        // 派发方对话已归档 / 删除 / 伙伴暂停，或第一期还不支持的远程派发方：改给主人发系统提醒。
+        // 派发方对话已归档 / 删除 / 伙伴暂停：改给主人发系统提醒。
         allDelivered = false;
         if (alertOnFailure) deps.alertOwner({ taskId, title, body: OWNER_ALERT[lang].unavailable(clip(title, 80)), eventId: notice.id });
         continue;
@@ -226,6 +308,50 @@ export function createDispatcherNoticeService(deps: DispatcherNoticeDeps) {
       ...(result ? { result } : {}), ...(error ? { error } : {}) }, deps.now(), env));
   }
 
+  /**
+   * 补送待发区：deviceId 给定时是那台电脑刚上线，它的通知不等重试时刻立即补送；all 是本机刚重启，全部补送一轮；
+   * 否则只处理到期的。
+   * 对方离线时不发（不计次数），只核对是否已满 24 小时。发满 8 次或满 24 小时：提醒主人后丢弃。
+   */
+  function flushOutbox(scope: { deviceId?: string; all?: boolean } = {}): Promise<void> {
+    const { deviceId } = scope;
+    return Promise.all([...outboxDue.keys()].map(taskId => serial(taskId, async () => {
+      const record = await deps.store.read(taskId);
+      const entries = record.outbox ?? [];
+      if (!entries.length) { trackOutbox(taskId, entries); return; }
+      const lang = deps.language();
+      const changes = new Map<string, OutboxEntry | null>();
+      for (const entry of entries) {
+        const now = deps.now();
+        const drop = () => {
+          changes.set(entry.id, null);
+          deps.log.warn('dispatcher notice dropped', { taskId, targetDeviceId: entry.target.deviceId, kind: entry.kind, attempts: entry.attempts });
+          deps.alertOwner({ taskId, title: entry.title, body: OWNER_ALERT[lang].remoteFailed(clip(entry.title, 80)), eventId: entry.id });
+        };
+        if (now - entry.createdAt >= OUTBOX_MAX_AGE_MS) { drop(); continue; }
+        const forced = scope.all === true || (deviceId !== undefined && entry.target.deviceId === deviceId);
+        if (!forced && entry.nextAt > now) continue;
+        if (!deps.remote?.isOnline(entry.target.deviceId)) {
+          changes.set(entry.id, { ...entry, nextAt: now + OUTBOX_OFFLINE_CHECK_MS });
+          continue;
+        }
+        const outcome = await sendRemote(taskId, entry);
+        const attempts = entry.attempts + 1;
+        if (outcome === 'delivered') { changes.set(entry.id, null); continue; }
+        if (outcome === 'rejected' || attempts >= OUTBOX_MAX_ATTEMPTS) { drop(); continue; }
+        changes.set(entry.id, { ...entry, attempts, nextAt: deps.now() + outboxRetryDelayMs(attempts) });
+      }
+      if (!changes.size) { trackOutbox(taskId, entries); return; }
+      const written = await deps.store.update(taskId, current => ({ ...current,
+        outbox: (current.outbox ?? []).flatMap(item => {
+          if (!changes.has(item.id)) return [item];
+          const next = changes.get(item.id);
+          return next ? [next] : [];
+        }) }));
+      trackOutbox(taskId, written?.outbox);
+    }))).then(() => undefined);
+  }
+
   return {
     /** 灵动岛规范活动变化。 */
     onActivity(transition: ActivityTransition): Promise<void> {
@@ -285,6 +411,32 @@ export function createDispatcherNoticeService(deps: DispatcherNoticeDeps) {
       return serial(taskId, () => update(taskId, record => recordDispatch(record, dispatcher, notify, deps.now())));
     },
 
+    /**
+     * 另一台电脑发来的请求带了「停下时通知回来」：投递前记下（新建任务时同时记派发关系）。
+     * 必须先于这一轮的归类，调用方在把消息交给本机投递之前同步调用。
+     */
+    noteRemoteDispatch(note: { taskId: string; dispatcher: DispatcherRef; created: boolean; clientId: string }): Promise<void> {
+      return serial(note.taskId, async () => {
+        if (note.dispatcher.deviceId === LOCAL_DEVICE) return;
+        // 与本机同一条规则：普通任务之间互发不建立归属，只认伙伴发来的消息和新建这件任务的对话。
+        if (!note.created && !note.dispatcher.botId) return;
+        if (!note.created && deps.isEligibleTask && !(await deps.isEligibleTask(note.taskId))) return;
+        const now = deps.now();
+        await update(note.taskId, record => noteRemoteInput(note.created ? recordDispatch(record, note.dispatcher, true, now) : record,
+          { clientId: note.clientId, sender: note.dispatcher, at: now }));
+      });
+    },
+
+    /** 另一台电脑上线：把发给它的待发通知立即补送。 */
+    onPeerOnline(deviceId: string): Promise<void> {
+      return flushOutbox({ deviceId });
+    },
+
+    /** 处理到期的待发通知（定时器与测试用）。 */
+    flushOutbox(): Promise<void> {
+      return flushOutbox();
+    },
+
     /** 某个任务用 send_to_session 给另一个对话发了消息：如果它正替这个对话干活，就算已自己回信。 */
     noteTaskMessage(senderTaskId: string, target: DispatcherRef): Promise<void> {
       return serial(senderTaskId, async () => {
@@ -300,6 +452,8 @@ export function createDispatcherNoticeService(deps: DispatcherNoticeDeps) {
     async restartScan(): Promise<void> {
       const records = await deps.store.list();
       for (const record of records) if (record.chain) open.add(record.taskId);
+      // 本机重启：待发区里的通知立即补送一轮（对方离线的跳过、不计次数）。
+      for (const record of records) if (record.outbox?.length) outboxDue.set(record.taskId, 0);
       await Promise.all(records.map(record => serial(record.taskId, async () => {
         if (!(await deps.isTaskLive(record.taskId))) {
           await deps.store.remove(record.taskId);
@@ -313,6 +467,7 @@ export function createDispatcherNoticeService(deps: DispatcherNoticeDeps) {
         };
         await update(record.taskId, (current, env) => onRestart(current, facts, deps.now(), env));
       })));
+      await flushOutbox({ all: true });
     },
 
     /**
@@ -328,7 +483,9 @@ export function createDispatcherNoticeService(deps: DispatcherNoticeDeps) {
         await syncInputs(taskId, { startedAtMs: deps.turnStartedAt?.(taskId) ?? null });
         const record = await deps.store.read(taskId);
         const target = forwardTarget(record);
-        if (!target || target.deviceId !== LOCAL_DEVICE || (await deps.targetState(target)) !== 'available') return;
+        if (!target || (await deps.targetState(target)) !== 'available') return;
+        // 另一台电脑上的伙伴：本机不支持跨电脑投递时照旧弹卡片。
+        if (target.deviceId !== LOCAL_DEVICE && !deps.remote) return;
         let actions: NoticeAction[] = [];
         const written = await deps.store.update(taskId, current => {
           const step = onQuestionForwarded(current, interaction, deps.now(), env);
@@ -337,7 +494,8 @@ export function createDispatcherNoticeService(deps: DispatcherNoticeDeps) {
         });
         if (written?.chain) open.add(taskId);
         const carriesQuestion = actions.some(action => action.type === 'deliver' && action.notice.forwarded === true);
-        const delivered = await apply(taskId, actions, { alertOnFailure: false }) && carriesQuestion;
+        // 转交没送到（包括另一台电脑离线）就退回卡片给主人，不进待发区：问题不能没人接。
+        const delivered = await apply(taskId, actions, { alertOnFailure: false, outboxOnFailure: false }) && carriesQuestion;
         if (!delivered) {
           // 没送到：撤掉转交标记，照旧弹卡片给主人。
           await deps.store.update(taskId, current => current.chain

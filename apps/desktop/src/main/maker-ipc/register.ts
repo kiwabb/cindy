@@ -712,7 +712,7 @@ import {
   type OrcaWorkerPermissionMode,
 } from '../../shared/orca-worker-permission-mode.js';
 import { t } from '../i18n.desktop.js';
-import { dispatcherNoticeInterceptQuestion, dispatcherNoticeOnProjection, installDispatcherNoticeBridge } from '../dispatcher-notice/hooks.js';
+import { dispatcherNoticeInterceptQuestion, dispatcherNoticeOnProjection, dispatcherNoticeRemoteDispatch, installDispatcherNoticeBridge } from '../dispatcher-notice/hooks.js';
 import { createLogger } from '../logger.js';
 import { createSessionActionRuntime, type SessionRuntimeAction } from './sessionActionRuntime.js';
 import {
@@ -1272,7 +1272,7 @@ import {
   type HandoffWireMessage,
 } from './agentHandoff.js';
 import { readMessageSourcePluginRelay, sanitizeSourceName } from '@cindy/maker-shared/message-source';
-import { registerSessionHandoffIpc } from './sessionHandoffIpc.js';
+import { REMOTE_IDEMPOTENT_CLIENT_ID_PREFIX, registerSessionHandoffIpc } from './sessionHandoffIpc.js';
 import {
   installLocalAgentVisibleSessionHost,
   hasLocalAgentVisibleRuntime,
@@ -12560,7 +12560,9 @@ export function registerMakerIpc(maker: Maker, options: RegisterMakerIpcOptions)
       if (params.files?.length || params.contextFiles?.length || params.forceQueue || verifiedOwnerRequestText(params.autoReviewUserText) !== undefined || explicitClientId?.startsWith('bot-dm:') || explicitClientId?.startsWith(BOT_GROUP_CLIENT_ID_PREFIX) || explicitClientId?.startsWith('bot-authorization-resume:') || inputCoordinator.shouldQueueNewTurn(targetSessionId) || agentSwitchPending.get(targetSessionId)) {
         lockStage = 'enqueue-queued-message';
         const qClientId = explicitClientId ?? createId();
-        const durableScriptDelivery = qClientId.startsWith('schedule-delivery:');
+        // 跨电脑派发方通知的重试带同一个 id：已落库或已排队就按已送达返回，不落第二条。
+        const durableScriptDelivery = qClientId.startsWith('schedule-delivery:')
+          || qClientId.startsWith(REMOTE_IDEMPOTENT_CLIENT_ID_PREFIX);
         if (durableScriptDelivery) {
           await inputCoordinator.ensureQueueRestored(targetSessionId);
           const persisted = await getPersistedInputClientIds(targetSessionId, [qClientId]);
@@ -13197,6 +13199,7 @@ export function registerMakerIpc(maker: Maker, options: RegisterMakerIpcOptions)
       broadcastCreated: broadcastSessionCreated,
     }),
     send: (params) => sendToSessionInternal(params),
+    noteDispatch: (note) => dispatcherNoticeRemoteDispatch(note),
     validate: async (deviceId, input) => {
       const response = await invokeBotPeer(deviceId, 'maker:session:handoff', [{ action: 'validate-task-action', ...input }]);
       const result = response.ok ? response.result as { valid?: unknown; released?: unknown } | null : null;

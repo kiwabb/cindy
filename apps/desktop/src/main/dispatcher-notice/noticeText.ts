@@ -18,6 +18,8 @@ export type NoticeLanguage = 'zh' | 'en';
 export interface NoticeContext {
   title: string;
   lang: NoticeLanguage;
+  /** 派发方用来指代这件任务的 id：本机是任务 id，另一台电脑是 `本机设备id::任务id`。 */
+  taskRef?: string;
 }
 
 export function clip(text: string, max: number): string {
@@ -96,7 +98,8 @@ function waitingLines(notice: Notice, s: typeof STRINGS[NoticeLanguage]): string
 
 export function buildNoticeText(notice: Notice, context: NoticeContext): string {
   const s = STRINGS[context.lang];
-  const task = s.task(clip(context.title || notice.taskId, LIMITS.title), notice.taskId);
+  const ref = context.taskRef ?? notice.taskId;
+  const task = s.task(clip(context.title || notice.taskId, LIMITS.title), ref);
   const lines: string[] = [s.header];
   switch (notice.kind) {
     case 'done':
@@ -120,12 +123,12 @@ export function buildNoticeText(notice: Notice, context: NoticeContext): string 
     case 'waiting': {
       const [first, ...rest] = waitingLines(notice, s);
       lines.push(`${task} ${first}`, ...rest);
-      if (notice.interaction?.kind === 'question') lines.push(notice.forwarded ? s.replyHint(notice.taskId) : s.answerInTask);
+      if (notice.interaction?.kind === 'question') lines.push(notice.forwarded ? s.replyHint(ref) : s.answerInTask);
       break;
     }
   }
   if (notice.ownerInterjected) lines.push(s.interjected);
-  lines.push(s.digest(notice.taskId));
+  lines.push(s.digest(ref));
   const text = lines.join('\n');
   // 等待类整体上限：问题太多时截断，保留结尾的操作提示。
   if (notice.kind === 'waiting' && Array.from(text).length > LIMITS.waitingTotal) {

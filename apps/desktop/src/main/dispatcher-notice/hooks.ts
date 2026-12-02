@@ -18,15 +18,46 @@ export interface DispatcherNoticeHostBridge {
   pendingInteractions(sessionId: string): unknown[];
 }
 
+/** 发往另一台电脑上的派发方对话（mcp-providers.ts 用现有的跨电脑投递通路安装）。 */
+export type DispatcherNoticeRemoteSender = (input: {
+  target: DispatcherRef;
+  noticeId: string;
+  text: string;
+  taskId: string;
+  taskTitle: string;
+}) => Promise<'delivered' | 'retry' | 'rejected'>;
+
+/** 另一台电脑发来、请求「停下时通知回来」的投递（sessionHandoffIpc.ts 在交给本机投递之前调用）。 */
+export interface RemoteDispatchInput {
+  taskId: string;
+  dispatcher: DispatcherRef;
+  created: boolean;
+  clientId: string;
+}
+
 export interface DispatcherNoticeHooks {
   onProjection(projection: Pick<AgentInputProjection, 'sessionId' | 'error' | 'recovery' | 'pendingQueue'>): void;
   taskCreated(taskId: string, dispatcherSessionId: string): void;
+  remoteDispatch(input: RemoteDispatchInput): void;
   taskMessage(senderTaskId: string, target: DispatcherRef): void;
   interceptQuestion(sessionId: string, request: InteractionRequest): Promise<InteractionDecision | null>;
 }
 
 let bridge: DispatcherNoticeHostBridge | null = null;
 let hooks: DispatcherNoticeHooks | null = null;
+let remoteSender: DispatcherNoticeRemoteSender | null = null;
+
+export function installDispatcherNoticeRemoteSender(next: DispatcherNoticeRemoteSender | null): void {
+  remoteSender = next;
+}
+
+export function getDispatcherNoticeRemoteSender(): DispatcherNoticeRemoteSender | null {
+  return remoteSender;
+}
+
+export function dispatcherNoticeRemoteDispatch(input: RemoteDispatchInput): void {
+  hooks?.remoteDispatch(input);
+}
 
 export function installDispatcherNoticeBridge(next: DispatcherNoticeHostBridge): void {
   bridge = next;
