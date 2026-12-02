@@ -17,6 +17,8 @@ export async function buildDbWorkerBundle(outDir: string): Promise<string> {
     root: process.cwd(),
     configFile: false,
     logLevel: 'silent',
+    // Same rewrite the Forge Vite plugin patch applies to every CommonJS target in a real build.
+    define: { 'import.meta.url': 'globalThis.process.getBuiltinModule("node:url").pathToFileURL(__filename).href' },
     build: {
       copyPublicDir: false,
       emptyOutDir: true,

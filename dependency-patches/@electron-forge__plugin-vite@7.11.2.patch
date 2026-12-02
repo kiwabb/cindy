@@ -1,8 +1,34 @@
+diff --git a/dist/ViteConfig.js b/dist/ViteConfig.js
+index 9676387..dd902f1 100644
+--- a/dist/ViteConfig.js
++++ b/dist/ViteConfig.js
+@@ -4,7 +4,9 @@ var __importDefault = (this && this.__importDefault) || function (mod) {
+ };
+ Object.defineProperty(exports, "__esModule", { value: true });
+ const debug_1 = __importDefault(require("debug"));
+-const vite_1 = require("vite");
++// Cindy: load the app's own Vite. This package declares no Vite dependency, so a plain
++// require picks whichever version happens to be hoisted next to it.
++const vite_1 = require(require.resolve("vite", { paths: [process.cwd(), __dirname] }));
+ const vite_main_config_1 = require("./config/vite.main.config");
+ const vite_preload_config_1 = require("./config/vite.preload.config");
+ const vite_renderer_config_1 = require("./config/vite.renderer.config");
 diff --git a/dist/VitePlugin.js b/dist/VitePlugin.js
-index 19bcd7afdb49fb3dbdcf99c08de1872523a437f0..8637a961d1fb0ba949b430df7e77be2cac1749db 100644
+index 19bcd7a..381bce9 100644
 --- a/dist/VitePlugin.js
 +++ b/dist/VitePlugin.js
-@@ -96,7 +96,9 @@ class VitePlugin extends plugin_base_1.PluginBase {
+@@ -12,7 +12,9 @@ const chalk_1 = __importDefault(require("chalk"));
+ const debug_1 = __importDefault(require("debug"));
+ const fs_extra_1 = __importDefault(require("fs-extra"));
+ const listr2_1 = require("listr2");
+-const vite_1 = __importDefault(require("vite"));
++// Cindy: load the app's own Vite. This package declares no Vite dependency, so a plain
++// require picks whichever version happens to be hoisted next to it.
++const vite_1 = __importDefault(require(require.resolve("vite", { paths: [process.cwd(), __dirname] })));
+ const ViteConfig_1 = __importDefault(require("./ViteConfig"));
+ const d = (0, debug_1.default)('electron-forge:plugin:vite');
+ class VitePlugin extends plugin_base_1.PluginBase {
+@@ -96,7 +98,9 @@ class VitePlugin extends plugin_base_1.PluginBase {
                                      return results;
                                  },
                              },
@@ -13,3 +39,66 @@ index 19bcd7afdb49fb3dbdcf99c08de1872523a437f0..8637a961d1fb0ba949b430df7e77be2c
                      }, 'Building production Vite bundles'),
                  ],
                  postStart: async (_config, child) => {
+diff --git a/dist/config/vite.base.config.js b/dist/config/vite.base.config.js
+index 39e1741..047212d 100644
+--- a/dist/config/vite.base.config.js
++++ b/dist/config/vite.base.config.js
+@@ -24,6 +24,13 @@ function getBuildConfig(env) {
+             watch: command === 'serve' ? {} : null,
+             minify: command === 'build',
+         },
++        // Cindy: main, preload and worker targets are all CommonJS. Rollup rewrote `import.meta.url`
++        // for that format; Rolldown (Vite 8) turns `import.meta` into `{}`, which breaks
++        // `createRequire(import.meta.url)` at runtime. Keep Rollup's meaning. The replacement must not
++        // mention `require`: modules often write `const require = createRequire(import.meta.url)`.
++        define: {
++            'import.meta.url': 'globalThis.process.getBuiltinModule("node:url").pathToFileURL(__filename).href',
++        },
+         clearScreen: false,
+     };
+ }
+diff --git a/dist/config/vite.main.config.js b/dist/config/vite.main.config.js
+index 8f29ec6..7b8eee7 100644
+--- a/dist/config/vite.main.config.js
++++ b/dist/config/vite.main.config.js
+@@ -1,7 +1,9 @@
+ "use strict";
+ Object.defineProperty(exports, "__esModule", { value: true });
+ exports.getConfig = void 0;
+-const vite_1 = require("vite");
++// Cindy: load the app's own Vite. This package declares no Vite dependency, so a plain
++// require picks whichever version happens to be hoisted next to it.
++const vite_1 = require(require.resolve("vite", { paths: [process.cwd(), __dirname] }));
+ const vite_base_config_1 = require("./vite.base.config");
+ function getConfig(forgeEnv, userConfig = {}) {
+     const { forgeConfigSelf } = forgeEnv;
+diff --git a/dist/config/vite.preload.config.js b/dist/config/vite.preload.config.js
+index 09fd751..dd77298 100644
+--- a/dist/config/vite.preload.config.js
++++ b/dist/config/vite.preload.config.js
+@@ -1,7 +1,9 @@
+ "use strict";
+ Object.defineProperty(exports, "__esModule", { value: true });
+ exports.getConfig = void 0;
+-const vite_1 = require("vite");
++// Cindy: load the app's own Vite. This package declares no Vite dependency, so a plain
++// require picks whichever version happens to be hoisted next to it.
++const vite_1 = require(require.resolve("vite", { paths: [process.cwd(), __dirname] }));
+ const vite_base_config_1 = require("./vite.base.config");
+ function getConfig(forgeEnv, userConfig = {}) {
+     const { forgeConfigSelf } = forgeEnv;
+diff --git a/dist/config/vite.renderer.config.js b/dist/config/vite.renderer.config.js
+index 4dd5afb..0612320 100644
+--- a/dist/config/vite.renderer.config.js
++++ b/dist/config/vite.renderer.config.js
+@@ -1,7 +1,9 @@
+ "use strict";
+ Object.defineProperty(exports, "__esModule", { value: true });
+ exports.getConfig = void 0;
+-const vite_1 = require("vite");
++// Cindy: load the app's own Vite. This package declares no Vite dependency, so a plain
++// require picks whichever version happens to be hoisted next to it.
++const vite_1 = require(require.resolve("vite", { paths: [process.cwd(), __dirname] }));
+ const vite_base_config_1 = require("./vite.base.config");
+ // https://vitejs.dev/config
+ function getConfig(forgeEnv, userConfig = {}) {
