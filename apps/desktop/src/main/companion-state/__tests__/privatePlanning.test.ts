@@ -565,6 +565,13 @@ it('uses an explicit relationship baseline and excludes removed or cross-scope a
   const lastPage = page('Pacific/Kiritimati', '2026-12-02', 5);
   expect(lastPage).toMatchObject({ count: 7, items: [{ topic: 'Topic 3' }, { topic: 'Topic 4' }], next_offset: null });
   expect(() => page('UTC', '2026-02-30')).toThrow('COMPANION_PLANNING_INVALID_INPUT');
+  const search = (query: string, day = '2026-12-01') =>
+    companionAffectTimelinePage(timeline, at + 10, 'UTC', day, day, 0, query);
+  expect(search('  FIXTURE  ')).toMatchObject({ query: 'FIXTURE', count: 2,
+    items: [{ summary: 'Summary 1' }, { summary: 'Fixture summary' }] });
+  expect(search('Fixture Second')).toMatchObject({ count: 2 }); // "Second" was deleted.
+  expect(search('Fixture', '2026-12-02')).toMatchObject({ count: 0, items: [] });
+  expect(() => search('。')).toThrow('COMPANION_PLANNING_INVALID_INPUT');
   const strong = more(10, 'Strong', at + 3);
   const follow = { ...more(11, 'Follow up', at + 4), sentiment: 'negative', intensity: 0.6 } as const;
   const greeting = { ...more(12, 'Greeting', at + 5), sentiment: 'negative' } as const;

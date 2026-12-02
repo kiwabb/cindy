@@ -206,7 +206,7 @@ export function affectTopic(events: readonly CompanionAffectEvent[], topic: stri
 
 /** Inclusive local-date browsing over the scoped chronological projection. */
 export function companionAffectTimelinePage(timeline: readonly CompanionAffectEvent[], now: number,
-  timezone: string, from: string, to: string, offset = 0) {
+  timezone: string, from: string, to: string, offset = 0, query?: string) {
   const dayStart = (date: string) => {
     const stamp = /^\d{4}-\d{2}-\d{2}$/.test(date) ? Date.parse(date + 'T00:00:00Z') : NaN;
     if (!Number.isFinite(stamp) || new Date(stamp).toISOString().slice(0, 10) !== date)
@@ -216,13 +216,22 @@ export function companionAffectTimelinePage(timeline: readonly CompanionAffectEv
   const span = (dayStart(to) - dayStart(from)) / DAY;
   if (span < 0 || span >= 90 || !Number.isSafeInteger(offset) || offset < 0)
     throw Error('COMPANION_PLANNING_INVALID_INPUT');
+  const normalizedQuery = query?.trim().toLowerCase();
+  const tokens = normalizedQuery?.match(/[\p{L}\p{N}_]+/gu);
+  if (query !== undefined && (query.length > 100 || !tokens?.length))
+    throw Error('COMPANION_PLANNING_INVALID_INPUT');
   const format = new Intl.DateTimeFormat('en-CA', {
     timeZone: timezone, year: 'numeric', month: '2-digit', day: '2-digit',
   });
   const items: Array<{ eventId: string; date: string; completedAt: number; topic: string; summary: string }> = [];
   let count = 0;
-  for (const event of timeline) {
+  for (let index = 0; index < timeline.length; index++) {
+    const event = timeline[tokens ? timeline.length - index - 1 : index]!;
     if (event.completedAt > now) continue;
+    if (tokens) {
+      const text = `${event.topic} ${event.summary}`.toLowerCase();
+      if (!tokens.some(token => text.includes(token))) continue;
+    }
     const { year, month, day } = Object.fromEntries(
       format.formatToParts(event.completedAt).map(part => [part.type, part.value]),
     );
@@ -234,7 +243,7 @@ export function companionAffectTimelinePage(timeline: readonly CompanionAffectEv
     }
     count++;
   }
-  return { from, to, timezone, count, items, next_offset: offset + items.length < count ? offset + items.length : null };
+  return { from, to, timezone, count, items, ...(query !== undefined ? { query: query.trim() } : {}), next_offset: offset + items.length < count ? offset + items.length : null };
 }
 
 /** Fourteen local calendar days, retaining empty days as unknown. */

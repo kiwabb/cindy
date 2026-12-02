@@ -138,6 +138,7 @@ export function createDesktopPlanningTool(deps: {
 }) {
   return async (context: LiziMcpSessionContext, input: {
     action: 'history_open' | 'history_recall' | 'local_clocks' | 'life_today' | 'life_now' | 'photo_open' | 'photo_recap' | 'list' | 'stats' | 'upcoming' | 'elapsed' | 'milestone_next' | 'relationship_age' | 'relationship_summary' | 'letter_prepare' | 'letter_get' | 'letter_export' | 'affect_recent' | 'conversation_recap' | 'conversation_gap' | 'open_thread' | 'affect_summary' | 'deep_emotion_milestone' | 'affect_topic' | 'affect_trend' | 'affect_timeline' | 'bucket_overview' | 'capture' | 'fulfill_wish' | 'forget_date' | 'complete_bucket' | 'drop_bucket' | 'write'; kind?: 'wish' | 'date' | 'bucket' | 'letter'; offset?: number; category?: BucketCategory; status?: PlanningListStatus; urgency?: WishUrgency; days?: number; timezone?: string; date_id?: string; letter_id?: string; occasion?: LetterOccasion; topic?: string;
+    timeline_query?: string;
     date_from?: string;
     date_to?: string;
     history_query?: string;
@@ -195,13 +196,13 @@ export function createDesktopPlanningTool(deps: {
     };
     assertScope();
 
-    if (input.action !== 'affect_timeline' && (input.date_from !== undefined || input.date_to !== undefined))
+    if (input.action !== 'affect_timeline' && (input.date_from !== undefined || input.date_to !== undefined || input.timeline_query !== undefined))
       throw Error('COMPANION_PLANNING_INVALID_INPUT');
 
     if (input.action === 'affect_timeline') {
       const { date_from: from, date_to: to } = input;
       if (typeof from !== 'string' || typeof to !== 'string' || Object.entries(input).some(([key, value]) =>
-        value !== undefined && !['action', 'date_from', 'date_to', 'timezone', 'offset'].includes(key)))
+        value !== undefined && !['action', 'date_from', 'date_to', 'timezone', 'offset', 'timeline_query'].includes(key)))
         throw Error('COMPANION_PLANNING_INVALID_INPUT');
       return withBotProfileLocks([botId], async () => {
         if (await readCanonical() !== botId) throw Error('COMPANION_PLANNING_SCOPE_CHANGED');
@@ -213,7 +214,7 @@ export function createDesktopPlanningTool(deps: {
         if (await readCanonical() !== botId) throw Error('COMPANION_PLANNING_SCOPE_CHANGED');
         assertToolTurn(); assertScope();
         return { ...companionAffectTimelinePage(projectCompanionAffect(binding, events, now).timeline,
-          now, timezone, from, to, input.offset), interpretation: '仅包含现存分析摘要，不是聊天原文。' };
+          now, timezone, from, to, input.offset, input.timeline_query), interpretation: '仅包含现存分析摘要，不是聊天原文。' };
       });
     }
 
