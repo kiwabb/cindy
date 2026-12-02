@@ -226,7 +226,7 @@
     "@types/react-dom": "^19.0.0",
     "@types/sortablejs": "^1.15.8",
     "@types/ws": "^8.18.1",
-    "@vitejs/plugin-react": "^4.3.4",
+    "@vitejs/plugin-react": "^6.3.0",
     "ali-oss": "^6.21.0",
     "autoprefixer": "^10.4.20",
     "cross-env": "^7.0.3",
@@ -245,7 +245,7 @@
     "typescript": "^5.7.0",
     "typescript-eslint": "^8.0.0",
     "unified": "11.0.5",
-    "vite": "^6.4.3",
+    "vite": "^8.4.0",
     "vitest": "^3.2.4"
   }
 }

@@ -398,6 +398,10 @@ const rendererConfig = {
     // so electron-forge can find it at .vite/renderer/main_window/
     outDir: path.resolve(__dirname, '.vite/renderer/main_window'),
     emptyOutDir: true,
+    // Vite 8 默认改用 lightningcss 压缩 CSS。它会拒绝 Tailwind 从测试源码里的模板串
+    // `text-[var(${token})]` 扫出来的无效类名,整个构建失败;esbuild 与 Vite 6 时一致,
+    // 原样保留这类规则。换回默认压缩器前先让 Tailwind 的 content 不再扫到这类串。
+    cssMinify: 'esbuild' as const,
     // AudioWorklet 模块脚本(`*-worklet.js`,经 `?url` 引入)绝不能被内联成
     // `data:` URI:worklet 加载受 CSP `script-src`(csp.ts,prod 无 data:)管辖,
     // 内联后 audioWorklet.addModule() 必被拦截(issue #903,语音输入整体失效)。
