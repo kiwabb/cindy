@@ -99,6 +99,16 @@ describe('Bot self control', () => {
     expect((await registry.call('update_teammate_profile', { ...patch, conversationStyle: 'Direct' })).isError).toBe(true);
     expect((await registry.call('update_teammate_profile', { expectedVersion: 3, conversationStyle: null })).isError).not.toBe(true);
     expect(updateProfile).toHaveBeenLastCalledWith({ callerSessionId: 'self', expectedVersion: 3, conversationStyle: null });
+    const ownerPreferences = { formOfAddress: ' 小爪 ', replyLanguage: 'zh-Hans', timezone: 'Asia/Shanghai' };
+    expect((await registry.call('update_teammate_profile', { expectedVersion: 4, ownerPreferences })).isError).not.toBe(true);
+    expect(updateProfile).toHaveBeenLastCalledWith({ callerSessionId: 'self', expectedVersion: 4,
+      ownerPreferences: { ...ownerPreferences, formOfAddress: '小爪' } });
+    expect((await registry.call('update_teammate_profile', {
+      expectedVersion: 4, characterName: 'Other', ownerPreferences,
+    })).isError).toBe(true);
+    expect((await registry.call('update_teammate_profile', {
+      expectedVersion: 4, ownerPreferences: {},
+    })).isError).toBe(true);
   });
 
   it('binds profile updates to the current caller, validates patches, and preserves version conflicts', async () => {

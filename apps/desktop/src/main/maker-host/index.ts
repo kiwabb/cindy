@@ -150,12 +150,14 @@ import {
   getOrcaWorkerReportQueue,
   getSessionActiveInputClientIds,
   getSessionInputProvenance,
+  confirmTaskAction,
   isActiveInputOwnerAuthored,
   isActiveInputAccountScoped,
   isSessionInTurn,
   wireSessionToIpc,
   releaseSessionBindingsForOwnerBoundary,
 } from '../maker-ipc/register.js';
+import { captureCompanionOwnerTurn } from '../companion-state/nativeTurns.js';
 import { MAKER_PUSH } from '../maker-ipc/channels.js';
 import { readProviderGroupBinding } from '../provider-group/bindings.desktop.js';
 import { createSubscriptionFastPolicy } from './subscription-fast-policy.js';
@@ -930,6 +932,24 @@ export async function listBotRuntimeMcpServers({ agentKind, remoteHostId }: { ag
 function createDesktopBotCapabilityService() {
   return createBotCapabilityService({
     getMaker, getPluginRegistry, isBotToolsetAvailable,
+    confirmOwnerPreferences: async (sessionId, preferences) => {
+      const maker = getMaker();
+      const session = maker.getSession(sessionId);
+      const generation = session?.getTurnControlSnapshot().turnGeneration;
+      if (!session || session.remoteHostId || session.agentDeviceId || generation == null) return;
+      const turn = captureCompanionOwnerTurn(session, generation);
+      if (!turn || !isActiveInputOwnerAuthored(sessionId)) return;
+      const assertCurrent = () => {
+        turn.assertCurrent();
+        if (getMaker() !== maker || maker.getSession(sessionId) !== session ||
+            session.getStatus() !== 'active' || session.getTurnControlSnapshot().turnGeneration !== generation ||
+            !isActiveInputOwnerAuthored(sessionId)) throw Error('Companion owner turn changed');
+      };
+      assertCurrent();
+      if (!await confirmTaskAction(sessionId, 'update_teammate_profile', { ownerPreferences: preferences })) return;
+      assertCurrent();
+      return assertCurrent;
+    },
     listMcpServers: (input) => listBotRuntimeMcpServers({ ...input, agentKind: requireBuiltinAgentKind(input.agentKind, 'teammate tools') }),
     markOfficialSkills: markCindyOfficialSkills,
     readConversationConnections: async (botId) => {

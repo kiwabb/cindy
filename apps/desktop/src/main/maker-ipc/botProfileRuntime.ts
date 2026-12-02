@@ -1,7 +1,7 @@
 import { activeOwnerScopeKey, getActiveAppSession, isAppSessionBoundaryPending, ownerScopedUserDataPath } from '../appSessionState.js';
 import { companionRelationshipSummary, parseCompanionRelationshipBaseline } from '../companion-state/affectTimeline.js';
 import { declaredRelationshipAge } from '../companion-state/originalOutreach.js';
-import { hasCompanionConversationStyle, readCompanionCharacterName, readCompanionMilestoneStart, readCompanionOwnerClockTimezone, readCompanionProfileTimezone, readCompanionRelationshipToneBaseline } from './companionCharacterName.js';
+import { hasCompanionConversationStyle, readCompanionCharacterName, readCompanionMilestoneStart, readCompanionOwnerClockTimezone, readCompanionOwnerPreferences, readCompanionProfileTimezone, readCompanionRelationshipToneBaseline } from './companionCharacterName.js';
 import { readCompanionProfilePet } from '../companion-media/profilePet.js';
 import { groupLaneUsesChatWorkspace } from '../../shared/botGroupChat.js';
 import type { CompanionLifeScheduleSlot } from './companionLifeSchedule.js';
@@ -389,9 +389,15 @@ export function withBotHomeAccess(
   };
 }
 
-export function buildBotUserProfilePrompt(userContextSource: string): string {
+export function buildBotUserProfilePrompt(userContextSource: string, useOwnerPreferences = false): string {
   const content = userContextSource.trim();
-  return content ? `## User Profile\n${content}` : '';
+  if (!content) return '';
+  const preferences = useOwnerPreferences ? readCompanionOwnerPreferences(content) : undefined;
+  return [
+    `## User Profile\n${content}`,
+    preferences?.formOfAddress && `When addressing the owner in this conversation, use ${JSON.stringify(preferences.formOfAddress)} if a form of address is needed.`,
+    preferences?.replyLanguage && `Use language ${JSON.stringify(preferences.replyLanguage)} as the default for replies unless the owner requests another language for the current exchange.`,
+  ].filter(Boolean).join('\n\n');
 }
 
 function memoryRef(
@@ -693,7 +699,7 @@ export async function hydrateBotProfileRuntime(
   const userName = ownerChat ? deps.getUserName?.()?.trim() : '';
   opts.botUserProfilePrompt = [
     userName ? `User: ${JSON.stringify(userName)}` : '',
-    buildBotUserProfilePrompt(userContextSource),
+    buildBotUserProfilePrompt(userContextSource, row.role === 'canonical' && !projectContext),
   ].filter(Boolean).join('\n\n');
   const memoryRefs: BotMemoryRuntimeRef[] = !memoryActive
     ? []

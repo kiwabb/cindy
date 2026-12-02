@@ -1,3 +1,4 @@
+const formOfAddressLabels = /^(?:称呼|稱呼|Preferred form of address)$/iu;
 const characterLabels = /^(?:角色名(?:称|稱)?|Character name)$/iu;
 const conversationStyleLabels = /^(?:对话风格|對話風格|Conversation style)$/iu;
 const addresseeLabels = /^(?:收信人|收件人|Addressee|User name)$/iu;
@@ -33,13 +34,61 @@ export function readCompanionCharacterName(soul: string): string | undefined {
 }
 
 export function readCompanionLetterAddressee(userContext: string): string | undefined {
-  return findNameDeclaration(userContext.split(/(\r?\n)/), addresseeLabels)?.name;
+  const lines = userContext.split(/(\r?\n)/);
+  const recipient = findNameDeclaration(lines, addresseeLabels);
+  return recipient === undefined ? findNameDeclaration(lines, formOfAddressLabels)?.name : recipient?.name;
 }
 
 /** An explicit profile setting, independent of a generated daily plan. */
+const replyLanguageLabels = /^(?:默认回复语言|預設回覆語言|Default reply language)$/iu;
+const timezoneLabels = /^(?:时区|時區|Timezone|Time zone)$/iu;
+
+function canonicalReplyLanguage(value: string): string | undefined {
+  if (value.length > 35 || !/^[a-z]{2,3}(?:-[a-z0-9]{2,8})*$/i.test(value)) return undefined;
+  try { return Intl.getCanonicalLocales(value)[0]; } catch { return undefined; }
+}
+
+function isProfileTimezone(value: string): boolean {
+  return /^(?:UTC|[a-z][a-z_+-]*(?:\/[a-z0-9_+-]+)+)$/iu.test(value) && value.length <= 80;
+}
+
+function isAvailableTimezone(value: string): boolean {
+  if (!isProfileTimezone(value)) return false;
+  try { new Intl.DateTimeFormat('en', { timeZone: value }); return true; } catch { return false; }
+}
+
 export function readCompanionProfileTimezone(profile: string): string | undefined {
-  return findNameDeclaration(profile.split(/(\r?\n)/), /^(?:时区|時區|Timezone|Time zone)$/iu,
-    value => /^(?:UTC|[a-z][a-z_+-]*(?:\/[a-z0-9_+-]+)+)$/iu.test(value) && value.length <= 80)?.name;
+  return findNameDeclaration(profile.split(/(\r?\n)/), timezoneLabels, isProfileTimezone)?.name;
+}
+
+export function readCompanionOwnerPreferences(userContext: string) {
+  const lines = userContext.split(/(\r?\n)/);
+  const language = findNameDeclaration(lines, replyLanguageLabels, value => !!canonicalReplyLanguage(value));
+  return {
+    formOfAddress: findNameDeclaration(lines, formOfAddressLabels)?.name,
+    replyLanguage: language ? canonicalReplyLanguage(language.name) : undefined,
+  };
+}
+
+export function withCompanionOwnerPreferences(userContext: string, preferences: {
+  formOfAddress?: string | null; replyLanguage?: string | null; timezone?: string | null;
+}): string {
+  const { formOfAddress, replyLanguage, timezone } = preferences;
+  if ((formOfAddress === undefined && replyLanguage === undefined && timezone === undefined)
+    || Object.keys(preferences).some(key => !['formOfAddress', 'replyLanguage', 'timezone'].includes(key)))
+    throw new Error('Invalid owner preferences');
+  if (formOfAddress !== undefined)
+    userContext = withProfileDeclaration(userContext, formOfAddress, formOfAddressLabels,
+      'Preferred form of address', isCharacterName);
+  if (replyLanguage !== undefined) {
+    const language = replyLanguage === null ? null : canonicalReplyLanguage(replyLanguage.trim());
+    if (language === undefined) throw new Error('Invalid reply language');
+    userContext = withProfileDeclaration(userContext, language, replyLanguageLabels, 'Default reply language',
+      value => !!canonicalReplyLanguage(value));
+  }
+  if (timezone !== undefined)
+    userContext = withProfileDeclaration(userContext, timezone, timezoneLabels, 'Timezone', isAvailableTimezone);
+  return userContext;
 }
 
 export function readCompanionFirstChatDate(profile: string): string | undefined {
