@@ -139,6 +139,24 @@ export function recentCompanionThread(events: readonly CompanionAffectEvent[], n
   return { topic, eventId: id, summary, completedAt };
 }
 
+export function summarizeCompanionAffect(events: readonly CompanionAffectEvent[], now: number) {
+  const recent = recentAffect(events, now);
+  const byTopic = new Map<string, { topic: string; count: number; positive: number; neutral: number; negative: number }>();
+  let weighted = 0;
+  for (const event of recent.reverse()) {
+    weighted += { positive: 1, neutral: 0, negative: -1 }[event.sentiment] * event.intensity;
+    const topic = event.topic.trim() || 'general';
+    const counts = byTopic.get(topic) ?? { topic, count: 0, positive: 0, neutral: 0, negative: 0 };
+    counts.count++;
+    counts[event.sentiment]++;
+    byTopic.set(topic, counts);
+  }
+  const average = recent.length === 0 ? null : weighted / recent.length;
+  return { days: 7, count: recent.length,
+    sentiment: average === null ? null : average > 0.2 ? 'positive' : average < -0.2 ? 'negative' : 'neutral',
+    topics: [...byTopic.values()].sort((a, b) => b.count - a.count).slice(0, 3) };
+}
+
 /** Aggregate only source-validated events; no match is unknown, not neutral. */
 export function affectTopic(events: readonly CompanionAffectEvent[], topic: string) {
   const key = topic.trim().toLocaleLowerCase('und');

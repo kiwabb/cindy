@@ -23,7 +23,7 @@ import { appendCompletionNote, bucketStatistics, filterPlanningList, type Bucket
 import { localClock } from './planning.js';
 import { prepareLetterBrief, letterIndex, type LetterOccasion } from './letterBrief.js';
 import { readPrivateAffectEvents } from './affectAnalysis.js';
-import { projectCompanionAffect, recentAffect, affectTopic, affectTrend, companionConversationRecap, recentCompanionThread } from './affectTimeline.js';
+import { projectCompanionAffect, recentAffect, affectTopic, affectTrend, companionConversationRecap, recentCompanionThread, summarizeCompanionAffect } from './affectTimeline.js';
 import { parsePlanningPatch, expandPlanningPatch, parsePlanningByName, resolvePlanningByName } from './planningPatch.js';
 import { elapsedCalendarDays, nextCompanionMilestone, upcomingPersonalDates } from './originalOutreach.js';
 import { createPlanningReceiptStore, createPrivatePlanning, findDuplicatePlanningItem, parsePrivatePlanningCommand, readPrivatePlanningSnapshot } from './privatePlanning.js';
@@ -137,7 +137,7 @@ export function createDesktopPlanningTool(deps: {
   confirm(sessionId: string, tool: string, input: unknown): Promise<boolean>;
 }) {
   return async (context: LiziMcpSessionContext, input: {
-    action: 'history_open' | 'history_recall' | 'local_clocks' | 'life_today' | 'life_now' | 'photo_open' | 'photo_recap' | 'list' | 'stats' | 'upcoming' | 'elapsed' | 'milestone_next' | 'letter_prepare' | 'letter_get' | 'letter_export' | 'affect_recent' | 'conversation_recap' | 'conversation_gap' | 'open_thread' | 'affect_topic' | 'affect_trend' | 'bucket_overview' | 'capture' | 'fulfill_wish' | 'forget_date' | 'complete_bucket' | 'drop_bucket' | 'write'; kind?: 'wish' | 'date' | 'bucket' | 'letter'; offset?: number; category?: BucketCategory; status?: PlanningListStatus; urgency?: WishUrgency; days?: number; timezone?: string; date_id?: string; letter_id?: string; occasion?: LetterOccasion; topic?: string;
+    action: 'history_open' | 'history_recall' | 'local_clocks' | 'life_today' | 'life_now' | 'photo_open' | 'photo_recap' | 'list' | 'stats' | 'upcoming' | 'elapsed' | 'milestone_next' | 'letter_prepare' | 'letter_get' | 'letter_export' | 'affect_recent' | 'conversation_recap' | 'conversation_gap' | 'open_thread' | 'affect_summary' | 'affect_topic' | 'affect_trend' | 'bucket_overview' | 'capture' | 'fulfill_wish' | 'forget_date' | 'complete_bucket' | 'drop_bucket' | 'write'; kind?: 'wish' | 'date' | 'bucket' | 'letter'; offset?: number; category?: BucketCategory; status?: PlanningListStatus; urgency?: WishUrgency; days?: number; timezone?: string; date_id?: string; letter_id?: string; occasion?: LetterOccasion; topic?: string;
     history_query?: string;
     history_message_id?: string;
     history_scope?: 'current' | 'previous';
@@ -487,7 +487,7 @@ export function createDesktopPlanningTool(deps: {
           interpretation: '情绪标签是分析结果，不是确定事实。' };
       });
     }
-    if (input.action === 'open_thread') {
+    if (input.action === 'open_thread' || input.action === 'affect_summary') {
       if (Object.entries(input).some(([key, value]) => value !== undefined && key !== 'action'))
         throw Error('COMPANION_PLANNING_INVALID_INPUT');
       return withBotProfileLocks([botId], async () => {
@@ -496,7 +496,10 @@ export function createDesktopPlanningTool(deps: {
         const events = await readPrivateAffectEvents(root, binding, assertScope);
         if (await readCanonical() !== botId) throw Error('COMPANION_PLANNING_SCOPE_CHANGED');
         assertToolTurn(); assertScope();
-        return recentCompanionThread(projectCompanionAffect(binding, events, now).timeline, now);
+        const timeline = projectCompanionAffect(binding, events, now).timeline;
+        if (input.action === 'affect_summary') return { ...summarizeCompanionAffect(timeline, now),
+          interpretation: '仅基于过去七天已有的分析记录，不能据此判断目前的心情。' };
+        return recentCompanionThread(timeline, now);
       });
     }
     if (input.action === 'affect_recent' || input.action === 'conversation_recap') {

@@ -10,7 +10,7 @@ import { promisify } from 'node:util';
 import { describe, expect, it, vi } from 'vitest';
 import { createPrivatePlanning } from '../privatePlanning.js';
 import { selectOriginalOutreach, upcomingPersonalDates } from '../originalOutreach.js';
-import { companionAffectEventId, companionConversationRecap, recentCompanionThread, projectCompanionAffect, type CompanionAffectEvent } from '../affectTimeline.js';
+import { companionAffectEventId, companionConversationRecap, recentCompanionThread, summarizeCompanionAffect, projectCompanionAffect, type CompanionAffectEvent } from '../affectTimeline.js';
 import { bindCompanionStateTurns, finishCompanionStateTurn, withCompanionStateTurn } from '../nativeTurns.js';
 import type { Binding, CompletedTurn } from '../types.js';
 import { createScopedStateFile } from '../store.js';
@@ -545,6 +545,16 @@ it('uses an explicit relationship baseline and excludes removed or cross-scope a
     .toMatchObject({ topic: 'Follow up', eventId: follow.id, summary: follow.summary });
   expect(recentCompanionThread([greeting, more(13, 'Old', at - 3 * 86_400_000)], at + 10))
     .toEqual({ topic: null });
+  expect(summarizeCompanionAffect([strong, follow, greeting, ...recentTopics], at + 10))
+    .toMatchObject({ days: 7, count: 10, sentiment: 'positive', topics: [
+      { topic: 'Fixture', count: 1, positive: 1 },
+      { topic: 'Second', count: 1, positive: 1 },
+      { count: 1 },
+    ] });
+  expect(summarizeCompanionAffect([follow], at + 10)).toMatchObject({
+    sentiment: 'negative', topics: [{ topic: follow.topic, negative: 1, neutral: 0, positive: 0 }],
+  });
+  expect(summarizeCompanionAffect([], at)).toEqual({ days: 7, count: 0, sentiment: null, topics: [] });
   expect(recap).toMatchObject({ days: 7, count: 7, topics: [
     { topic: 'Fixture', count: 2, latest: { summary: 'Summary 1', completedAt: at + 1 } },
     ...Array.from({ length: 4 }, (_, idx) => ({ topic: 'Topic ' + idx, count: 1 })),
