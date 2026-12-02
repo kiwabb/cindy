@@ -1,4 +1,7 @@
-import { app } from 'electron';
+import { app, dialog } from 'electron';
+import { randomUUID } from 'node:crypto';
+import { closeSync, linkSync, openSync, unlinkSync, writeFileSync } from 'node:fs';
+import path from 'node:path';
 import { and, eq, isNull } from 'drizzle-orm';
 import type { LiziMcpSessionContext } from '@cindy/mcps';
 import type { Session } from '@cindy/maker-core';
@@ -26,6 +29,30 @@ import { createPlanningReceiptStore, createPrivatePlanning, parsePrivatePlanning
 
 const log = createLogger('companion-planning');
 
+function writeLetterExport(destination: string, title: string, content: string): void {
+  const staging = path.join(path.dirname(destination), `.companion-letter-${randomUUID()}.tmp`);
+  let staged = false;
+  try {
+    const file = openSync(staging, 'wx', 0o600);
+    staged = true;
+    try {
+      writeFileSync(file, `# ${title.replace(/[\r\n]+/g, ' ')}\n\n${content}\n`, 'utf8');
+    } finally {
+      closeSync(file);
+    }
+    // Publish complete bytes without replacing any file, even after a save-panel race.
+    linkSync(staging, destination);
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException)?.code;
+    throw Error(code === 'EEXIST' ? 'COMPANION_LETTER_EXPORT_EXISTS' : 'COMPANION_LETTER_EXPORT_FAILED');
+  } finally {
+    if (staged) {
+      try { unlinkSync(staging); }
+      catch { log.warn('Could not remove a private letter export staging file'); }
+    }
+  }
+}
+
 async function readCanonicalPlanningBot(db: ReturnType<typeof getDbClient>, sessionId: string) {
   const [row] = await db.drizzle.select({ botId: botProfiles.id }).from(botProfiles)
     .innerJoin(botSessionLinks, eq(botSessionLinks.botId, botProfiles.id))
@@ -52,7 +79,7 @@ export function createDesktopPlanningTool(deps: {
   confirm(sessionId: string, tool: string, input: unknown): Promise<boolean>;
 }) {
   return async (context: LiziMcpSessionContext, input: {
-    action: 'history_open' | 'history_recall' | 'life_today' | 'life_now' | 'photo_open' | 'photo_recap' | 'list' | 'stats' | 'upcoming' | 'elapsed' | 'milestone_next' | 'letter_prepare' | 'letter_get' | 'affect_recent' | 'affect_topic' | 'affect_trend' | 'bucket_overview' | 'write'; kind?: 'wish' | 'date' | 'bucket' | 'letter'; offset?: number; category?: BucketCategory; status?: PlanningListStatus; urgency?: WishUrgency; days?: number; timezone?: string; date_id?: string; letter_id?: string; occasion?: LetterOccasion; topic?: string;
+    action: 'history_open' | 'history_recall' | 'life_today' | 'life_now' | 'photo_open' | 'photo_recap' | 'list' | 'stats' | 'upcoming' | 'elapsed' | 'milestone_next' | 'letter_prepare' | 'letter_get' | 'letter_export' | 'affect_recent' | 'affect_topic' | 'affect_trend' | 'bucket_overview' | 'write'; kind?: 'wish' | 'date' | 'bucket' | 'letter'; offset?: number; category?: BucketCategory; status?: PlanningListStatus; urgency?: WishUrgency; days?: number; timezone?: string; date_id?: string; letter_id?: string; occasion?: LetterOccasion; topic?: string;
     history_query?: string;
     history_message_id?: string;
     history_scope?: 'current' | 'previous';
@@ -340,20 +367,41 @@ export function createDesktopPlanningTool(deps: {
           next_offset: offset + 5 < items.length ? offset + 5 : null, interpretation: '情绪标签是分析结果，不是确定事实。' };
       });
     }
-    if (input.action === 'letter_get') {
+    if (input.action === 'letter_get' || input.action === 'letter_export') {
       if (input.kind !== 'letter' || !input.letter_id || !/^[a-f0-9]{64}$/.test(input.letter_id)
-        || input.command !== undefined || input.expected_revision !== undefined || input.offset !== undefined
-        || input.category !== undefined || input.status !== undefined || input.urgency !== undefined
-        || input.days !== undefined || input.timezone !== undefined || input.date_id !== undefined || input.occasion !== undefined)
+        || Object.entries(input).some(([key, value]) => value !== undefined &&
+          key !== 'action' && key !== 'kind' && key !== 'letter_id'))
         throw Error('COMPANION_PLANNING_INVALID_INPUT');
-      return withBotProfileLocks([botId], async () => {
+      const readLetter = async () => {
         if (await readCanonical() !== botId) throw Error('COMPANION_PLANNING_SCOPE_CHANGED');
         const result = await store.read();
         assertToolTurn(); assertScope();
         const item = result.items.find(entry => entry.id === input.letter_id && entry.kind === 'letter');
         if (!item || item.kind !== 'letter') throw Error('COMPANION_PLANNING_ITEM_MISSING');
+        return { revision: result.revision, item };
+      };
+      const { revision, item } = await withBotProfileLocks([botId], readLetter);
+      if (input.action === 'letter_get') {
         const { sourceId: _source, ...letter } = item;
-        return { revision: result.revision, letter };
+        return { revision, letter };
+      }
+
+      assertToolTurn(); assertScope();
+      const picked = await dialog.showSaveDialog({
+        defaultPath: 'companion-letter.md',
+        filters: [{ name: 'Markdown', extensions: ['md'] }],
+      });
+      assertToolTurn(); assertScope();
+      if (picked.canceled || !picked.filePath) return { status: 'cancelled' };
+      const extension = path.extname(picked.filePath);
+      if (extension && extension.toLowerCase() !== '.md') throw Error('COMPANION_LETTER_EXPORT_FORMAT');
+      const destination = extension ? picked.filePath : picked.filePath + '.md';
+      return withBotProfileLocks([botId], async () => {
+        const current = await readLetter();
+        if (current.revision !== revision) throw Error('COMPANION_CAS_CONFLICT');
+        assertToolTurn(); assertScope();
+        writeLetterExport(destination, current.item.text, current.item.content);
+        return { status: 'saved', filename: path.basename(destination) };
       });
     }
     if (input.action === 'letter_prepare') {
