@@ -148,6 +148,33 @@ if (platform === 'darwin' && arch === 'x64') {
   }
 }
 
+// ── Build-time constants must have been replaced ─────────────────────────
+
+/**
+ * Forge 的 Vite 插件在打包时把 `<NAME>_VITE_DEV_SERVER_URL` 替换成 `undefined`。没被替换的话，
+ * 创建窗口时抛 ReferenceError：下面的启动检查在创建窗口之前就退出，测不到，装上后却打不开主窗口。
+ * asar 不压缩，直接在原始字节里找这个标识符即可。
+ */
+function assertBuildConstantsReplaced() {
+  const resourcesDir = platform === 'darwin'
+    ? path.resolve(path.dirname(exePath), '..', 'Resources')
+    : path.join(path.dirname(exePath), 'resources');
+  const asarPath = path.join(resourcesDir, 'app.asar');
+  if (!fs.existsSync(asarPath)) {
+    console.error(`[smoke] FAIL: app.asar not found at ${asarPath}`);
+    process.exit(1);
+  }
+  const leftovers = new Set(fs.readFileSync(asarPath).toString('latin1').match(/[A-Z][A-Z0-9_]*_VITE_DEV_SERVER_URL/g) ?? []);
+  if (leftovers.size > 0) {
+    console.error(`[smoke] FAIL: build-time constants left unreplaced in app.asar: ${[...leftovers].join(', ')}`);
+    console.error('[smoke]       windows would throw ReferenceError when they load; check the Vite `define` for main.');
+    process.exit(1);
+  }
+  console.log('[smoke] build-time constants replaced');
+}
+
+assertBuildConstantsReplaced();
+
 // ── Temp userData dir ────────────────────────────────────────────────────
 
 const tmpUserData = fs.mkdtempSync(path.join(os.tmpdir(), 'xdt-smoke-'));

@@ -57,6 +57,18 @@ index 39e1741..047212d 100644
          clearScreen: false,
      };
  }
+@@ -53,7 +60,10 @@
+         const def = {
+             [VITE_DEV_SERVER_URL]: command === 'serve'
+                 ? JSON.stringify(viteDevServerUrls[VITE_DEV_SERVER_URL])
+-                : undefined,
++                // Cindy: was the value `undefined`. Vite's mergeConfig drops undefined values once the
++                // base config has its own `define` (added above), which left this identifier
++                // unreplaced in packaged builds and threw a ReferenceError when the main window loads.
++                : 'undefined',
+             [VITE_NAME]: JSON.stringify(name),
+         };
+         return { ...acc, ...def };
 diff --git a/dist/config/vite.main.config.js b/dist/config/vite.main.config.js
 index 8f29ec6..7b8eee7 100644
 --- a/dist/config/vite.main.config.js
