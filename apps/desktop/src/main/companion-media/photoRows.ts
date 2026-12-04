@@ -44,10 +44,15 @@ export function createCompanionPhotoRows(db: DbClient['drizzle'], sessionId: str
           before ? or(lt(messages.createdAt, before.createdAt),
             and(eq(messages.createdAt, before.createdAt), lt(messages.id, before.messageId))) : undefined))
         .orderBy(desc(messages.createdAt), desc(messages.id)).limit(page.limit);
-      return rows.flatMap(row => {
-        const media = mediaRow(row);
-        return media ? [media] : [];
-      });
+      const last = rows.at(-1);
+      return {
+        rows: rows.flatMap(row => {
+          const media = mediaRow(row);
+          return media ? [media] : [];
+        }),
+        before: rows.length === page.limit && last
+          ? { createdAt: last.createdAt, messageId: last.id } : undefined,
+      };
     },
   };
 }

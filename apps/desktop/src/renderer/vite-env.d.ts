@@ -5403,6 +5403,8 @@ interface ElectronAPI {
         get: (body: {botId:string}) => Promise<import('../shared/botMemory').MemoryPreviewStatus>;
         set: (body: {botId:string;enabled:boolean;expectedRevision:string}) => Promise<import('../shared/botMemory').MemoryPreviewStatus>;
       };
+      protectedMemory: import('../shared/protectedMemory').ProtectedMemoryBridge;
+      nightlyMemory: import('../shared/protectedMemory').NightlyMemoryBridge;
       privateFacts: {
         list: (body: {botId: string; query?: string}) => Promise<{source: 'bot-private'; botId: string; items: import('../shared/botMemory').BotMemorySummary[]}>;
         read: (body: {botId: string; filename: string}) => Promise<{source: 'bot-private'; botId: string; item: import('../shared/botMemory').BotMemoryDetail}>;

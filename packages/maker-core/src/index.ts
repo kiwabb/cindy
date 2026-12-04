@@ -97,6 +97,14 @@ export {
   type ConsolidateOptions,
   type ConsolidateResult,
 } from './memory/store.js';
+export { stageProtectedMemoryMigration, ProtectedMemoryMigration,
+  type ProtectedMigrationStatus, type ProtectedMigrationConflict, type ProtectedLedgerReview,
+  type ProtectedMigrationScope, type ProtectedMigrationOptions } from './memory/protected-migration.js';
+export { ProtectedMemoryStore, getProtectedSelection, setProtectedSelection, protectedMemoryContentHash,
+  type ProtectedSnapshot, type ProtectedScanPage, type ProtectedMutation, type ProtectedSelection, type ProtectedSelectionBinding,
+  type ProtectedBatch, type ProtectedBatchResult, type ProtectedUserBatch,
+  type ProtectedDerivation, type ProtectedArchive, type ProtectedHistoryEntry, type ProtectedArchivedEntry, type ProtectedArchiveSnapshot } from './memory/protected-store.js';
+export { ProtectedMemoryFacade } from './memory/protected-facade.js';
 export {
   createMakerMemoryManagerForHost,
   attachAgentsToMakerMemory,

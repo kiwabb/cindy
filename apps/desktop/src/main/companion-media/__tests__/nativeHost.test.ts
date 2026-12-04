@@ -43,7 +43,18 @@ function fixture(withScene = false) {
       purpose !== 'committed' || (messageId && committed.has(messageId)) ? assets.get(id) : undefined,
     lock: async action => action(),
     readRow: async (clientId) => rows.get(clientId),
-    listRows: async () => [...rows.values()],
+    listRows: async page => {
+      const candidates = [...rows.values()].filter(row =>
+        (page.messageId === undefined || row.id === page.messageId) &&
+        (page.visibleSince === undefined || row.createdAt >= page.visibleSince) &&
+        (!page.before || row.createdAt < page.before.createdAt ||
+          (row.createdAt === page.before.createdAt && row.id < page.before.messageId)))
+        .sort((a, b) => b.createdAt - a.createdAt || (a.id < b.id ? 1 : a.id > b.id ? -1 : 0))
+        .slice(0, page.limit);
+      const last = candidates.at(-1);
+      return { rows: candidates, before: candidates.length === page.limit && last
+        ? { createdAt: last.createdAt, messageId: last.id } : undefined };
+    },
     write: async (body, check, _target, _signal, newAssetId, window) => {
       publicationWindow = window;
       await check();
@@ -86,6 +97,21 @@ describe('native companion media publication', () => {
     assets.set(photo.id, photo);
     expect(await host.readAlbum({ limit: 10, visibleSince: Number.MAX_SAFE_INTEGER })).toEqual([]);
     expect(assets.has(photo.id)).toBe(true);
+  });
+
+  // Regression: unavailable recent assets must not hide an older visible photo (unit tier).
+  it('continues through equal-timestamp pages of unavailable assets', async () => {
+    const { host, rows } = fixture();
+    for (let i = 0; i < 31; i++) {
+      const id = String(i).padStart(2, '0');
+      const assetId = i === 0 ? photo.id : `missing-${id}`;
+      rows.set(`host-companion-media-job-${id}`, {
+        id, clientId: `host-companion-media-job-${id}`, role: 'assistant', createdAt: 100,
+        content: `caption\n\n![照片](${photo.url})`,
+        agentMeta: { companionMedia: { version: 1, kind: 'candid', assetId } },
+      });
+    }
+    expect(await host.readAlbum({ limit: 5 })).toMatchObject([{ messageId: '00', assetId: photo.id }]);
   });
 
   it.each(['switch', 'clear', 'slot', 'cancel', 'write-failure'] as const)(

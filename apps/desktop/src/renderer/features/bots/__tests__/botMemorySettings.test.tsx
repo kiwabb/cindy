@@ -383,6 +383,21 @@ describe('explicit private memory source UI fixtures',()=>{
   mocks.confirm.mockResolvedValueOnce(false);fireEvent.click(screen.getByRole('button',{name:'bots.memory.sourceDefault'}));await waitFor(()=>expect(mocks.confirm).toHaveBeenCalled());
   expect(screen.getByRole('textbox',{name:'bots.memory.bodyLabel'}).getAttribute('value')??(screen.getByRole('textbox',{name:'bots.memory.bodyLabel'}) as HTMLTextAreaElement).value).toBe('Unconfirmed edit');expect(privateApi.update).toHaveBeenCalledTimes(1);
  });
+ it('explains retained staging when a private edit cannot be saved',async()=>{
+  const privateApi=installPrivateFixture();privateApi.update.mockRejectedValueOnce(createIpcError('PRECONDITION_FAILED','COMPANION_STAGING_REVIEW_REQUIRED'));
+  renderMemory();await showPrivate();fireEvent.click(screen.getByRole('button',{name:/Private fixture/}));await screen.findByTestId('markdown');
+  fireEvent.click(screen.getByRole('button',{name:'bots.memory.edit'}));fireEvent.change(screen.getByRole('textbox',{name:'bots.memory.bodyLabel'}),{target:{value:'Unsaved change'}});
+  fireEvent.click(screen.getByRole('button',{name:'bots.memory.done'}));
+  expect((await screen.findByRole('alert')).textContent).toContain('bots.memory.protected.stagingReviewRequired');
+  expect(screen.queryByText('COMPANION_STAGING_REVIEW_REQUIRED')).toBeNull();
+ });
+ it('explains retained staging instead of reporting a private deletion',async()=>{
+  const privateApi=installPrivateFixture();privateApi.delete.mockRejectedValueOnce(createIpcError('PRECONDITION_FAILED','COMPANION_STAGING_REVIEW_REQUIRED'));
+  renderMemory();await showPrivate();fireEvent.click(screen.getByRole('button',{name:/Private fixture/}));await screen.findByTestId('markdown');
+  fireEvent.click(screen.getByRole('button',{name:'bots.memory.delete'}));
+  await waitFor(()=>expect(mocks.toastError).toHaveBeenCalledWith('bots.memory.protected.stagingReviewRequired'));
+  expect(mocks.toastSuccess).not.toHaveBeenCalled();expect(screen.getByTestId('markdown')).toBeTruthy();
+ });
  it('never exposes local private source on a remote target',async()=>{
   const privateApi=installPrivateFixture();const ref={current:null};
   render(<BotSettingsTargetContext.Provider value={{...localBotSettingsTarget,kind:'remote',deviceId:'mac-fixture',openPrivateMemory:undefined}}><BotMemorySettings botId="bot-1" botName="Cindy" memoryEnabled onMemoryEnabledChange={()=>{}} aboutMe={{value:'',onChange(){},onBlur(){}}} backRef={ref} leaveRef={{current:null}} /></BotSettingsTargetContext.Provider>);

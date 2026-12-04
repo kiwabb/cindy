@@ -560,9 +560,13 @@ export class MemoryStorage {
     return result;
   }
 
-  async delete(filename: string, expectedUpdatedAt?: string): Promise<void> {
+  async delete(filename: string, expectedUpdatedAt?: string, beforeDelete?: (record: MemoryRecord) => void): Promise<void> {
     return this.mutate(async () => {
-      if (expectedUpdatedAt !== undefined) await this.checkVersion(filename, expectedUpdatedAt);
+      const current = expectedUpdatedAt !== undefined
+        ? await this.checkVersion(filename, expectedUpdatedAt)
+        : beforeDelete ? await this.read(filename) : undefined;
+      this.beforeFileWrite?.();
+      if (current) beforeDelete?.(current);
       await this.deleteFile(filename);
     }, undefined, [filename]);
   }

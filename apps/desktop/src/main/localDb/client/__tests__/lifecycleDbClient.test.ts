@@ -39,6 +39,43 @@ describe('lifecycle DbClient manager', () => {
     expect(client.dispose).toHaveBeenCalledOnce();
   });
 
+  it('does not acknowledge a protected fence for in-process fallback', async () => {
+    const worker = makeClient('worker');
+    const fallback = makeClient('fallback');
+    worker.query.mockRejectedValueOnce(new Error('worker unavailable'));
+    const manager = createLifecycleDbClientManager({
+      quarantineMainDb:vi.fn(),closeMainDb:vi.fn(),getCurrentDbPath:() => '/tmp/owner-a.db',
+      createWorkerClient:vi.fn(async () => worker),createInprocClient:vi.fn(async () => fallback),
+      setCurrentDbClient:vi.fn(),clearCurrentDbClient:vi.fn(),log:makeLog(),
+    });
+    await manager.ensure('owner-a',{});
+    await expect(manager.disposeProtectedFence('owner-switch')).rejects.toThrow('PROTECTED_DB_FENCE_UNAVAILABLE');
+  });
+
+  it('holds concurrent protected close callers until the same worker close settles', async () => {
+    const worker = makeClient('worker');
+    const {promise:terminated,resolve:finish} = Promise.withResolvers<void>();
+    worker.dispose.mockReturnValue(terminated);
+    worker.disposeProtectedFence = vi.fn(() => terminated);
+    const manager = createLifecycleDbClientManager({
+      quarantineMainDb:vi.fn(),closeMainDb:vi.fn(),getCurrentDbPath:() => '/tmp/owner-a.db',
+      createWorkerClient:vi.fn(async () => worker),createInprocClient:vi.fn(async () => makeClient('fallback')),
+      setCurrentDbClient:vi.fn(),clearCurrentDbClient:vi.fn(),log:makeLog(),
+    });
+    await manager.ensure('owner-a',{});
+    const ordinary = manager.dispose('switch');
+    const first = manager.disposeProtectedFence('switch');
+    const second = manager.disposeProtectedFence('switch');
+    expect(second).toBe(first);
+    let acknowledged = false;
+    void first.then(() => { acknowledged = true; });
+    await Promise.resolve();
+    expect(acknowledged).toBe(false);
+    finish();
+    await Promise.all([ordinary,first,second]);
+    expect(acknowledged).toBe(true);
+  });
+
   it('keeps main db active and installs inproc fallback when worker smoke fails', async () => {
     const worker = makeClient('worker');
     const fallback = makeClient('fallback');

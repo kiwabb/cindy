@@ -41,7 +41,7 @@ interface NativePorts {
   readAsset(target: NativeTarget, id: string, purpose: NativeAssetPurpose, jobId?: string, messageId?: string): Promise<NativeMediaAsset | undefined>;
   lock<T>(action: () => Promise<T>, generatedHash?: string): Promise<T>;
   readRow(clientId: string): Promise<NativeMediaRow | undefined>;
-  listRows(page: NativeAlbumPage): Promise<NativeMediaRow[]>;
+  listRows(page: NativeAlbumPage): Promise<{ rows: NativeMediaRow[]; before?: { createdAt: number; messageId: string } }>;
   write(body: NativeMediaBody, check: () => Promise<void>, target: NativeTarget, signal?: AbortSignal,
     newAssetId?: string, sceneWindow?: ScenePublicationWindow): Promise<NativeMediaRow>;
 }
@@ -215,14 +215,14 @@ export function createNativeCompanionMedia(ports: NativePorts) {
       if (!target) return;
 
       const page = { limit: 1, messageId };
-      const [row] = await ports.listRows(page);
+      const { rows: [row] } = await ports.listRows(page);
       if (row?.id !== messageId || !row.clientId.startsWith(COMPANION_MEDIA_CLIENT_PREFIX)) return;
       const jobId = row.clientId.slice(COMPANION_MEDIA_CLIENT_PREFIX.length);
       if (!ID.test(jobId)) return;
       const saved = await verifiedPhoto(target, jobId, row);
       if (!saved) return;
 
-      const [stillVisible] = await ports.listRows(page);
+      const { rows: [stillVisible] } = await ports.listRows(page);
       const latest = await currentTarget(signal);
       if (!latest || !matchesTarget(target, latest) || stillVisible?.id !== messageId ||
           stillVisible.clientId !== row.clientId ||
@@ -230,29 +230,38 @@ export function createNativeCompanionMedia(ports: NativePorts) {
       return photoLink(saved.asset.url);
     },
 
-    async readAlbum(page: NativeAlbumPage) {
-      const target = await currentTarget();
+    async readAlbum(page: NativeAlbumPage, signal?: AbortSignal) {
+      const target = await currentTarget(signal);
       if (!target || !Number.isSafeInteger(page.limit) || page.limit < 1 || page.limit > 30 ||
           (page.visibleSince !== undefined && !Number.isSafeInteger(page.visibleSince)) ||
           (page.before && (!Number.isSafeInteger(page.before.createdAt) || !ID.test(page.before.messageId)))) return [];
-      const rows = await ports.listRows(page);
-      const items = await Promise.all(rows.map(async row => {
-        const jobId = row.clientId.slice(COMPANION_MEDIA_CLIENT_PREFIX.length);
-        if (!row.clientId.startsWith(COMPANION_MEDIA_CLIENT_PREFIX) || !ID.test(jobId)) return [];
-        const saved = await verifiedPhoto(target, jobId, row);
-        if (!saved) return [];
-        const { asset } = saved;
-        return contract(target, undefined, { asset, jobId }, row).projectAlbum(
-          [{ jobId, messageId: row.id, assetId: asset.id }],
-          page.visibleSince === undefined ? undefined : { visibleSince: page.visibleSince },
-        ).map(photo => {
-          const caption = row.content.slice(0, -photoLink(asset.url).length)
-            .replace(/\s+/g, ' ').trim();
-          return { ...photo, caption: Array.from(caption).slice(0, 240).join('') || undefined };
-        });
-      }));
-      const latest = await currentTarget();
-      return latest && matchesTarget(target, latest) ? items.flat() : [];
+      const photos: Array<{ jobId: string; messageId: string; assetId: string; kind: 'selfie' | 'candid'; mime: string; committedAt: number; caption: string | undefined }> = [];
+      let before = page.before;
+      // Bound database and asset work even when every recent receipt is unusable.
+      for (let scanned = 0; scanned < 300 && photos.length < page.limit; scanned += 30) {
+        const batch = await ports.listRows({ ...page, limit: 30, before });
+        const items = await Promise.all(batch.rows.map(async row => {
+          const jobId = row.clientId.slice(COMPANION_MEDIA_CLIENT_PREFIX.length);
+          if (!row.clientId.startsWith(COMPANION_MEDIA_CLIENT_PREFIX) || !ID.test(jobId)) return [];
+          const saved = await verifiedPhoto(target, jobId, row);
+          if (!saved) return [];
+          const { asset } = saved;
+          return contract(target, undefined, { asset, jobId }, row).projectAlbum(
+            [{ jobId, messageId: row.id, assetId: asset.id }],
+            page.visibleSince === undefined ? undefined : { visibleSince: page.visibleSince },
+          ).map(photo => {
+            const caption = row.content.slice(0, -photoLink(asset.url).length)
+              .replace(/\s+/g, ' ').trim();
+            return { ...photo, caption: Array.from(caption).slice(0, 240).join('') || undefined };
+          });
+        }));
+        const latest = await currentTarget(signal);
+        if (!latest || !matchesTarget(target, latest)) return [];
+        photos.push(...items.flat());
+        if (!batch.before || page.messageId !== undefined) break;
+        before = batch.before;
+      }
+      return photos.slice(0, page.limit);
     },
   };
 }

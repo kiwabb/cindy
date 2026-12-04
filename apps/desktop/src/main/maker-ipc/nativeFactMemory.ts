@@ -2,7 +2,7 @@ import type { FactMemoryQueue, FactSource, FactTurnToken, SessionSendResult } fr
 
 interface NativeFactSession { id: string; instanceId: string; remoteHostId: string | null }
 interface Binding {
-  queue: FactMemoryQueue;
+  queue: Pick<FactMemoryQueue, 'prepare' | 'finish' | 'drain' | 'dispose'>;
   assertCurrent(): void;
   reportFailure(): void;
   afterDrain?(): Promise<unknown>;
@@ -11,7 +11,7 @@ interface Binding {
 const bindings = new WeakMap<NativeFactSession, Binding>();
 
 /** Host-only, exact live Session binding. No persisted global switch or renderer-supplied scope. */
-export function bindNativeFactMemory(session: NativeFactSession, queue: FactMemoryQueue,
+export function bindNativeFactMemory(session: NativeFactSession, queue: Pick<FactMemoryQueue, 'prepare' | 'finish' | 'drain' | 'dispose'>,
   assertCurrent: () => void, reportFailure: () => void, afterDrain?: () => Promise<unknown>): () => void {
   assertCurrent();
   if (session.remoteHostId || bindings.has(session)) throw new Error('Unsupported fact memory binding');

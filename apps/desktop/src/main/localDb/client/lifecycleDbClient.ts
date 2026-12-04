@@ -41,6 +41,8 @@ export interface LifecycleDbClientManager {
     workerOptions: Omit<CreateDbClientOptions, 'userId' | 'dbPath'>,
   ): Promise<LifecycleDbClientEnsureResult>;
   dispose(reason: string): Promise<void>;
+  /** Close and await an independently verified worker termination; unavailable for inproc fallback. */
+  disposeProtectedFence(reason: string): Promise<void>;
 }
 
 export function createLifecycleDbClientManager(
@@ -53,25 +55,40 @@ export function createLifecycleDbClientManager(
     LifecycleDbClientMode,
     'worker' | 'inproc-fallback'
   > | null = null;
+  let ordinaryDisposal: Promise<void> | null = null;
+  let protectedDisposal: Promise<void> | null = null;
 
-  async function dispose(reason: string): Promise<void> {
+  function beginDisposal(reason:string):void {
+    if (ordinaryDisposal || !lifecycleDbClient) return;
     const client = lifecycleDbClient;
-    if (!client) return;
     lifecycleDbClient = null;
     lifecycleDbClientUserId = null;
     notifyCurrentCorruption = undefined;
     lifecycleDbClientMode = null;
     deps.clearCurrentDbClient(client);
-    try {
+    const close = (async () => {
       await waitForRetainedDbClient(client);
       await client.dispose();
-      deps.log.info('[DbClient] disposed', { reason });
-    } catch (err) {
-      deps.log.warn('[DbClient] dispose failed', {
-        reason,
-        error: err instanceof Error ? err.message : String(err),
-      });
-    }
+    })();
+    protectedDisposal = close.then(() => {
+      if (!client.disposeProtectedFence) throw new Error('PROTECTED_DB_FENCE_UNAVAILABLE');
+      return client.disposeProtectedFence();
+    });
+    void protectedDisposal.catch(() => {});
+    ordinaryDisposal = close.then(
+      () => { deps.log.info('[DbClient] disposed', { reason }); },
+      err => { deps.log.warn('[DbClient] dispose failed', {reason,error:err instanceof Error ? err.message : String(err)}); },
+    );
+  }
+
+  function dispose(reason: string): Promise<void> {
+    beginDisposal(reason);
+    return ordinaryDisposal ?? Promise.resolve();
+  }
+
+  function disposeProtectedFence(reason:string):Promise<void> {
+    beginDisposal(reason);
+    return protectedDisposal ?? Promise.reject(new Error('PROTECTED_DB_FENCE_UNAVAILABLE'));
   }
 
   async function prepareForEnsure(userId: string, recoverCorruption = false, isCurrent = () => true): Promise<void> {
@@ -120,6 +137,11 @@ export function createLifecycleDbClientManager(
     }
     if (lifecycleDbClient) {
       await dispose('user-switch');
+    }
+    if (ordinaryDisposal) {
+      await ordinaryDisposal;
+      ordinaryDisposal = null;
+      protectedDisposal = null;
     }
 
     let workerClient: DbClient | null = null;
@@ -220,5 +242,5 @@ export function createLifecycleDbClientManager(
     }
   }
 
-  return { prepareForEnsure, ensure, dispose };
+  return { prepareForEnsure, ensure, dispose, disposeProtectedFence };
 }

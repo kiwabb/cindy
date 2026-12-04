@@ -4,6 +4,8 @@ import { createCompanionSubscriptionPort } from '../maker-host/companion-subscri
 import { getDeviceId as getStableCompanionDeviceId } from '../authManager.js';
 import { bindDesktopCompanionState, localCompanionBindingId, type CompanionStateAssemblyInput } from './companionStateAssembly.js';
 import { CompanionMemoryRuntime } from './companionMemoryRuntime.js';
+import { protectedMemoryWorker } from './protectedMemoryWorker.desktop.js';
+import { createProtectedMemoryRuntimeBinding } from './protectedMemoryRuntimeBinding.js';
 import { createDesktopFactResponsesPort } from '../maker-host/fact-analysis-responses.desktop.js';
 import { setNativeMemorySelectionResolver } from './nativeMemoryTurn.js';
 import { requestBotRuntimeEpochRefresh } from './botRuntimeEpochRefreshSignal.js';
@@ -6035,6 +6037,24 @@ const companionMemoryRuntime = new CompanionMemoryRuntime({
     const session=getMakerIfReady()?.getSession(id);if(!session)throw Error('COMPANION_SESSION_REQUIRED');
     return createCompanionSubscriptionPort(session,route,current);
   },
+  protectedBinding: async input => {
+    const marker = await protectedMemoryWorker.markerStatus(input.botId);
+    input.assertCurrent();
+    if (!marker.marked) return null;
+    if (marker.state !== 'protected') throw Error('COMPANION_PRIVATE_STORE_NOT_READY');
+    const bound = await protectedMemoryWorker.bind(input.botId);
+    let selected = await bound.selection();
+    const client = getCurrentDbClientSnapshot();
+    input.assertCurrent();
+    if (!client) throw Error('COMPANION_OWNER_UNAVAILABLE');
+    if (!selected.active || selected.binding?.ownerEpoch !== activeOwnerScopeKey()
+      || selected.binding.clientEpoch !== client.clientEpoch || selected.binding.canonicalSessionId !== bound.canonicalSessionId) {
+      selected = await protectedMemoryWorker.setSelection(input.botId, selected.generation, true);
+      input.assertCurrent();
+    }
+    return createProtectedMemoryRuntimeBinding({ ...input, worker: protectedMemoryWorker,
+      reportFailure: () => log.warn('Companion memory processing requires review') });
+  },
   // Local dialogue only: no fresh owner-bound executor authority is supplied.
   // Explicit state opt-in cannot enable autonomous work; default memory sends skip this branch.
   state: bindCompanionStateForMain,
@@ -6088,6 +6108,13 @@ const memoryPreview = createCompanionMemoryPreview({
   },
   activate: selection => companionMemoryRuntime.activate(selection), ensure: id => companionMemoryRuntime.ensure(id),
   deactivate: id => companionMemoryRuntime.deactivate(id),
+  revokeProtected: async botId => {
+    const marker = await protectedMemoryWorker.markerStatus(botId);
+    if (!marker.marked || marker.state === 'migrating') return;
+    if (marker.state !== 'protected') throw Error('COMPANION_PRIVATE_STORE_NOT_READY');
+    const selected = await protectedMemoryWorker.selectionStatus(botId);
+    await protectedMemoryWorker.revokeSelection(botId, selected.generation);
+  },
   reportFailure: (sessionId, error) => log.warn('Companion memory unavailable; ordinary send continues', { sessionId, error: error instanceof Error ? error.name : 'unknown' }),
 });
 installCompanionMemoryPreview(memoryPreview);

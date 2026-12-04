@@ -537,6 +537,7 @@ import {
 import { notifyRuntimeDbCorruption } from './localDb/fatalDetailsClipboard';
 import { createDbClient, createInprocDbClient } from './localDb/client/DbClient';
 import { createLifecycleDbClientManager } from './localDb/client/lifecycleDbClient';
+import { acknowledgeProtectedOwnerClosed, awaitProtectedOwnerClose, protectedOwnerNeedsAcknowledgement } from './companion-state/protectedOwnerFence';
 import { deliverPendingAgentAppUpdateResult } from './agent-app-update/index';
 import {
   clearCurrentDbClient,
@@ -2321,6 +2322,23 @@ function clearAccountBoundaryAbortMark(): void {
   accountBoundaryAbortedMidTeardown = null;
 }
 
+/** A stable owner cannot change while a previously used protected worker may still commit. */
+async function disposeProtectedOwnerBoundary(reason: string): Promise<void> {
+  await awaitProtectedOwnerClose({
+    needsAck: protectedOwnerNeedsAcknowledgement,
+    current: tryGetDbClient,
+    closeStrict: () => lifecycleDbClientManager.disposeProtectedFence(reason),
+    closeOrdinary: () => lifecycleDbClientManager.dispose(reason),
+    acknowledge: acknowledgeProtectedOwnerClosed,
+    // Terminal sign-out must clear credentials immediately; unresolved termination
+    // stays fenced and is not reported as a completed protected revocation.
+    wait: closed => reason === 'logout' || reason === 'account-deletion'
+      ? Promise.reject(new Error('PROTECTED_MEMORY_OWNER_CLOSE_PENDING'))
+      : withAuthBoundaryTimeout('protected memory worker termination', () => closed),
+  });
+}
+
+
 async function teardownAuthAccountBoundary(reason: string): Promise<void> {
   remoteDesktopViewerWindows.reset();
   const blockingFailures: unknown[] = [];
@@ -2700,7 +2718,7 @@ async function teardownAuthAccountBoundary(reason: string): Promise<void> {
       await flushPluginTaskLifecycle();
       await flushPluginUsageLifecycle();
       await flushSessionPiTurnUsage();
-      await lifecycleDbClientManager.dispose(reason);
+      await disposeProtectedOwnerBoundary(reason);
     } finally {
       releaseEndedSuppression();
     }
@@ -2728,7 +2746,7 @@ async function teardownAuthAccountBoundary(reason: string): Promise<void> {
     await flushPluginTaskLifecycle();
     await flushPluginUsageLifecycle();
     await flushSessionPiTurnUsage();
-    await lifecycleDbClientManager.dispose(reason);
+    await disposeProtectedOwnerBoundary(reason);
   } finally {
     try {
       localDbCloseDb();

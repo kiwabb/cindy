@@ -60,15 +60,26 @@ export interface BotMemoryOwner {
   scopeKey?: string;
 }
 
-export interface BotMemoryServiceDeps {
-  resolveStore?(botId: string): Promise<{ store: MakerMemoryStore; owner: BotMemoryOwner }>;
-  getStore(scopeKey: string): Promise<MakerMemoryStore>;
-  /** 当前账号下的伙伴;不存在或正在删除时返回 null。 */
-  readBot(botId: string): Promise<BotMemoryOwner | null>;
+type BotMemoryStore = Pick<MakerMemoryStore, 'list' | 'search' | 'read' | 'write' | 'update' | 'delete'>;
+
+export interface BotMemorySettingsService {
+  list(botId: string, query?: unknown): Promise<BotMemorySummary[]>;
+  read(botId: string, filename: unknown): Promise<BotMemoryDetail>;
+  update(input: BotMemoryUpdateInput): Promise<BotMemoryDetail>;
+  delete(input: BotMemoryDeleteInput): Promise<void>;
+}
+
+export type BotMemoryServiceDeps = {
   requestRefresh(sessionId: string): Promise<unknown>;
   setTimer?: (callback: () => void, ms: number) => unknown;
   clearTimer?: (handle: unknown) => void;
-}
+} & (
+  | { resolveStore(botId: string): Promise<{ store: BotMemoryStore; owner: BotMemoryOwner }>;
+      getStore?: (scopeKey: string) => Promise<MakerMemoryStore>;
+      readBot?: (botId: string) => Promise<BotMemoryOwner | null> }
+  | { resolveStore?: undefined; getStore(scopeKey: string): Promise<MakerMemoryStore>;
+      readBot(botId: string): Promise<BotMemoryOwner | null> }
+);
 
 const isBotMemoryType = (value: string): value is BotMemoryType =>
   (BOT_MEMORY_TYPES as readonly string[]).includes(value);
@@ -165,7 +176,7 @@ export function createBotMemoryService(deps: BotMemoryServiceDeps) {
 
   async function storeOf(
     botId: string,
-  ): Promise<{ store: MakerMemoryStore; owner: BotMemoryOwner }> {
+  ): Promise<{ store: BotMemoryStore; owner: BotMemoryOwner }> {
     if (deps.resolveStore) return deps.resolveStore(botId);
     const owner = await deps.readBot(botId);
     if (!owner) throwIpcError('NOT_FOUND', 'Buddy not found');
@@ -209,7 +220,7 @@ export function createBotMemoryService(deps: BotMemoryServiceDeps) {
     }
   }
 
-  async function readCurrent(store: MakerMemoryStore, filename: string, expected: string) {
+  async function readCurrent(store: BotMemoryStore, filename: string, expected: string) {
     const current = await store.read(filename).catch(translateStoreError);
     if (current.frontmatter.updatedAt !== expected) {
       throwIpcError('PRECONDITION_FAILED', BOT_MEMORY_CHANGED);

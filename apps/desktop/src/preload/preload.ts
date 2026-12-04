@@ -1,4 +1,5 @@
 import { COMPANION_DOCUMENT_CHANNELS, type CompanionDocumentBridge } from '../shared/companionDocuments';
+import type { NightlyMemoryConfiguration, ProtectedLedgerDecision, ProtectedMemoryDecision } from '../shared/protectedMemory';
 import { parseSettingsNavigationTarget, type SettingsNavigationTarget } from '@cindy/maker-shared/settings-navigation';
 import type { HostConnectionState } from '@cindy/maker-shared/host-event-stream';
 import { APP_PREFERENCE_REQUEST, APP_PREFERENCE_REPLY, APP_SETTINGS_CHANGED, type AppPreferenceControlBridge } from '../shared/appPreferenceControl.js';
@@ -6487,6 +6488,26 @@ contextBridge.exposeInMainWorld('electronAPI', {
       memoryPreview: {
         get: (body: {botId:string}) => ipcRenderer.invoke('local-db:bots:memory-preview:get',body),
         set: (body: {botId:string;enabled:boolean;expectedRevision:string}) => ipcRenderer.invoke('local-db:bots:memory-preview:set',body),
+      },
+      protectedMemory: {
+        status: (body: { botId: string }) => ipcRenderer.invoke('local-db:bots:protected-memory:status', body),
+        stage: (body: { botId: string }) => ipcRenderer.invoke('local-db:bots:protected-memory:stage', body),
+        confirm: (body: { botId: string; manifest: string }) => ipcRenderer.invoke('local-db:bots:protected-memory:confirm', body),
+        restartReview: (body: { botId: string; expectedManifest: string; expectedRevision: number }) =>
+          ipcRenderer.invoke('local-db:bots:protected-memory:restart-review', body),
+        stagingArchives: (body: { botId: string }) => ipcRenderer.invoke('local-db:bots:protected-memory:staging-archives', body),
+        discardStagingArchive: (body: { botId: string; archiveId: string }) => ipcRenderer.invoke('local-db:bots:protected-memory:discard-staging-archive', body),
+        resolve: (body: ProtectedMemoryDecision) => ipcRenderer.invoke('local-db:bots:protected-memory:resolve', body),
+        reviewLedger: (body: ProtectedLedgerDecision) => ipcRenderer.invoke('local-db:bots:protected-memory:review-ledger', body),
+        archived: (body: { botId: string }) => ipcRenderer.invoke('local-db:bots:protected-memory:archived', body),
+        restoreArchive: (body: { botId: string; filename: string; expectedRevision: number }) =>
+          ipcRenderer.invoke('local-db:bots:protected-memory:restore-archive', body),
+        openLegacyFolders: (body: { botId: string }) => ipcRenderer.invoke('local-db:bots:protected-memory:open-legacy-folders', body),
+      },
+      nightlyMemory: {
+        get: (body: { botId: string }) => ipcRenderer.invoke('local-db:bots:nightly-memory:get', body),
+        set: (body: { botId: string; expectedRevision: string; configuration: NightlyMemoryConfiguration | null }) =>
+          ipcRenderer.invoke('local-db:bots:nightly-memory:set', body),
       },
       privateFacts: {
         list: (body: {botId: string; query?: string}): Promise<unknown> => ipcRenderer.invoke('local-db:bots:private-facts:list', body),

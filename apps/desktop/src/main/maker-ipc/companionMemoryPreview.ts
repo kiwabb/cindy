@@ -21,6 +21,7 @@ export function createCompanionMemoryPreview(deps: {
   activate(selection: CompanionMemorySelection): Promise<void>;
   ensure(sessionId: string): Promise<void>;
   deactivate(sessionId: string): void;
+  revokeProtected?(botId: string): Promise<void>;
   reportFailure?(sessionId: string, error: unknown): void;
 }) {
   const serial = new Map<string, Promise<unknown>>();
@@ -126,6 +127,7 @@ export function createCompanionMemoryPreview(deps: {
             selection.companionState)
         )
           throw Error('MEMORY_PREVIEW_SCOPE_CHANGED');
+        if (!enabled) { await deps.revokeProtected?.(botId); captured.owner.assertCurrent(); }
         // Flush the preference before changing the live binding. No model call on toggle.
         atomicWriteFileSync(
           captured.file,

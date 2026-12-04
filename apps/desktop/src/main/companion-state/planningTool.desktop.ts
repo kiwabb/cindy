@@ -401,12 +401,12 @@ export function createDesktopPlanningTool(deps: {
           assertToolTurn(); assertScope();
           return image ? { status: 'available', markdown: image } : { status: 'unavailable' };
         }
-        const photos = await media.readAlbum({ limit: 30, visibleSince: Date.now() - days * 86_400_000 });
+        const photos = await media.readAlbum({ limit: 5, visibleSince: Date.now() - days * 86_400_000 }, signal);
         if (await readCanonical() !== botId) throw Error('COMPANION_PLANNING_SCOPE_CHANGED');
         assertToolTurn(); assertScope();
         return {
           days,
-          items: photos.slice(0, 5).map(({ messageId, kind, committedAt, caption }) =>
+          items: photos.map(({ messageId, kind, committedAt, caption }) =>
             ({ messageId, kind, committedAt, caption })),
         };
       });

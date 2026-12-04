@@ -1,5 +1,5 @@
 import type { IpcMainInvokeEvent } from 'electron';
-import type { createBotMemoryService } from './botMemoryService.js';
+import type { BotMemorySettingsService } from './botMemoryService.js';
 import { throwIpcError } from '../utils/ipcValidate.js';
 
 /** Only the local settings renderer can reach this explicit private-store surface.
@@ -9,7 +9,7 @@ export function registerBotPrivateFactIpc(deps: {
     removeHandler(channel: string): unknown };
   assertTrusted(event: IpcMainInvokeEvent): void;
   captureOwner(): { assertCurrent(): void };
-  getService(): ReturnType<typeof createBotMemoryService>;
+  getService(botId: string): BotMemorySettingsService | Promise<BotMemorySettingsService>;
 }) {
   let disposed = false;
   const channels: string[] = [];
@@ -27,7 +27,10 @@ export function registerBotPrivateFactIpc(deps: {
       if (Object.keys(body).some(key=>!allowed.includes(key))) throwIpcError('INVALID_PARAMS','Unexpected private memory parameter');
       if (typeof body.botId !== 'string' || !/^[a-zA-Z0-9_-]{1,128}$/.test(body.botId)) throwIpcError('INVALID_PARAMS','Invalid botId');
       if (operation === 'list' && body.query !== undefined && (typeof body.query !== 'string' || body.query.length > 200)) throwIpcError('INVALID_PARAMS','Invalid query');
-      current();const service=deps.getService();const botId=body.botId;
+      const botId = body.botId;
+      current();
+      const service = await deps.getService(botId);
+      current();
       const source = 'bot-private' as const;
       if (operation === 'list') { const items=await service.list(botId,body.query);current();return {source,botId,items}; }
       if (operation === 'read') { const item=await service.read(botId,body.filename);current();return {source,botId,item}; }

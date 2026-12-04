@@ -65,6 +65,8 @@ export interface CompanionMaterializeHost {
   backupHome?: (botId: string, fence: CompanionWriteFence) => Promise<string | null>;
   /** Preserve the complete cloud original before applying an explicit source correction. */
   backupProfileSource?: (botId: string, value: unknown, fence: CompanionWriteFence) => Promise<void>;
+  /** A protected local memory authority cannot consume unscoped legacy cloud memory. */
+  isMemorySyncPaused?: (botId: string) => Promise<boolean>;
   readMemory: (botId: string, filename: string) => Promise<string | null>;
   restoreMemory: (botId: string, filename: string, raw: string, fence: CompanionWriteFence) => Promise<void>;
   removeMemory: (botId: string, filename: string, fence: CompanionWriteFence) => Promise<void>;
@@ -272,9 +274,11 @@ export async function materializeCompanion(input: {
   };
   // The cloud copy wins: a tombstone deletes the local file (the copy was backed up above), so
   // the uploader can never bring deleted content back.
+  const memoryPaused = await host.isMemorySyncPaused?.(botId) ?? false;
   for (const [key, row] of prefs) {
     const value = row.value;
     if (key.startsWith(COMPANION_MEMORY_PREFIX)) {
+      if (memoryPaused) continue;
       const filename = key.slice(COMPANION_MEMORY_PREFIX.length);
       const content = text(record(value)?.content);
       await apply('memory', async () => {

@@ -122,6 +122,22 @@ describe('companion profile uploader', () => {
     await expect(t.uploader.syncBot('bot', 'actor', Number.POSITIVE_INFINITY, { requireAll: true })).rejects.toThrow('COMPANION_READ_INCOMPLETE');
   });
 
+  // A protected buddy's memory prefix is unreadable to cloud sync, not deleted.
+  // Another buddy must still upload normally; hand-over must refuse the incomplete copy.
+  it('pauses only the protected buddy memory without uploading a tombstone', async () => {
+    const t = setup();
+    t.setValues([profile('before'), memory('private.md', 'previous cloud copy')]);
+    await t.uploader.syncBot('protected', 'actor');
+    t.setValues([profile('after'), { key: 'companion.memory.v1:', value: null, unread: true }]);
+    await t.uploader.syncBot('protected', 'actor');
+    expect(t.writes().slice(2).map(w => w.key)).toEqual(['companion.profile.v1']);
+    expect(t.rows.get('companion.memory.v1:private.md')?.value).toEqual({ filename: 'private.md', content: 'previous cloud copy' });
+    await expect(t.uploader.syncBot('protected', 'actor', undefined, { requireAll: true })).rejects.toThrow('COMPANION_READ_INCOMPLETE');
+    t.setValues([memory('other.md', 'other buddy')]);
+    await t.uploader.syncBot('other', 'other-actor');
+    expect(t.rows.get('companion.memory.v1:other.md')?.value).toEqual({ filename: 'other.md', content: 'other buddy' });
+  });
+
   // Teammates no longer keep todos, and routines no longer go up (2026-11-08: their scheduled work
   // is the project's automations). Rows this computer uploaded before are cleared from the cloud.
   it.each(['companion.todo.v1:todo:1', 'companion.routine.v1:r1'])('clears %s, which this computer uploaded before', async key => {

@@ -31,6 +31,8 @@ export interface DbClient {
   readonly vecAvailable: boolean;
   /** Present after this instance has observed reliable SQLite corruption. */
   readonly corruptionError?: Error | null;
+  /** Present only when closing all worker connections provides a protected-memory fence. */
+  disposeProtectedFence?(): Promise<void>;
   dispose(): Promise<void>;
 }
 
@@ -59,6 +61,8 @@ export async function createDbClient(opts: CreateDbClientOptions = {}): Promise<
   const transportOptions = { ...opts, onCorruption: (error: Error) => boundary.observeError(error) };
   let transport = createTransport(kind, transportOptions);
   let disposed = false;
+  let disposalPromise: Promise<void> | null = null;
+  const retiredTransports: Promise<void>[] = [];
   let unavailableError: Error | null = null;
   const bindTransportEvents = (): void => {
     if (kind === 'utility-process') return;
@@ -74,6 +78,9 @@ export async function createDbClient(opts: CreateDbClientOptions = {}): Promise<
     const observedTransport = transport;
     transport.onTerminated((info) => {
       if (disposed || transport !== observedTransport) return;
+      const retirement = observedTransport.close();
+      retiredTransports.push(retirement);
+      void retirement.catch(() => {});
       const { shouldRestart } = boundary.onWorkerTerminated(info);
       if (shouldRestart && kind === 'worker-thread') {
         transport = createTransport(kind, transportOptions);
@@ -102,12 +109,18 @@ export async function createDbClient(opts: CreateDbClientOptions = {}): Promise<
     get vecAvailable() {
       return (transport as DbTransport & { isVecAvailable?: boolean }).isVecAvailable ?? false;
     },
-    dispose: async () => {
-      if (disposed) return;
-      disposed = true;
-      await boundary.wrap('dispose', () => transport.close());
-    },
+    dispose: disposeClient,
+    ...(kind === 'worker-thread' ? { disposeProtectedFence: disposeClient } : {}),
   };
+
+  function disposeClient(): Promise<void> {
+    if (disposalPromise) return disposalPromise;
+    disposed = true;
+    disposalPromise = boundary.wrap('dispose', async () => {
+      await Promise.all([...retiredTransports,transport.close()]);
+    });
+    return disposalPromise;
+  }
 
   async function withTransport<T>(opName: string, fn: () => Promise<T>): Promise<T> {
     if (disposed) throw new Error('DbClient is disposed');

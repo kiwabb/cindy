@@ -1,6 +1,15 @@
 import { registerCompanionDocumentIpc } from '../../companion-state/knowledgeDocumentIpc.desktop.js';
 import { companionMemoryPreview, registerCompanionMemoryPreviewIpc } from '../../maker-ipc/companionMemoryPreview.js';
 import { registerBotPrivateFactIpc } from '../../maker-ipc/botPrivateFactIpc.js';
+import { registerProtectedMemoryIpc } from '../../maker-ipc/protectedMemoryIpc.js';
+import { registerNightlyMemoryIpc } from '../../maker-ipc/nightlyMemoryIpc.js';
+import { nightlyMemorySettings } from '../../maker-ipc/nightlyMemorySettings.desktop.js';
+import { protectedMemoryWorker } from '../../maker-ipc/protectedMemoryWorker.desktop.js';
+import { createProtectedMemoryReviewService } from '../../maker-ipc/protectedMemoryReviewService.js';
+import { createLegacyMemoryFolderOpener } from '../../maker-ipc/protectedMemoryLegacyFolders.js';
+import { withMemoryCloudGate } from '../../companion-cloud/memoryCloudGate.js';
+import { createProtectedBotMemorySettingsService } from '../../maker-ipc/protectedBotMemorySettings.desktop.js';
+import { startDesktopNightlyMemoryScheduler } from '../../companion-state/nightlyMemoryScheduler.desktop.js';
 import { registerPersonalTodoIpc, registerPersonalTodoSyncIpc } from '../../maker-ipc/personalTodoIpc.js';
 import { registerConversationMarksIpc } from '../../conversation-marks/ipc.js';
 import { registerLearningIpc } from '../../learning/learningIpc.js';
@@ -26,7 +35,7 @@ import { toSdrAvatarImage } from '../../hdrAvatarToSdr.js';
 import path from 'node:path';
 import { randomUUID } from 'node:crypto';
 
-import { app, BrowserWindow, dialog, ipcMain } from 'electron';
+import { app, BrowserWindow, dialog, ipcMain, shell } from 'electron';
 import type { OpenDialogOptions } from 'electron';
 import { and, desc, eq, gt, inArray, isNull, ne, or, sql } from 'drizzle-orm';
 
@@ -162,6 +171,9 @@ let botMemoryAccess: ReturnType<typeof createBotMemoryAccess> | null = null;
  */
 export function getBotMemoryAccess(): ReturnType<typeof createBotMemoryAccess> {
   botMemoryAccess ??= createBotMemoryAccess({
+    async assertLegacyPrivateAvailable(botId) {
+      if ((await protectedMemoryWorker.markerStatus(botId)).marked) throw Error('COMPANION_PROTECTED_LEGACY_PATH_BLOCKED');
+    },
     async getStore(scopeKey) {
       const manager = getMakerIfReady()?.makerMemory;
       if (!manager) throwIpcError('MAKER_MEMORY_NOT_READY', 'Memory is not ready');
@@ -2777,6 +2789,7 @@ export function registerBotIpc(onCreatedTopic?: (id: string, subject: string, in
     captureOwner: captureBotOperationOwner,
     getService: companionMemoryPreview,
   });
+  const protectedPrivateService = createProtectedBotMemorySettingsService(sessionId => requestBotRuntimeEpochRefresh(sessionId, 'resource'));
   const disposePrivateFacts = registerBotPrivateFactIpc({
     ipc: ipcMain,
     assertTrusted: event => {
@@ -2784,13 +2797,48 @@ export function registerBotIpc(onCreatedTopic?: (id: string, subject: string, in
       assertTrustedAppRendererEvent(event);
     },
     captureOwner: captureBotOperationOwner,
-    getService: () => getBotMemoryAccess().privateService,
+    getService: async botId => {
+      const marker = await protectedMemoryWorker.markerStatus(botId);
+      if (!marker.marked) return getBotMemoryAccess().privateService;
+      if (marker.state !== 'protected') throw Error('COMPANION_PRIVATE_STORE_NOT_READY');
+      return protectedPrivateService;
+    },
   });
+  const protectedReview = createProtectedMemoryReviewService(protectedMemoryWorker);
+  const openLegacyFolders = createLegacyMemoryFolderOpener({
+    async capture(botId) {
+      const binding = await protectedMemoryWorker.bind(botId);
+      binding.assertCurrent();
+      const root = ownerScopedUserDataPath();
+      binding.assertCurrent();
+      return { root, assertCurrent: binding.assertCurrent };
+    },
+    openPath: path => shell.openPath(path),
+  });
+  const localMemoryIpc = {
+    ipc: ipcMain,
+    assertTrusted: (event: Electron.IpcMainInvokeEvent) => {
+      if (isDeviceLinkInvoke()) throwIpcError('PRECONDITION_FAILED', 'Protected memory requires local owner settings');
+      assertTrustedAppRendererEvent(event);
+    },
+    captureOwner: captureBotOperationOwner,
+  };
+  const disposeProtected = registerProtectedMemoryIpc({ ...localMemoryIpc, getService: () => ({
+    ...protectedReview,
+    openLegacyFolders,
+    stage: botId => withMemoryCloudGate(botId, () => protectedReview.stage(botId)),
+    restartReview: (botId, manifest, revision) => withMemoryCloudGate(botId, () => protectedReview.restartReview(botId, manifest, revision)),
+  }) });
+  const disposeNightly = registerNightlyMemoryIpc({ ...localMemoryIpc, getService: () => nightlyMemorySettings });
+  const stopNightlyScheduler = startDesktopNightlyMemoryScheduler(() => log.warn('Nightly memory organization could not run'));
   const disposeDocuments = registerCompanionDocumentIpc(captureBotOperationOwner);
   app.once('will-quit', () => {
     disposePreview();
     disposePrivateFacts();
     disposeDocuments();
+    disposeProtected();
+    disposeNightly();
+    stopNightlyScheduler();
     invalidateBotMemoryAccess();
   });
   const memory = getBotMemoryService();

@@ -2254,6 +2254,11 @@ const config: ForgeConfig = {
           target: 'preload',
         },
         {
+          entry: 'src/main/localDb/worker/opHandlers/protectedMemoryRpc.ts',
+          config: 'vite.db-worker.config.ts',
+          target: 'preload',
+        },
+        {
           entry: 'src/main/personal-update/prepareProcess.ts',
           config: 'vite.node-worker.config.ts',
           target: 'preload',

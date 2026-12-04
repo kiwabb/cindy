@@ -6,6 +6,7 @@ import type { FactAnalysisPort, FactRoute, MakerMemoryStore, Session } from '@ci
 import { bindNativeMemoryTurn } from './nativeMemoryTurn.js';
 import { bindNativeFactMemory } from './nativeFactMemory.js';
 import type { CompanionStateAssemblyInput, bindDesktopCompanionState } from './companionStateAssembly.js';
+import type { createProtectedMemoryRuntimeBinding } from './protectedMemoryRuntimeBinding.js';
 
 export interface CompanionMemorySelection { ownerId: string; botId: string; sessionId: string; route: FactRoute; companionState?: boolean }
 export interface CompanionMemoryRuntimeDeps {
@@ -15,6 +16,7 @@ export interface CompanionMemoryRuntimeDeps {
   store(botId: string): Promise<MakerMemoryStore>;
   provider(sessionId: string): string | null;
   analysis(sessionId: string, route: FactRoute, assertCurrent: () => void): FactAnalysisPort;
+  protectedBinding?(input: { botId: string; route: FactRoute; analysis: FactAnalysisPort; assertCurrent(): void; onCommitted(): void }): Promise<Awaited<ReturnType<typeof createProtectedMemoryRuntimeBinding>> | null>;
   state?(input: CompanionStateAssemblyInput): ReturnType<typeof bindDesktopCompanionState>;
   refresh(sessionId: string): Promise<unknown>;
   reportFailure(): void;
@@ -105,11 +107,14 @@ export class CompanionMemoryRuntime {
     const routeKey = JSON.stringify(chat);
     if (binding?.instanceId === session!.instanceId && binding.routeKey === routeKey) return;
     binding?.dispose();
-    const store = await this.deps.store(selection.botId); current();
-    boundStore = store; current();
     let refreshing = false;
     const analysis = this.deps.analysis(sessionId, selection.route, current);
-    const queue = await store.createFactMemory({
+    const protectedBinding = await this.deps.protectedBinding?.({ botId: selection.botId, route: selection.route, analysis,
+      assertCurrent: current, onCommitted: () => { refreshing = chat?.engine === 'codex'; } });
+    current();
+    const store = protectedBinding ? undefined : await this.deps.store(selection.botId);
+    if (store) { boundStore = store; current(); }
+    const queue = protectedBinding?.queue ?? await store!.createFactMemory({
       scope: { ownerId: selection.ownerId, botId: selection.botId },
       selectedRoute: selection.route,
       port: {
@@ -131,7 +136,7 @@ export class CompanionMemoryRuntime {
     let unsubscribe = () => {};
     const dispose = () => {
       if (disposed) return; disposed = true;
-      state?.dispose(); unbindFacts?.(); unbindHidden?.(); queue.dispose(); unsubscribe();
+      state?.dispose(); unbindFacts?.(); unbindHidden?.(); queue.dispose(); protectedBinding?.dispose(); unsubscribe();
       if (this.bindings.get(sessionId)?.instanceId === session!.instanceId) this.bindings.delete(sessionId);
     };
     try {
@@ -143,7 +148,7 @@ export class CompanionMemoryRuntime {
       }
       await verifyCanonicalSession();
       unbindHidden = bindNativeMemoryTurn({ session: session!, ownerId: selection.ownerId, botId: selection.botId,
-        directory: path.join(owner!.root, 'companion-memory', key(selection.botId), key(sessionId)), memory: store, assertCurrent: current, contribute: state?.contribute });
+        directory: path.join(owner!.root, 'companion-memory', key(selection.botId), key(sessionId)), memory: protectedBinding?.memory ?? store!, assertCurrent: current, contribute: state?.contribute });
       unbindFacts = bindNativeFactMemory(session!, queue, current, this.deps.reportFailure, async () => {
         if (!refreshing) return;
         refreshing = false;

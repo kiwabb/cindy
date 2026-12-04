@@ -67,7 +67,7 @@ export function validateFactSelection(selected: FactRoute, actual: FactRoute): v
   validateFactRoute(actual);
   if (routeKey(selected) !== routeKey(actual)) throw new MemoryError('not-ready', 'Fact analysis route changed');
 }
-function changesOf(raw: unknown, source: FactSource, records: MemoryRecord[]): FactChange[] {
+export function changesOf(raw: unknown, source: FactSource, records: MemoryRecord[]): FactChange[] {
   if (!Array.isArray(raw) || raw.length > 16) throw new Error('Invalid fact changes');
   const seen = new Set<string>();
   for (const item of raw) {
@@ -89,6 +89,9 @@ function changesOf(raw: unknown, source: FactSource, records: MemoryRecord[]): F
   }
   return raw as FactChange[];
 }
+
+export function factSourceId(scope: FactScope, source: FactSource): string { return sourceId(scope,source); }
+export function factSourceHash(source: FactSource): string { return sourceHash(source); }
 
 /** Opt-in product core. No timers, implicit model selection, transcript scan or import-time I/O. */
 export class FactMemoryQueue {

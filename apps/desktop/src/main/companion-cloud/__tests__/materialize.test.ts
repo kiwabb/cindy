@@ -67,6 +67,27 @@ describe('materializeCompanion', () => {
     expect(local.host.rebuildContext).not.toHaveBeenCalled();
   });
 
+  // A protected buddy keeps its local memory despite cloud values and tombstones;
+  // an unprotected buddy still receives the same cloud content.
+  it('skips cloud memory restoration only for the protected buddy', async () => {
+    const { api } = cloud([profilePref,
+      { key: 'companion.memory.v1:user_keep.md', value: null },
+      { key: 'companion.memory.v1:user_new.md', value: { filename: 'user_new.md', content: 'from cloud' } }]);
+    const local = fakeLocal({ isMemorySyncPaused: async botId => botId === actor.externalId });
+    local.setProfile({ status: 'active', displayName: 'Mia', description: '' });
+    local.memories.set('user_keep.md', 'protected local memory');
+    const { state } = memoryState();
+    await materializeCompanion({ api, state, host: local.host, actor, roomId: async () => ROOM });
+    expect(local.memories.get('user_keep.md')).toBe('protected local memory');
+    expect(local.memories.has('user_new.md')).toBe(false);
+    expect(local.host.removeMemory).not.toHaveBeenCalled();
+    expect(local.host.restoreMemory).not.toHaveBeenCalled();
+    await materializeCompanion({ api, state, host: local.host,
+      actor: { ...actor, id: 'actor-2', externalId: 'bot_other' }, roomId: async () => ROOM });
+    expect(local.memories.has('user_keep.md')).toBe(false);
+    expect(local.memories.get('user_new.md')).toBe('from cloud');
+  });
+
   // #9339: existing fakeLocal.restoreMemory accepts every filename, hiding the
   // digest rejection. Unit tier: real materialize -> service -> isolated storage;
   // one storage-generated digest plus a curated control must clear demotion.

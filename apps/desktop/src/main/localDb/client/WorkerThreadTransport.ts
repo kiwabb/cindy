@@ -2574,6 +2574,12 @@ async function dispatch(op, args) {
       return readyDb.prepare(sql).raw().get(...normalizeParams(params));
     }
     case 'tx':
+      if (args && args.name === 'protectedMemory.execute') {
+        if (!workerData.protectedMemoryModulePath || !fs.existsSync(workerData.protectedMemoryModulePath))
+          throw Object.assign(new Error('protected memory worker module unavailable'), { code: 'PROTECTED_WORKER_UNAVAILABLE' });
+        const protectedMemory = require(workerData.protectedMemoryModulePath);
+        return protectedMemory.runProtectedMemoryRpc(readyDb, args.args);
+      }
       return dispatchTx(readyDb, args);
     case 'closeDb': {
       if (db) db.close();
@@ -2705,6 +2711,8 @@ export class WorkerThreadTransport implements DbTransport {
   private nextId = 1;
   private closed = false;
   private closing = false;
+  private closePromise: Promise<void> | null = null;
+  private workerFailed = false;
   private corruptionError: Error | null = null;
   private vecLoaded = false;
   private readonly pending = new Map<number, PendingRpc>();
@@ -2776,25 +2784,26 @@ export class WorkerThreadTransport implements DbTransport {
     this.terminatedListeners.add(cb);
   }
 
-  async close(): Promise<void> {
-    if (this.closed || this.closing) return;
-    const canCloseGracefully = this.pending.size === 0 && this.queued.length === 0;
+  close(): Promise<void> {
+    if (this.closePromise) return this.closePromise;
+    const canCloseGracefully = !this.workerFailed && this.pending.size === 0 && this.queued.length === 0;
     const gracefulClose = canCloseGracefully ? this.send('closeDb') : null;
-    // closeDb 仅在 transport 空闲时直发。已有 backlog 时不再把关闭请求排到队尾,
-    // 直接拒绝遗留工作并 terminate,避免登出 / 退出被慢 RPC 拖住。
     this.closing = true;
-    try {
-      await gracefulClose;
-    } catch {
-      // Worker may already be down; terminate below still releases resources.
-    } finally {
-      this.closed = true;
-      this.rejectAllPending(
-        createDbTransportError(DB_TRANSPORT_OUTCOME_UNKNOWN, 'db worker transport closed'),
-        createDbTransportError(DB_TRANSPORT_NOT_SENT, 'db worker transport closed'),
-      );
-      await this.worker.terminate();
-    }
+    this.closePromise = (async () => {
+      try {
+        await gracefulClose;
+      } catch {
+        // Termination below remains the authoritative close acknowledgement.
+      } finally {
+        this.closed = true;
+        this.rejectAllPending(
+          createDbTransportError(DB_TRANSPORT_OUTCOME_UNKNOWN, 'db worker transport closed'),
+          createDbTransportError(DB_TRANSPORT_NOT_SENT, 'db worker transport closed'),
+        );
+        await this.worker.terminate();
+      }
+    })();
+    return this.closePromise;
   }
 
   terminateForTest(): Promise<number> {
@@ -2967,6 +2976,7 @@ export class WorkerThreadTransport implements DbTransport {
     worker.on('message', (msg: WorkerMessage) => this.handleMessage(msg));
     worker.on('error', (err) => {
       if (workerTerminated) return;
+      this.workerFailed = true;
       workerTerminated = true;
       const error = toError(err);
       this.rejectAllPending(
@@ -2977,6 +2987,7 @@ export class WorkerThreadTransport implements DbTransport {
     });
     worker.on('exit', (code) => {
       if (workerTerminated) return;
+      this.workerFailed = true;
       workerTerminated = true;
       const err = new Error(`db worker exited with code ${code}`);
       this.rejectAllPending(
@@ -2995,7 +3006,9 @@ export class WorkerThreadTransport implements DbTransport {
       return new Worker(this.resolveWorkerScriptPath(), { workerData });
     }
     if (this.shouldUseInlineWorker()) {
-      return new Worker(WORKER_CODE, { eval: true, workerData });
+      return new Worker(WORKER_CODE, { eval: true, workerData: {
+        ...workerData, protectedMemoryModulePath: path.join(__dirname, 'protectedMemoryRpc.js'),
+      } });
     }
     return new Worker(this.resolveWorkerScriptPath(), { workerData });
   }

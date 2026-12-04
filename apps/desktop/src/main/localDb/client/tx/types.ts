@@ -4,8 +4,10 @@ import type { ProjectArchiveGuard } from '../../projectArchiveGuard.js';
 import type { PluginUsageTransaction, PluginUsageHandle } from '../../../../shared/pluginUsage.js';
 import type { TaskTagRequest, TaskTagResult } from '@cindy/maker-shared';
 import type { ChatCacheTransaction, ChatCacheResult } from '../../worker/opHandlers/chatCacheTx.js';
+import type { ProtectedMemoryWorkerRequest } from '../../worker/opHandlers/protectedMemoryRpc.js';
 
 export type DbTxName =
+  | 'protectedMemory.execute'
   | 'mcpApps.viewState.save'
   | 'usage.recordModelUsage'
   | 'usage.recordPiUsage'
@@ -1345,6 +1347,7 @@ export interface MediaSpendArgs {
 }
 
 export type DbTxArgsByName = {
+  'protectedMemory.execute': ProtectedMemoryWorkerRequest;
   'mcpApps.viewState.save': { binding: import('../../worker/opHandlers/mcpAppViewState.js').ViewStateBinding; json: string | null; bytes: number };
   'usage.recordMediaSpend': MediaSpendArgs;
   'usage.recordModelUsage': import('../../worker/opHandlers/modelUsageTx.js').ModelUsageWrite;
@@ -1438,6 +1441,7 @@ export type DbTxArgsByName = {
 };
 
 export type DbTxResultByName = {
+  'protectedMemory.execute': unknown;
   'mcpApps.viewState.save': void;
   'usage.recordModelUsage': void;
   'usage.recordPiUsage': { changed: boolean };
