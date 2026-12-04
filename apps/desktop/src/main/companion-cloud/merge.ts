@@ -106,7 +106,7 @@ export function mergedAutomationId(keepBotId: string, sourceActorId: string, con
 export async function mergeCompanionsInto(input: {
   api: CompanionApi;
   store?: CompanionStore;
-  host: Pick<CompanionMaterializeHost, 'readMemory' | 'restoreMemory' | 'readSkill' | 'saveSkill' | 'readSkillFiles' | 'applySkillFiles' | 'applyRoutines' | 'applyWorkbench' | 'applyAutomations' | 'mergeProjectRules'>;
+  host: Pick<CompanionMaterializeHost, 'isMemorySyncPaused' | 'readMemory' | 'restoreMemory' | 'readSkill' | 'saveSkill' | 'readSkillFiles' | 'applySkillFiles' | 'applyRoutines' | 'applyWorkbench' | 'applyAutomations' | 'mergeProjectRules'>;
   keep: CompanionMergeActor;
   from: CompanionMergeActor[];
   humanActorId: string;

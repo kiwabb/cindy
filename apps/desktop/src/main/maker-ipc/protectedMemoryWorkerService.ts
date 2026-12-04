@@ -21,8 +21,9 @@ type WorkerOperation = ProtectedMemoryWorkerRequest extends infer Request
 export function createProtectedMemoryWorkerService(resolve: (botId: string) => Promise<WorkerScope>, resolveOwner: (botId: string) => Promise<OwnerScope>) {
   async function send<Result>(scope: WorkerScope, botId: string, operation: WorkerOperation): Promise<Result> {
     scope.assertCurrent();
-    const result = await scope.tx('protectedMemory.execute', { ...operation, botId, ownerId: scope.ownerId,
-      ownerEpoch: scope.ownerEpoch, clientEpoch: scope.clientEpoch, canonicalSessionId: scope.canonicalSessionId });
+    const request = { ...operation, botId, ownerId: scope.ownerId,
+      ownerEpoch: scope.ownerEpoch, clientEpoch: scope.clientEpoch, canonicalSessionId: scope.canonicalSessionId };
+    const result = await scope.tx('protectedMemory.execute', request);
     scope.assertCurrent();
     // The named DbClient worker operation owns the response schema.
     return result as Result;

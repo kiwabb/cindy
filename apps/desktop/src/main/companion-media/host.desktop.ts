@@ -42,6 +42,7 @@ export function bindDesktopCompanionMedia(binding: DesktopMediaBinding) {
   const owner = getActiveAppSession();
   const ownerId = owner.dataOwnerId;
   if (!ownerId || isAppSessionBoundaryPending() || !binding.isCurrent()) return;
+  const currentOwnerId = ownerId;
   const { botId, sessionId } = binding;
   const ownerRoot = ownerScopedUserDataPath();
   const client = getDbClient();
@@ -72,7 +73,7 @@ export function bindDesktopCompanionMedia(binding: DesktopMediaBinding) {
     if (!row || row.remoteHostId || row.agentDeviceId || !isCurrent()) return;
     const { generation, soul, clearBoundary, agentKind } = row;
     if (agentKind !== 'cc' && agentKind !== 'codex' && agentKind !== 'pi') return;
-    return { ownerId, botId, sessionId, generation, soul, clearBoundary, agentKind,
+    return { ownerId: currentOwnerId, botId, sessionId, generation, soul, clearBoundary, agentKind,
       rewindGeneration: getSessionRewindGeneration(sessionId) };
   }
 
