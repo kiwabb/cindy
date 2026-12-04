@@ -5,11 +5,13 @@ import {
   buildBotCapabilityContextPrompt,
   buildBotProfileContextPrompt,
   buildBotProfilePrompt,
+  buildBotUserProfilePrompt,
   resolveBotMcpReferences,
   resolveBotSkillReferences,
   resolveBotToolsetReferences,
   withBotHomeAccess,
 } from '../botProfileRuntime';
+import { readCompanionLetterAddressee, readCompanionOwnerClockTimezone, readCompanionProfileTimezone, withCompanionOwnerPreferences } from '../companionCharacterName';
 import { buildDefaultBotIdentity } from '../../../shared/botProfileDefaults';
 import { TEAMMATE_CORE_TOPICS } from '@cindy/mcps';
 import { TEAMMATE_CORE_MAX_CHARS } from '../teammateGuide';
@@ -71,6 +73,56 @@ describe('Bot Profile runtime prompt', () => {
     expect(context).not.toContain('direct the user to the teammate’s model settings');
     expect(context).not.toContain('claim access to settings you cannot operate');
     expect(context).toContain('Do not present terminal-only slash commands');
+  });
+
+  it('keeps the entry name and an explicitly declared private character name separate', () => {
+    const base = buildBotProfileContextPrompt('Kitchen helper');
+    expect(buildBotProfileContextPrompt('Kitchen helper', 'I like tea.')).toBe(base);
+    expect(buildBotProfileContextPrompt('Kitchen helper', '角色名：阿茶\nCharacter name: Another')).toBe(base);
+    expect(buildBotProfileContextPrompt('Kitchen helper', '```md\n角色名：示例\n```')).toBe(base);
+    const context = buildBotProfileContextPrompt('Kitchen helper', '- 角色名：阿茶');
+    expect(context).toContain('Active Cindy Bot profile: Kitchen helper.');
+    expect(context).toContain('Your character name is "阿茶"');
+    expect(context).not.toContain('Your name is the active profile name');
+  });
+
+  it('keeps a requested form of address, default reply language and timezone in the owner profile', () => {
+    const source = 'User name: 阿茶\r\n```md\r\nDefault reply language: en\r\n```';
+    const saved = withCompanionOwnerPreferences(source, {
+      formOfAddress: '小爪', replyLanguage: 'ZH-hans', timezone: 'Asia/Shanghai',
+    });
+    expect(saved).toContain(source);
+    expect(readCompanionLetterAddressee(saved)).toBe('阿茶');
+    expect(readCompanionProfileTimezone(saved)).toBe('Asia/Shanghai');
+    expect(readCompanionOwnerClockTimezone(saved)).toBeUndefined();
+    expect(buildBotUserProfilePrompt(saved, true)).toContain('use "小爪" if a form of address is needed');
+    expect(buildBotUserProfilePrompt(saved, true)).toContain('Use language "zh-Hans" as the default for replies unless');
+    expect(buildBotUserProfilePrompt(saved)).not.toContain('Use language');
+    expect(withCompanionOwnerPreferences(saved, { formOfAddress: null, replyLanguage: null, timezone: null })).toBe(source);
+    expect(readCompanionLetterAddressee(withCompanionOwnerPreferences('', { formOfAddress: '小爪' }))).toBe('小爪');
+    expect(() => withCompanionOwnerPreferences(saved, { timezone: 'Asia/Invalid' })).toThrow();
+    expect(() => withCompanionOwnerPreferences(saved, { replyLanguage: 'en--US' })).toThrow();
+    expect(() => withCompanionOwnerPreferences('称呼：阿茶\nPreferred form of address: 小爪', { formOfAddress: null }))
+      .toThrow('Conflicting or invalid profile declarations');
+  });
+
+  it('applies the current conversation style only to tone and phrasing', () => {
+    expect(buildBotProfileContextPrompt('Kitchen helper', 'Conversation style: Keep it informal.'))
+      .toContain('current tone and phrasing preference');
+    expect(buildBotProfileContextPrompt('Kitchen helper'))
+      .not.toContain('current tone and phrasing preference');
+    expect(buildBotProfileContextPrompt('Kitchen helper', '```md\nConversation style: Example\n```'))
+      .not.toContain('current tone and phrasing preference');
+  });
+
+  it('anchors one explicitly declared fictional pet in private profile context', () => {
+    const base = buildBotProfileContextPrompt('Kitchen helper');
+    expect(buildBotProfileContextPrompt('Kitchen helper', 'I like cats.')).toBe(base);
+    expect(buildBotProfileContextPrompt('Kitchen helper', '宠物：无')).toBe(base);
+    expect(buildBotProfileContextPrompt('Kitchen helper', '宠物：白猫\nPet: black dog')).toBe(base);
+    expect(buildBotProfileContextPrompt('Kitchen helper', '- 宠物：白猫')).toContain(
+      'Fictional pet declared in the active SOUL: "白猫"',
+    );
   });
 
   // Rule (cindy-bots-runtime.md §6「伙伴技能分层」, 2026-11-01): the core keeps orchestration and points to

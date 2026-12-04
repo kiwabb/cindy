@@ -16,6 +16,7 @@ export interface BotMemoryAccessOwner {
 export interface BotMemoryAccessDeps {
   readBot(botId: string): Promise<BotMemoryAccessOwner | null>;
   getStore(scopeKey: string): Promise<MakerMemoryStore>;
+  assertLegacyPrivateAvailable?(botId: string): Promise<void>;
   requestRefresh(sessionId: string): Promise<unknown>;
 }
 /** Working in a teammate project does not grant access to its private store.
@@ -56,6 +57,10 @@ export function createBotMemoryAccess(deps: BotMemoryAccessDeps) {
       if (!owner.canonicalSessionId || fs.realpathSync(owner.root) !== owner.root
         || fs.realpathSync(workspace) !== workspace) throw new Error('COMPANION_PRIVATE_WORKSPACE_REQUIRED');
       await owner.assertExclusiveWorkspace(workspace); owner.assertCurrent();
+    }
+    if (privateAccess || !owner.projectMode) {
+      await deps.assertLegacyPrivateAvailable?.(botId);
+      owner.assertCurrent();
     }
     // Opt-in companion facts never use a project scope, regardless of projectMode.
     const scopeKey = privateAccess || !owner.projectMode

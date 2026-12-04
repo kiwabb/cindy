@@ -6,6 +6,7 @@
 import { createHash } from 'node:crypto';
 import type { LocalBotSkillFile } from '../maker-ipc/botSkillFiles.js';
 import type { CompanionCloudState } from './state.js';
+import { withMemoryCloudGate } from './memoryCloudGate.js';
 import { chatRejection, errorCode, type CompanionApi, type CompanionLog } from './types.js';
 import { STORE_KEY_MAX_LENGTH, readPreference, readPreferences, storedValueHash, type CompanionStore } from './store.js';
 
@@ -224,7 +225,7 @@ export function createCompanionUploader(deps: {
    * `preferencesOnly`: the reader cannot read the companion store (an older Cindy taking over), so
    * a value the preferences cannot hold counts as not uploaded.
    */
-  async function syncBot(botId: string, actorId: string, budget = Number.POSITIVE_INFINITY,
+  async function syncBotUnlocked(botId: string, actorId: string, budget = Number.POSITIVE_INFINITY,
     options: { requireAll?: boolean; preferencesOnly?: boolean } = {}): Promise<number> {
     const read = await deps.readValues(botId, actorId);
     const unread = read.filter(entry => entry.unread).map(entry => entry.key);
@@ -368,6 +369,10 @@ export function createCompanionUploader(deps: {
     if (skipped > 0 && options.requireAll) throw new Error(COMPANION_VALUE_TOO_LARGE);
     return writes;
   }
+
+  const syncBot = (botId: string, actorId: string, budget = Number.POSITIVE_INFINITY,
+    options: { requireAll?: boolean; preferencesOnly?: boolean } = {}) =>
+    withMemoryCloudGate(botId, () => syncBotUnlocked(botId, actorId, budget, options));
 
   return {
     syncBot,

@@ -160,6 +160,16 @@ describe('WorkerThreadTransport', () => {
     await Promise.all([activeRejection, queuedRejection]);
   });
 
+  it('shares the pending termination acknowledgement across concurrent close callers', async () => {
+    const transport = new WorkerThreadTransport({useInlineWorker:true});
+    const pending = transport.send('sleep',{ms:1_000});
+    const rejected = expect(pending).rejects.toMatchObject({code:DB_TRANSPORT_OUTCOME_UNKNOWN});
+    const first = transport.close();
+    const second = transport.close();
+    expect(second).toBe(first);
+    await Promise.all([first,second,rejected]);
+  });
+
   it('marks requests rejected before dispatch as definitely not sent', async () => {
     const transport = new WorkerThreadTransport({ useInlineWorker: true });
     await transport.close();

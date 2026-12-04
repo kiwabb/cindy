@@ -172,12 +172,22 @@ export class MakerMemoryStore {
     this.assertScopeOk();
     this.factJournal = FactJournal.open(this.deps.db, JSON.stringify([options.scope.ownerId, options.scope.botId]));
     this.factQueue = new FactMemoryQueue({ ...options, journal: this.factJournal,
-      list: () => this.list(), apply: async (revision, mutations) => { await this.applyFacts(revision, mutations); if (mutations.length) await this.summarizeFacts(); } });
+      list: () => this.list(),
+      apply: async (revision, mutations) => {
+        const assertCurrent = () => options.assertCurrentScope(options.scope);
+        await this.applyFacts(revision, mutations, assertCurrent);
+        if (mutations.length) {
+          assertCurrent();
+          await this.summarizeFacts();
+        }
+      },
+    });
     return this.factQueue;
   }
 
-  private async applyFacts(revision: number, mutations: FactMutation[]): Promise<void> {
+  private async applyFacts(revision: number, mutations: FactMutation[], assertCurrent: () => void): Promise<void> {
     this.assertScopeOk();
+    assertCurrent();
     if (!mutations.length) {
       if (this.factJournal?.revision() !== revision) throw new MemoryError('version-conflict', 'Fact source is stale');
       return;
@@ -185,6 +195,7 @@ export class MakerMemoryStore {
     try {
       await this.storage.applyFactMutations(() => {
         this.assertScopeOk();
+        assertCurrent();
         if (this.factJournal?.revision() !== revision) throw new MemoryError('version-conflict', 'Fact source is stale');
       }, mutations);
       await this.purgeInvalidatedDerived();
@@ -227,6 +238,7 @@ export class MakerMemoryStore {
       await this.storage.applyFactMutations(() => {
         this.assertScopeOk();
         if (this.factJournal!.revision() !== captured.revision) throw new MemoryError('version-conflict', 'Derived source changed');
+        if (this.factJournal!.isDerivationSuppressed(filename)) throw new MemoryError('version-conflict', 'Derived memory was deleted');
         this.factJournal!.rememberDerived(filename, contentHash, captured.sources);
       }, [{ write: { ...opts, mode: 'create' } }]);
       const records = await this.storage.list(); this.assertScopeOk(); this.fts.rebuild(records);
@@ -267,6 +279,7 @@ export class MakerMemoryStore {
     }
     if (!included.length) return;
     // Fixed filename collision is left untouched rather than claiming a manual summary.
+    if (this.factJournal?.isDerivationSuppressed('digest_fact_summary.md')) return;
     if ((await this.list()).some(record => record.filename === 'digest_fact_summary.md')) return;
     const proof = await this.captureDerivation(included.map(record => record.filename));
     await this.writeDerivedMemory(proof, { type: 'digest', name: 'fact_summary', title: 'User facts', description: 'Derived user fact synopsis', body });
@@ -368,7 +381,9 @@ export class MakerMemoryStore {
     this.assertScopeOk();
     await this.init();
     this.searchFingerprint = '';
-    await this.storage.delete(filename, expectedUpdatedAt);
+    await this.storage.delete(filename, expectedUpdatedAt, this.factJournal
+      ? record => { this.assertScopeOk(); this.factJournal!.suppressIfDerived(record); }
+      : undefined);
     if (this.factJournal) {
       await this.syncWrite({ ok: true, filename });
       return;

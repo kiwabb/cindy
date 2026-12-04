@@ -1,9 +1,13 @@
+import type { CompanionVoiceArgs, CompanionVoiceResult } from '../../worker/opHandlers/companionVoiceTx.js';
+import type { ScenePublicationWindow } from '../../../companion-life-context/publicationWindow.js';
 import type { ProjectArchiveGuard } from '../../projectArchiveGuard.js';
 import type { PluginUsageTransaction, PluginUsageHandle } from '../../../../shared/pluginUsage.js';
 import type { TaskTagRequest, TaskTagResult } from '@cindy/maker-shared';
 import type { ChatCacheTransaction, ChatCacheResult } from '../../worker/opHandlers/chatCacheTx.js';
+import type { ProtectedMemoryWorkerRequest } from '../../worker/opHandlers/protectedMemoryRpc.js';
 
 export type DbTxName =
+  | 'protectedMemory.execute'
   | 'mcpApps.viewState.save'
   | 'usage.recordModelUsage'
   | 'usage.recordPiUsage'
@@ -38,6 +42,7 @@ export type DbTxName =
   | 'toolResults.compactSession'
   | 'session.agentSwitchFallback'
   | 'context.rebuild'
+  | 'companionVoice.attach'
   | 'message.insert'
   | 'message.updateContent'
   | 'message.leaseMutate'
@@ -415,6 +420,13 @@ export interface ContextRebuildArgs {
   };
 }
 
+export interface CompanionPhotoPublication {
+  hash: string;
+  botId: string;
+  profileVersion: number;
+  clearBoundary: number | null;
+}
+
 export interface MessageInsertArgs {
   id: string;
   clientId: string;
@@ -430,7 +442,10 @@ export interface MessageInsertArgs {
   /** Host-only opening guard, evaluated atomically with the insert. */
   requireNoUserMessage?: boolean;
   /** Host-only publication; stages belong to a connection-local TEMP table. */
-  publication?: 'stage' | 'publish' | 'discard' | 'rollback';
+  publication?: 'stage' | 'seal' | 'publish' | 'discard' | 'rollback';
+  finalAdmission?: boolean;
+  companionMedia?: CompanionPhotoPublication;
+  sceneWindow?: ScenePublicationWindow;
 }
 
 export interface MessageUpdateContentArgs {
@@ -1332,6 +1347,7 @@ export interface MediaSpendArgs {
 }
 
 export type DbTxArgsByName = {
+  'protectedMemory.execute': ProtectedMemoryWorkerRequest;
   'mcpApps.viewState.save': { binding: import('../../worker/opHandlers/mcpAppViewState.js').ViewStateBinding; json: string | null; bytes: number };
   'usage.recordMediaSpend': MediaSpendArgs;
   'usage.recordModelUsage': import('../../worker/opHandlers/modelUsageTx.js').ModelUsageWrite;
@@ -1366,6 +1382,7 @@ export type DbTxArgsByName = {
   'toolResults.compactSession': CompactSessionToolResultsArgs;
   'session.agentSwitchFallback': SessionAgentSwitchFallbackArgs;
   'context.rebuild': ContextRebuildArgs;
+  'companionVoice.attach': CompanionVoiceArgs;
   'message.insert': MessageInsertArgs;
   'message.updateContent': MessageUpdateContentArgs;
   'message.leaseMutate': MessageLeaseMutateArgs;
@@ -1424,6 +1441,7 @@ export type DbTxArgsByName = {
 };
 
 export type DbTxResultByName = {
+  'protectedMemory.execute': unknown;
   'mcpApps.viewState.save': void;
   'usage.recordModelUsage': void;
   'usage.recordPiUsage': { changed: boolean };
@@ -1467,6 +1485,7 @@ export type DbTxResultByName = {
   'toolResults.compactSession': CompactSessionToolResultsResult;
   'session.agentSwitchFallback': undefined;
   'context.rebuild': undefined;
+  'companionVoice.attach': CompanionVoiceResult;
   'message.insert': { changes: number };
   'message.updateContent': { changes: number };
   'message.leaseMutate': { changes: number };

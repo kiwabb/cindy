@@ -5,6 +5,7 @@ import { app } from 'electron';
 import * as imageCacheStore from '../imageCacheStore.desktop.js';
 import * as cindyMediaBlobStore from '../cindy-media/blobStore.desktop.js';
 import * as cindyMediaLedger from '../cindy-media/ledger.js';
+import { getDbClient } from '../localDb/client/current.js';
 import { ingestMedia } from '../cindy-media/ingest.js';
 import { isRemoteAttachmentRef, parseRemoteAttachmentRef, materializeRemoteAttachment } from '../device-link/remoteAttachment.js';
 import { removeRemote } from '../device-link/mediaTransfer.desktop.js';
@@ -24,14 +25,13 @@ export const {
   },
   cindyMediaBlobStore: {
     resolveSafe: (...args) => cindyMediaBlobStore.resolveSafe(...args),
-    deleteBlobFile: (...args) => cindyMediaBlobStore.deleteBlobFile(...args),
     mimeForExt: (...args) => cindyMediaBlobStore.mimeForExt(...args),
     supportedMime: (...args) => cindyMediaBlobStore.supportedMime(...args),
   },
   cindyMediaLedger: {
     removeRefById: (...args) => cindyMediaLedger.removeRefById(...args),
-    deleteZeroRefBlobRecord: (...args) => cindyMediaLedger.deleteZeroRefBlobRecord(...args),
   },
+  getMediaDb: () => getDbClient().drizzle,
   ingestMedia: (...args) => ingestMedia(...args),
   isRemoteAttachmentRef: (value): value is string => isRemoteAttachmentRef(value),
   parseRemoteAttachmentRef: (...args) => parseRemoteAttachmentRef(...args),

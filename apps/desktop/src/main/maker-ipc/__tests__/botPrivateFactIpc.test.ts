@@ -37,3 +37,23 @@ it('registered private correction/delete invalidates real derived FTS and reject
   expect(analyze).toHaveBeenCalledOnce();
  } finally {dispose();access.invalidate();queue.dispose();db.close();fs.rmSync(root,{recursive:true,force:true});}
 });
+
+it('does not return private memory after the owner changes while the service is selected',async()=>{
+ const handlers=new Map<string,Function>();
+ let current=true;
+ const {promise:pending,resolve:release}=Promise.withResolvers<void>();
+ const list=vi.fn(async()=>[{filename:'user_private.md',type:'user' as const,title:'Private',preview:'private',updatedAt:'2026-01-01T00:00:00.000Z'}]);
+ const dispose=registerBotPrivateFactIpc({
+  ipc:{handle:(channel,handler)=>handlers.set(channel,handler),removeHandler:channel=>handlers.delete(channel)},
+  assertTrusted:()=>{},
+  captureOwner:()=>({assertCurrent(){if(!current)throw Error('OWNER_CHANGED')}}),
+  getService:async()=>{await pending;return {list,read:vi.fn(),update:vi.fn(),delete:vi.fn()}},
+ });
+ try {
+  const result=handlers.get('local-db:bots:private-facts:list')!({},{botId:'fixture-bot'});
+  current=false;
+  release();
+  await expect(result).rejects.toThrow('OWNER_CHANGED');
+  expect(list).not.toHaveBeenCalled();
+ } finally {dispose()}
+});

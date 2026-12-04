@@ -1,4 +1,6 @@
+import { BotDocumentSettings } from './BotDocumentSettings';
 import { MemoryPreviewControl } from './MemoryPreviewControl';
+import { ProtectedMemoryControl } from './ProtectedMemoryControl';
 import { getDataOwnerGeneration, isDataOwnerGenerationCurrent, subscribeDataOwnerGeneration } from '@/contexts/dataOwnerGeneration';
 import type { BotSettingsTarget } from './botSettingsTarget';
 import { createContext, useContext, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type MutableRefObject } from 'react';
@@ -38,7 +40,7 @@ export interface AboutMeField {
   /** IME composition handlers of the settings autosave. */
   composition?: { onCompositionStart: () => void; onCompositionEnd: () => void };
 }
-type SaveState = 'idle' | 'saving' | 'saved' | 'error' | 'conflict';
+type SaveState = 'idle' | 'saving' | 'saved' | 'error' | 'conflict' | 'staging-review';
 
 type MemoryScope = { token: object; memory: BotSettingsTarget['memory']; privateSource: boolean; assertCurrent(): void };
 const MemoryScopeContext = createContext<MemoryScope | null>(null);
@@ -49,6 +51,10 @@ function useMemoryApi() {
 const isConflict = (error: unknown) => {
   const ipc = extractIpcError(error);
   return ipc?.code === 'PRECONDITION_FAILED' && ipc.message.includes(BOT_MEMORY_CHANGED);
+};
+const requiresStagingReview = (error: unknown) => {
+  const ipc = extractIpcError(error);
+  return ipc?.code === 'PRECONDITION_FAILED' && ipc.message.includes('COMPANION_STAGING_REVIEW_REQUIRED');
 };
 // Electron prefixes rejected handler errors; never display raw paths or error text.
 function memoryLoadErrorKey(error: unknown) {
@@ -117,6 +123,7 @@ function ScopedBotMemorySettings({
   const target = useBotSettingsTarget();
   const [source, setSource] = useState<'default' | 'private'>('default');
   const [switching, setSwitching] = useState(false);
+  const [previewChanging, setPreviewChanging] = useState(false);
   const mounted = useRef(true);
   useEffect(() => { mounted.current = true; return () => { mounted.current = false; }; }, []);
   const scopeRef = useRef<object | null>(null);
@@ -215,7 +222,7 @@ function ScopedBotMemorySettings({
     try {
       if (!(await (editorRef.current?.flush() ?? Promise.resolve(true)))) return;
       scope.assertCurrent();
-      setDetail(null); setView({kind:'list'}); setSource(next);
+      setDetail(null); setView({kind:'list'}); setPreviewChanging(false); setSource(next);
     } catch { /* A changed owner or closed view cannot navigate or save another scope. */ }
     finally { if (mounted.current) setSwitching(false); }
   };
@@ -225,7 +232,11 @@ function ScopedBotMemorySettings({
         <Button variant="secondary" size="sm" aria-pressed={source === 'default'} disabled={switching} onClick={() => void changeSource('default')}>{t('bots.memory.sourceDefault')}</Button>
         <Button variant="secondary" size="sm" aria-pressed={source === 'private'} disabled={switching} onClick={() => void changeSource('private')}>{t('bots.memory.sourcePrivate')}</Button>
       </div> : null}
-      {source === 'private' ? <><p className="text-12 text-[var(--text-secondary)]">{t('bots.memory.privateHint')}</p><MemoryPreviewControl botId={botId} assertCurrent={scope.assertCurrent} /></> : null}
+      {source === 'private' ? <>
+        <p className="text-12 text-[var(--text-secondary)]">{t('bots.memory.privateHint')}</p>
+        <MemoryPreviewControl botId={botId} assertCurrent={scope.assertCurrent} onChanging={setPreviewChanging} />
+        {!previewChanging && <BotDocumentSettings botId={botId} assertCurrent={scope.assertCurrent} />}
+      </> : null}
       <div key={source}>{renderView()}</div>
     </div>
   </MemoryScopeContext.Provider>;
@@ -318,6 +329,8 @@ function MemoryList({
         />
       </section>
       </> : null}
+      {scope.privateSource && window.electronAPI.localDb?.bots.protectedMemory && window.electronAPI.localDb.bots.nightlyMemory && <ProtectedMemoryControl
+        botId={botId} assertCurrent={scope.assertCurrent} migration={window.electronAPI.localDb.bots.protectedMemory} nightly={window.electronAPI.localDb.bots.nightlyMemory} />}
       {failed ? (
         <div
           className="flex flex-col items-center gap-3 py-10 text-13 text-[var(--text-secondary)]"
@@ -464,6 +477,8 @@ function MemoryDetail({
       if (isConflict(error)) {
         setChanged(true);
         setReload((value) => value + 1);
+      } else if (requiresStagingReview(error)) {
+        toast.error(t('bots.memory.protected.stagingReviewRequired'));
       } else if (extractIpcError(error)?.code === 'NOT_FOUND') {
         onDeleted();
       } else {
@@ -619,7 +634,7 @@ function MemoryEditor({
               .catch(() => null),
           );
         } else {
-          setState('error');
+          setState(requiresStagingReview(error) ? 'staging-review' : 'error');
         }
         return false;
       }
@@ -783,9 +798,9 @@ function MemoryEditor({
           >
             <Check size={12} /> {t('bots.autosave.saved')}
           </span>
-        ) : state === 'error' ? (
+        ) : state === 'error' || state === 'staging-review' ? (
           <span role="alert" className="text-11 text-[var(--text-danger)]">
-            {t('bots.memory.saveFailed')}
+            {t(state === 'staging-review' ? 'bots.memory.protected.stagingReviewRequired' : 'bots.memory.saveFailed')}
           </span>
         ) : null}
         <Button

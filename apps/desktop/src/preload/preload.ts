@@ -1,3 +1,5 @@
+import { COMPANION_DOCUMENT_CHANNELS, type CompanionDocumentBridge } from '../shared/companionDocuments';
+import type { NightlyMemoryConfiguration, ProtectedLedgerDecision, ProtectedMemoryDecision } from '../shared/protectedMemory';
 import { parseSettingsNavigationTarget, type SettingsNavigationTarget } from '@cindy/maker-shared/settings-navigation';
 import type { HostConnectionState } from '@cindy/maker-shared/host-event-stream';
 import { APP_PREFERENCE_REQUEST, APP_PREFERENCE_REPLY, APP_SETTINGS_CHANGED, type AppPreferenceControlBridge } from '../shared/appPreferenceControl.js';
@@ -6422,6 +6424,15 @@ contextBridge.exposeInMainWorld('electronAPI', {
         onChanged: fanOutHostBotReadStateChanged,
       },
       get: (botId: string): Promise<unknown> => ipcRenderer.invoke('local-db:bots:get', botId),
+      companionDocuments: {
+        import: request => ipcRenderer.invoke(COMPANION_DOCUMENT_CHANNELS.import, request),
+        finishImport: request => ipcRenderer.invoke(COMPANION_DOCUMENT_CHANNELS.finishImport, request),
+        list: request => ipcRenderer.invoke(COMPANION_DOCUMENT_CHANNELS.list, request),
+        search: request => ipcRenderer.invoke(COMPANION_DOCUMENT_CHANNELS.search, request),
+        open: request => ipcRenderer.invoke(COMPANION_DOCUMENT_CHANNELS.open, request),
+        delete: request => ipcRenderer.invoke(COMPANION_DOCUMENT_CHANNELS.delete, request),
+        rebuild: request => ipcRenderer.invoke(COMPANION_DOCUMENT_CHANNELS.rebuild, request),
+      } satisfies CompanionDocumentBridge,
       chooseAvatarSource: (): Promise<{ canceled: boolean; previewDataUrl?: string }> =>
         ipcRenderer.invoke('local-db:bots:choose-avatar-source'),
       chooseAvatar: (body: { botId: string; avatarImageBase64?: string }): Promise<unknown> =>
@@ -6477,6 +6488,26 @@ contextBridge.exposeInMainWorld('electronAPI', {
       memoryPreview: {
         get: (body: {botId:string}) => ipcRenderer.invoke('local-db:bots:memory-preview:get',body),
         set: (body: {botId:string;enabled:boolean;expectedRevision:string}) => ipcRenderer.invoke('local-db:bots:memory-preview:set',body),
+      },
+      protectedMemory: {
+        status: (body: { botId: string }) => ipcRenderer.invoke('local-db:bots:protected-memory:status', body),
+        stage: (body: { botId: string }) => ipcRenderer.invoke('local-db:bots:protected-memory:stage', body),
+        confirm: (body: { botId: string; manifest: string }) => ipcRenderer.invoke('local-db:bots:protected-memory:confirm', body),
+        restartReview: (body: { botId: string; expectedManifest: string; expectedRevision: number }) =>
+          ipcRenderer.invoke('local-db:bots:protected-memory:restart-review', body),
+        stagingArchives: (body: { botId: string }) => ipcRenderer.invoke('local-db:bots:protected-memory:staging-archives', body),
+        discardStagingArchive: (body: { botId: string; archiveId: string }) => ipcRenderer.invoke('local-db:bots:protected-memory:discard-staging-archive', body),
+        resolve: (body: ProtectedMemoryDecision) => ipcRenderer.invoke('local-db:bots:protected-memory:resolve', body),
+        reviewLedger: (body: ProtectedLedgerDecision) => ipcRenderer.invoke('local-db:bots:protected-memory:review-ledger', body),
+        archived: (body: { botId: string }) => ipcRenderer.invoke('local-db:bots:protected-memory:archived', body),
+        restoreArchive: (body: { botId: string; filename: string; expectedRevision: number }) =>
+          ipcRenderer.invoke('local-db:bots:protected-memory:restore-archive', body),
+        openLegacyFolders: (body: { botId: string }) => ipcRenderer.invoke('local-db:bots:protected-memory:open-legacy-folders', body),
+      },
+      nightlyMemory: {
+        get: (body: { botId: string }) => ipcRenderer.invoke('local-db:bots:nightly-memory:get', body),
+        set: (body: { botId: string; expectedRevision: string; configuration: NightlyMemoryConfiguration | null }) =>
+          ipcRenderer.invoke('local-db:bots:nightly-memory:set', body),
       },
       privateFacts: {
         list: (body: {botId: string; query?: string}): Promise<unknown> => ipcRenderer.invoke('local-db:bots:private-facts:list', body),
@@ -6667,6 +6698,8 @@ contextBridge.exposeInMainWorld('electronAPI', {
         ipcRenderer.invoke('maker:collaboration-settings:reset'),
     },
     messages: {
+      companionVoice: (sessionId: string, clientId: string): Promise<string | undefined> =>
+        ipcRenderer.invoke('local-db:messages:companion-voice', sessionId, clientId),
       historyView: (
         sessionId: string,
         opts?: { before?: string | null; lazyDetails?: boolean },
@@ -8828,6 +8861,10 @@ contextBridge.exposeInMainWorld('electronAPI', {
       get: (id: string): Promise<unknown | null> => ipcRenderer.invoke('maker:schedule:get', id),
       create: (input: unknown): Promise<unknown> =>
         ipcRenderer.invoke('maker:schedule:create', input),
+      companionAutonomous: (input: { botId: string; update?: { greeting?: boolean; sharing?: boolean; paused?: boolean; resume?: boolean } }): Promise<{ greeting: boolean; sharing: boolean; paused: boolean; homeChanged: boolean; canEdit: boolean }> =>
+        ipcRenderer.invoke('maker:schedule:companion-autonomous', input),
+      createCompanionFollowUp: (input: { botId: string; topic: string; dueAt: number }): Promise<unknown> =>
+        ipcRenderer.invoke('maker:schedule:create-companion-follow-up', input),
       update: (id: string, patch: unknown): Promise<unknown> =>
         ipcRenderer.invoke('maker:schedule:update', id, patch),
       delete: (id: string): Promise<void> => ipcRenderer.invoke('maker:schedule:delete', id),

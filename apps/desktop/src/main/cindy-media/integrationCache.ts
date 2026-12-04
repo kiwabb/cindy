@@ -18,12 +18,14 @@
  */
 
 import fs from 'node:fs/promises';
+import { createHash } from 'node:crypto';
 
 import * as blobStore from './blobStore.desktop';
 import * as ledger from './ledger';
 import type { LedgerDb } from './ledger';
 import { ingestMedia } from './ingest';
 import { createLogger } from '../logger';
+import { createSharedBlobFence } from './sharedBlobFence';
 
 const log = createLogger('cindy-media/integration-cache');
 
@@ -64,9 +66,10 @@ export interface IntegrationCacheWrite extends IntegrationCacheHit {
 export async function integrationCacheGet(
   cacheKey: string,
   db?: LedgerDb,
-): Promise<IntegrationCacheHit | null> {
-  const hash = await ledger.getIntegrationCacheHash(cacheKey, db);
-  if (!hash) return null;
+): Promise<(IntegrationCacheHit & { refRowId: string; bytes: number }) | null> {
+  const entry = await ledger.getIntegrationCacheEntry(cacheKey, db);
+  if (!entry) return null;
+  const { hash } = entry;
   const info = await ledger.getBlobInfo(hash, db);
   if (!info) return null;
   const resolved = blobStore.resolveHashRef(hash, info.ext);
@@ -84,6 +87,8 @@ export async function integrationCacheGet(
     absPath: resolved.absPath,
     mimeType: resolved.mimeType,
     hash,
+    refRowId: entry.id,
+    bytes: info.bytes,
   };
 }
 
@@ -115,6 +120,48 @@ export async function integrationCachePut(
     },
     db,
   );
+  return indexCacheBlob(params, written, db);
+}
+
+type CacheIndex = { cacheKey: string; integration: string; assertStillValid?: () => void };
+
+/** Admit only a verified existing blob. No bytes are written on the budget-exhausted path. */
+export async function integrationCacheReuse(
+  params: CacheIndex & { hash: string; bytes: number; mimeType: string },
+  db: LedgerDb,
+): Promise<void> {
+  const fence = createSharedBlobFence({ warehouseRoot: blobStore.getBlobsRoot(), withInventoryLease: use => use(undefined) });
+  await fence.mutate(params.hash, {
+    isCurrent: () => { params.assertStillValid?.(); return true; },
+  }, async () => {
+    const info = await ledger.getBlobInfo(params.hash, db);
+    params.assertStillValid?.();
+    if (!info || info.bytes !== params.bytes || info.mimeType !== params.mimeType) return;
+    const url = blobStore.blobUrl(params.hash, info.ext);
+    // An orphaned ledger row or corrupt byte file must still count as a cache miss.
+    const opened = await blobStore.openBlobFile(url).catch(() => null);
+    if (!opened) return;
+    try {
+      if (opened.totalSize !== params.bytes || opened.mimeType !== params.mimeType) return;
+      const digest = createHash('sha256');
+      for await (const chunk of opened.file.createReadStream({ autoClose: false })) {
+        params.assertStillValid?.();
+        digest.update(chunk);
+      }
+      if (digest.digest('hex') !== params.hash) return;
+    } finally {
+      await opened.file.close();
+    }
+    params.assertStillValid?.();
+    await indexCacheBlob(params, { hash: params.hash, ext: info.ext, url, mimeType: info.mimeType }, db);
+  });
+}
+
+async function indexCacheBlob(
+  params: CacheIndex,
+  written: { hash: string; ext: string; url: string; mimeType: string },
+  db?: LedgerDb,
+): Promise<IntegrationCacheWrite> {
   const existing = await ledger.getIntegrationCacheHash(params.cacheKey, db);
   params.assertStillValid?.();
   let addedRefId: string | null = null;

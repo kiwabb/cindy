@@ -2925,6 +2925,32 @@ describe('utility one-shot candidates', () => {
     },
   );
 
+  it('does not retry a rejected explicit subscription request when single-attempt was chosen', async () => {
+    activeCatalog.mockReturnValue({ providers: [{
+      id: 'openai', name: 'OpenAI', source: 'builtin', agents: ['codex'],
+      auth: { method: 'oauth' },
+      routing: { codex: { upstream: 'https://chatgpt.com/backend-api/codex', authStrategy: 'oauth-passthrough' } },
+      models: { codex: [{ id: 'gpt-6.2-sol', name: 'fixture model', contextWindow: 100_000, efforts: ['low', 'medium'] }] },
+    }] } as never);
+    readCodexDispatchAuth.mockResolvedValue({ accessToken: 'fixture-token', accountId: 'fixture-account', canDispatch: () => true });
+    const rejectParameters = { ok: false, status: 400, text: async () => 'unsupported reasoning parameter' };
+    fetchMock.mockResolvedValue(rejectParameters as never);
+    const selected = { providerId: 'openai', agentKind: 'codex' as const, model: 'gpt-6.2-sol' };
+    const beforeDispatch = vi.fn(async () => true);
+    const result = await requestExplicitUtilityText('fixture source', {
+      ...selected, beforeDispatch, singleSubscriptionAttempt: true, disableReasoning: true,
+    });
+    expect(result).toMatchObject({ ok: false, attempts: [{ httpStatus: 400 }] });
+    expect(beforeDispatch).toHaveBeenLastCalledWith(selected);
+    expect(fetchMock).toHaveBeenCalledOnce();
+    expect(fetchMock.mock.calls[0]?.[0]).toBe('https://chatgpt.com/backend-api/codex/responses');
+    expect(JSON.parse(String(fetchMock.mock.calls[0]?.[1]?.body)).model).toBe(selected.model);
+
+    fetchMock.mockClear();
+    await requestExplicitUtilityText('fixture source', { ...selected, beforeDispatch, disableReasoning: true });
+    expect(fetchMock.mock.calls.length).toBeGreaterThan(1);
+  });
+
   it('uses OpenAI Codex OAuth and strips the bridge model prefix on the selected route', async () => {
     activeCatalog.mockReturnValue({
       providers: [{

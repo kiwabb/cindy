@@ -137,3 +137,54 @@ it.each(['shared', 'pinned'])('pressure preserves a newly reused %s blob', async
   expect(await fs.readFile(existing.absPath)).toEqual(png);
   expect(await fs.readFile(consumer)).toEqual(png);
 });
+
+it.each(['missing', 'corrupt'])('does not index or rewrite %s managed bytes at the budget limit', async damage => {
+  await seedOtherCache(CACHE_LIMIT_BYTES);
+  const existing = await integrationCachePut({
+    cacheKey: 'other:same', integration: 'other', buffer: png, mimeType: 'image/png',
+  }, state.db);
+  const corrupted = Buffer.alloc(png.length);
+  if (damage === 'missing') await fs.rm(existing.absPath);
+  else await fs.writeFile(existing.absPath, corrupted);
+  const cache = remoteFileVersionCache('device', 'url', metadata)!;
+  await cache.put(png);
+  expect(await cache.get()).toBeNull();
+  if (damage === 'missing') await expect(fs.stat(existing.absPath)).rejects.toMatchObject({ code: 'ENOENT' });
+  else expect(await fs.readFile(existing.absPath)).toEqual(corrupted);
+});
+
+it('misses an indexed ordinary media entry after same-length corruption', async () => {
+  const cache = remoteFileVersionCache('device', 'mutable-path', metadata)!;
+  await cache.put(png);
+  const cached = await cache.get();
+  expect(cached).not.toBeNull();
+
+  const shared = await integrationCachePut({
+    cacheKey: 'other:same', integration: 'other', buffer: png, mimeType: 'image/png',
+  }, state.db);
+  const targetIndex = (await state.db!.select().from(schema.mediaRefs)).find(ref => ref.refId.startsWith('remote-file:'))!;
+  const damaged = Buffer.from(png);
+  damaged[damaged.length - 1] ^= 1;
+  await fs.writeFile(cached!, damaged);
+
+  expect(await cache.get()).toBeNull();
+  expect(await fs.readFile(cached!)).toEqual(damaged);
+  expect(await state.db!.select().from(schema.mediaRefs).where(eq(schema.mediaRefs.id, targetIndex.id))).toHaveLength(0);
+  expect((await integrationCacheGet('other:same', state.db))?.hash).toBe(shared.hash);
+});
+
+it('invalidates an index whose bytes match their hash but not the stored MIME', async () => {
+  const cache = remoteFileVersionCache('device', 'mutable-path', metadata)!;
+  await cache.put(png);
+  const [indexed] = await state.db!.select().from(schema.mediaRefs);
+  const [blob] = await state.db!.select().from(schema.mediaBlobs);
+  const cached = (await cache.get())!;
+  const wrong = cached.slice(0, -'.png'.length) + '.jpeg';
+  await fs.rename(cached, wrong);
+  await state.db!.update(schema.mediaBlobs).set({ ext: '.jpeg', mimeType: 'image/jpeg' })
+    .where(eq(schema.mediaBlobs.hash, blob.hash)).run();
+
+  expect(await cache.get()).toBeNull();
+  expect(await state.db!.select().from(schema.mediaRefs).where(eq(schema.mediaRefs.id, indexed.id))).toHaveLength(0);
+  expect(await fs.readFile(wrong)).toEqual(png);
+});

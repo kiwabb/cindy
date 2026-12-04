@@ -103,6 +103,7 @@ import { normalizeAutoTitle } from '@cindy/maker-shared/session-title';
 import { parseToolLoopErrorDetails } from '@cindy/maker-shared/tool-loop-error';
 import type { ToolLoopErrorDetails } from '@cindy/maker-core';
 import type { AgentMeta, MessageRole, Message, MessageAutomationOrigin } from '@/lib/ccAgent.types';
+import { COMPANION_FOLLOW_UP_CLIENT_PREFIX } from '../../shared/companionFollowUpMessage';
 import { toMessageAutomationOrigin } from '@/lib/messageAutomationOrigin';
 import { cancelPendingGhostCardTaskAutoArchive } from '@/cindy-brain/ghostCardTaskArchive';
 import {
@@ -484,6 +485,7 @@ export interface AskUserQuestionItem {
 }
 
 export interface ChatMessage {
+  companionVoiceRevision?: string | null;
   /** Local durable-push order, retained by the display cache. */
   cacheReceipt?: HistoryCacheReceipt;
   /** Private Bot reply provenance, projected from persisted/live agent metadata. */
@@ -529,6 +531,7 @@ export interface ChatMessage {
   toolInput?: unknown;
   /** Durable Agent/Task terminal state restored from the tool_use row. */
   agentTaskStatus?: AgentTaskTerminalStatus;
+  companionPlanningReceipt?: import('../../shared/companionPlanningReceipt').CompanionPlanningReceiptStatus;
   /**
    * Renderer-local timestamp for the latest in-place `update_plan` payload.
    * `createdAt` remains the persisted message creation time and must not be
@@ -5562,13 +5565,19 @@ function hydratePersistedMessage(
     ...(existing.retryFiles ? { retryFiles: existing.retryFiles } : {}),
     ...(existing.retryMentions ? { retryMentions: existing.retryMentions } : {}),
   };
+  // A queued pre-settlement push may follow the final projection.
+  const storedReceipt = existing.companionPlanningReceipt;
+  if (storedReceipt && storedReceipt !== 'pending' && storedReceipt !== 'unknown'
+    && (persisted.companionPlanningReceipt === 'pending' || persisted.companionPlanningReceipt === 'unknown')) {
+    hydrated.companionPlanningReceipt = storedReceipt;
+  }
   // Sender metadata is an authoritative snapshot, not an additive patch.
   // Absence means ordinary user input (or no source on an assistant row).
   // Keeping a cached field here can falsely label a user message as a teammate,
   // even after the host has delivered a source-free row.
   for (const field of [
     'automationOrigin', 'sourceDevice', 'sourcePlugin', 'sourceGroup',
-    'hookSource', 'sharedAuthorName', 'sharedAuthorMemberId',
+    'hookSource', 'sharedAuthorName', 'sharedAuthorMemberId', 'companionVoiceRevision',
   ] as const) {
     if (persisted[field] === undefined) delete hydrated[field];
   }
@@ -5724,7 +5733,7 @@ function shallowEqualChatMessage(a: ChatMessage, b: ChatMessage): boolean {
   const aKeys = Object.keys(a) as Array<keyof ChatMessage>;
   const bKeys = Object.keys(b) as Array<keyof ChatMessage>;
   if (aKeys.length !== bKeys.length) return false;
-  return aKeys.every((key) => Object.is(a[key], b[key]));
+  return aKeys.every((key) => Object.hasOwn(b, key) && Object.is(a[key], b[key]));
 }
 
 function isoFromEpochMs(value: unknown, fallbackMs = Date.now()): string {
@@ -9342,6 +9351,9 @@ function initGlobalListeners(options: GlobalListenerOptions = {}): void {
     clearRemoteOptimisticSend(sessionId, mapped.clientId);
     const current = getOrCreateState(sessionId);
     const existing = current.messages.find((candidate) => candidate.clientId === mapped.clientId);
+    // A durable update without the hint revokes playback in cached history, too.
+    if (mapped.role === 'assistant' && !mapped.companionVoiceRevision &&
+        existing?.companionVoiceRevision !== undefined) mapped.companionVoiceRevision = null;
     if (existing?.cacheHydrated || existing?.cacheReceipt) {
       // This is a live body now; it must not inherit the replaced cache's order or provenance.
       mapped.cacheHydrated = false;
@@ -20065,6 +20077,7 @@ function mapServerMessages(serverMsgs: Message[]): ChatMessage[] {
         toolName,
         toolInput,
         ...(agentTaskStatus ? { agentTaskStatus } : {}),
+        ...(m.agentMeta?.companionPlanningReceipt ? { companionPlanningReceipt: m.agentMeta.companionPlanningReceipt } : {}),
         ...(toolName === 'update_plan' && c.terminalPlanSnapshot === true
           ? {
               terminalPlanSnapshot: true,
@@ -20600,12 +20613,17 @@ function mapServerMessages(serverMsgs: Message[]): ChatMessage[] {
           : (persistedTurnMoney?.amount ?? 0) > 0 || turnUsageDetails !== undefined
             ? true
             : undefined;
+    const followUpOrigin = m.role === 'assistant' && m.clientId.startsWith(COMPANION_FOLLOW_UP_CLIENT_PREFIX)
+      ? toMessageAutomationOrigin(m.agentMeta?.origin) : undefined;
     const botStarterOptions = m.role === 'assistant' ? readBotStarterOptions(m.agentMeta?.botStarterOptions) : [];
     return {
       clientId: m.clientId,
       role: m.role,
+      ...(m.role === 'assistant' && m.companionVoiceRevision
+        ? { companionVoiceRevision: m.companionVoiceRevision } : {}),
       content: typeof m.content === 'string' ? m.content : JSON.stringify(m.content),
       ...(m.role === 'assistant' ? { sourceGroup: readMessageSourceGroup(m.agentMeta) } : {}),
+      ...(followUpOrigin?.kind === 'scheduler' ? { automationOrigin: followUpOrigin } : {}),
       ...(m.role === 'assistant' && typeof m.agentMeta?.assistantPhase === 'string' ? { assistantPhase: m.agentMeta.assistantPhase } : {}),
       ...(m.role === 'assistant' && m.agentMeta?.failedSamplingAttempt ? { failedSamplingAttempt: true } : {}),
       // 与主进程 canonicalReplyVisibility 同源的 pending 判据:运行时关闭后遗留的

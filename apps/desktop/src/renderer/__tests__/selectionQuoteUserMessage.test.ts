@@ -235,6 +235,30 @@ describe('SelectionQuoteButton — message body selection actions', () => {
     return containerRef.current!;
   }
 
+  it('mounts the existing audio player inside the original reply only after a trusted grant', async () => {
+    const grant = 'cindy-media://companion-voice/v1/local/voice/fixture';
+    const companionVoice = vi.fn(async () => grant);
+    vi.stubGlobal('electronAPI', { localDb: { messages: { companionVoice } } });
+    const reply = (companionVoiceRevision?: string) => createElement(MemoryRouter, null,
+      createElement(Tooltip.Provider, null, createElement(ConfirmDialogProvider, null,
+        createElement(AssistantMessage, {
+          pluginUi: EMPTY_PLUGIN_UI_MESSAGE_CANDIDATES, workingDir: '', content: assistantText,
+          currentSessionId: sessionId, messageClientId: 'voice', companionVoiceRevision,
+          simplifiedBotConversation: true,
+        }))));
+    const view = render(reply());
+    expect(view.container.querySelector('audio')).toBeNull();
+    await act(async () => { view.rerender(reply('revision')); });
+    expect(companionVoice).toHaveBeenCalledWith(sessionId, 'voice');
+    const audio = view.container.querySelector('audio');
+    expect(audio?.getAttribute('src')).toBe(grant);
+    expect(audio?.getAttribute('preload')).toBe('none');
+    expect(screen.getAllByText(assistantText)).toHaveLength(1);
+    view.rerender(reply());
+    expect(view.container.querySelector('audio')).toBeNull();
+    expect(screen.getAllByText(assistantText)).toHaveLength(1);
+  });
+
   function selectText(start: HTMLElement, end = start, startOffset = 0, endOffset?: number) {
     const startNode = document.createTreeWalker(start, NodeFilter.SHOW_TEXT).nextNode()!;
     const endNode = document.createTreeWalker(end, NodeFilter.SHOW_TEXT).nextNode()!;

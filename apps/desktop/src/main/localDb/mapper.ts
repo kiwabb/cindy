@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import { normalizePrTrigger } from '@cindy/maker-scheduler/pr-trigger';
 import { projectHandoffPreview } from '../maker-ipc/agentHandoff.js';
 import { richAnswerText } from '@cindy/maker-shared/rich-answer';
@@ -383,10 +384,18 @@ export function messageToCamel(row: MessageRow): Message {
   if (row.agentMeta !== null && row.agentMeta !== undefined) {
     try {
       agentMeta = JSON.parse(row.agentMeta) as AgentMeta;
+      // This status comes only from the owner-scoped sidecar projection.
+      if (agentMeta) delete agentMeta.companionPlanningReceipt;
     } catch {
       agentMeta = null;
     }
   }
+  const voiceMeta = agentMeta as (AgentMeta & { companionVoice?: { version?: unknown; jobId?: unknown } }) | null;
+  const voice = voiceMeta?.companionVoice;
+  if (voiceMeta && voice !== undefined) delete voiceMeta.companionVoice;
+  const companionVoiceRevision = row.role === 'assistant' && voice?.version === 1 &&
+    typeof voice.jobId === 'string' && voice.jobId.length > 0 && voice.jobId.length <= 256
+    ? createHash('sha256').update(row.id).update('\0').update(voice.jobId).digest('hex') : undefined;
   const rebuild = (agentMeta as (AgentMeta & { contextRebuild?: unknown }) | null)?.contextRebuild;
   if (rebuild) {
     const contextRebuild = projectHandoffPreview(rebuild);
@@ -402,6 +411,7 @@ export function messageToCamel(row: MessageRow): Message {
       : projectMcpAppHistory(content, agentMeta?.mcpApp === true),
     toolUseId: row.toolUseId,
     agentMeta,
+    ...(companionVoiceRevision ? { companionVoiceRevision } : {}),
     agentKind: (row.agentKind as 'cc' | 'codex' | 'pi' | null) ?? null,
     createdAt: new Date(row.createdAt).toISOString(),
   };
@@ -858,6 +868,7 @@ export function scheduleToCamel(row: ScheduleRow): Schedule {
     lastFinishedAt: row.lastFinishedAt ?? undefined,
     nextFireAt: row.nextFireAt ?? undefined,
     expireAt: row.expireAt ?? undefined,
+    ...(row.companionFollowUpAt == null ? {} : { companionFollowUpAt: row.companionFollowUpAt }),
   };
 }
 
@@ -910,6 +921,7 @@ export function scheduleCreateToRow(s: Schedule): ScheduleInsert {
     lastFinishedAt: s.lastFinishedAt ?? null,
     nextFireAt: s.nextFireAt ?? null,
     expireAt: s.expireAt ?? null,
+    companionFollowUpAt: s.companionFollowUpAt ?? null,
   };
 }
 

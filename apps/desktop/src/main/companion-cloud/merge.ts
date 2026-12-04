@@ -106,7 +106,7 @@ export function mergedAutomationId(keepBotId: string, sourceActorId: string, con
 export async function mergeCompanionsInto(input: {
   api: CompanionApi;
   store?: CompanionStore;
-  host: Pick<CompanionMaterializeHost, 'readMemory' | 'restoreMemory' | 'readSkill' | 'saveSkill' | 'readSkillFiles' | 'applySkillFiles' | 'applyRoutines' | 'applyWorkbench' | 'applyAutomations' | 'mergeProjectRules'>;
+  host: Pick<CompanionMaterializeHost, 'isMemorySyncPaused' | 'readMemory' | 'restoreMemory' | 'readSkill' | 'saveSkill' | 'readSkillFiles' | 'applySkillFiles' | 'applyRoutines' | 'applyWorkbench' | 'applyAutomations' | 'mergeProjectRules'>;
   keep: CompanionMergeActor;
   from: CompanionMergeActor[];
   humanActorId: string;
@@ -129,6 +129,9 @@ export async function mergeCompanionsInto(input: {
     fence.assertCurrent();
     seen.set(source.id, await cloudMark(api, source, input.roomOf, input.store));
     const prefs = (await readCompanionRows(api, input.store, source.id)).filter(row => row.value !== null);
+    if (prefs.some(row => row.key.startsWith(COMPANION_MEMORY_PREFIX))
+      && (await host.isMemorySyncPaused?.(source.externalId) || await host.isMemorySyncPaused?.(keep.externalId)))
+      throw Error('COMPANION_PRIVATE_MEMORY_LOCAL_ONLY');
     const suffix = source.label || (source.name && source.name !== keep.name ? source.name : source.externalId.slice(-8));
 
     for (const row of prefs.filter(candidate => candidate.key.startsWith(COMPANION_MEMORY_PREFIX))) {

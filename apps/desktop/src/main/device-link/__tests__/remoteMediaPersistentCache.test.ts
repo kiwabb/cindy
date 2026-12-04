@@ -34,7 +34,7 @@ import * as schema from '../../localDb/schema';
 import { listAllBlobRecords, listCacheBlobsByLru } from '../../cindy-media/ledger';
 import { resolveHashRef } from '../../cindy-media/blobStore.desktop';
 import * as blobStore from '../../cindy-media/blobStore.desktop';
-import { evictCacheBlobs, scanCache } from '../../cindy-media/recycler';
+import { deleteZeroRefBlobs, evictCacheBlobs, scanCache } from '../../cindy-media/recycler';
 import { createStorageIpcHandlers } from '../../cindy-media/storageIpc';
 import {
   invalidateRemoteMediaPersistentWrites,
@@ -162,7 +162,9 @@ it.each(['success', 'failure'] as const)('rejects an image lookup started during
   const [record] = await listAllBlobRecords(state.db);
   let releaseScan!: () => void;
   const scanBarrier = new Promise<void>(resolve => { releaseScan = resolve; });
-  const handlers = createStorageIpcHandlers({ db: state.db, getQueueScanTexts: () => [],
+  const handlers = createStorageIpcHandlers({ db: state.db,
+    sharedCleanup: { removeZeroRefs: deleteZeroRefBlobs, evictCache: evictCacheBlobs, cleanTmp: blobStore.cleanupTmpFiles },
+    getQueueScanTexts: () => [],
     loadSnapshotPayloads: async () => {
       await scanBarrier;
       if (outcome === 'failure') throw new Error('scan failed');
@@ -204,7 +206,9 @@ it('fences reads and writes until every overlapping cleanup finishes', async () 
     await deleteFile(...args);
     if (args[0] === first.hash) { deletedFirst(); await barrier; }
   });
-  const handlers = createStorageIpcHandlers({ db: state.db, getQueueScanTexts: () => [], loadSnapshotPayloads: async () => [] });
+  const handlers = createStorageIpcHandlers({ db: state.db,
+    sharedCleanup: { removeZeroRefs: deleteZeroRefBlobs, evictCache: evictCacheBlobs, cleanTmp: blobStore.cleanupTmpFiles },
+    getQueueScanTexts: () => [], loadSnapshotPayloads: async () => [] });
   const params = { scope: 'remote-media' as const, draftUrls: [], zeroRefHashes: [],
     evictCacheHashes: [first.hash, secondHash], deadDirNames: [], cleanTmpFiles: false };
   const cleanup = handlers.cleanup(params);

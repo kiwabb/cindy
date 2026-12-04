@@ -1,5 +1,12 @@
 import { piToolMarkupProjection } from './tool-markup-projection.js';
+import { HOST_TURN_CONTEXT, HOST_TURN_CONTEXT_TEXT_LIMIT, validateHostTurnContext } from '../shared/host-turn-context.js';
 import { estimatePiContext, type PiPromptSource } from './context-estimate.js';
+import {
+  CINDY_PI_COMPANION_IDENTITY_EXTENSION,
+  CINDY_PI_COMPANION_IDENTITY_MODE,
+  CINDY_PI_COMPANION_CONTEXT_READY, CINDY_PI_COMPANION_CONTEXT_CLOSED, type PiCompanionTurnContext,
+  CINDY_PI_COMPANION_IDENTITY_SOURCE, samplePiCompanionCharacterClock,
+} from './companion-identity-source.js';
 import { NATIVE_SUBSCRIPTION_ACCOUNT } from '../../interfaces/auth-adapter.js';
 import { getPiExtensionUiCapability } from './extension-ui-capabilities.js';
 import { createPiCacheInputTracker } from './cache-input.js';
@@ -38,6 +45,21 @@ import { piSupportedEfforts } from '@cindy/model-providers/pi-thinking-levels';
 import { readPiGlobalContext } from './global-context.js';
 import { findPiCloudContextFile, piCloudContextDisplayPath } from './startup-context-diagnostic.js';
 import { scanPiSessionJsonl } from './session-jsonl-scan.js';
+
+const PI_COMPANION_CONTEXT_IO_MS = 1500;
+
+async function awaitPiCompanionContextIO<T>(work: Promise<T>, onTimeout: () => T): Promise<T> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    return await Promise.race([work, new Promise<T>((resolve, reject) => {
+      timer = setTimeout(() => {
+        try { resolve(onTimeout()); } catch (error) { reject(error); }
+      }, PI_COMPANION_CONTEXT_IO_MS);
+    })]);
+  } finally {
+    clearTimeout(timer);
+  }
+}
 
 /**
  * 轮 40-w4-t5 CRITICAL:远端 agentHome 是 POSIX 路径($HOME/... 或展开后的
@@ -3481,6 +3503,44 @@ export class PiAgent extends BaseAgent {
     // 会导致 bridge/subagent 静默失效)。
     const bridgeExtensionPath = joinRemotePosixPath(extensionsDir, CINDY_BRIDGE_EXTENSION_FILENAME);
     await writeFile(bridgeExtensionPath, CINDY_BRIDGE_EXTENSION_SOURCE);
+    const companionIdentityExtensionPath =
+      !reviewMode && !hostedGuest && !opts[LOCAL_AGENT_CLIENT]?.hostToolsOnly
+      && opts.botRuntimeProfile?.piOwnerPrivateChat === true && opts.botProfilePrompt?.trim()
+        ? joinRemotePosixPath(extensionsDir, CINDY_PI_COMPANION_IDENTITY_EXTENSION)
+        : undefined;
+    const companionIdentityModePath = companionIdentityExtensionPath
+      ? joinRemotePosixPath(extensionsDir, CINDY_PI_COMPANION_IDENTITY_MODE)
+      : undefined;
+    let companionContextWritePending: Promise<void> | undefined;
+    const writeCompanionContext = async (file: string, context: PiCompanionTurnContext): Promise<void> => {
+      // A timed-out filesystem mutation can still finish. Until its receipt,
+      // no later user prompt may read a file that mutation could replace.
+      if (companionContextWritePending) throw new TurnDispatchRejectedError('PI_COMPANION_CONTEXT_ISOLATION_PENDING');
+      const write = (async () => {
+        try {
+          await writeFile(file, JSON.stringify(context));
+        } catch {
+          try {
+            await rmPath(file, undefined, true);
+          } catch {
+            throw new TurnDispatchRejectedError('PI_COMPANION_CONTEXT_ISOLATION_FAILED');
+          }
+          // Pi reads the file at before_agent_start. An absent file means
+          // native chat with neither dynamic snapshot.
+          this.deps.logger.warn('Pi companion context unavailable; previous snapshot removed');
+        }
+      })();
+      companionContextWritePending = write;
+      const release = () => { if (companionContextWritePending === write) companionContextWritePending = undefined; };
+      void write.then(release, release);
+      await awaitPiCompanionContextIO(write, () => {
+        throw new TurnDispatchRejectedError('PI_COMPANION_CONTEXT_ISOLATION_TIMEOUT');
+      });
+    };
+    if (companionIdentityExtensionPath && companionIdentityModePath) {
+      await writeFile(companionIdentityExtensionPath, CINDY_PI_COMPANION_IDENTITY_SOURCE);
+      await writeCompanionContext(companionIdentityModePath, { companion: false });
+    }
     // cindy-subagent extension:与 bridge 并列的独立扩展(职责分离 —— bridge 管权限门与
     // MCP 桥,这个只管子代理)。子进程继承 PI_CODING_AGENT_DIR,因此同样加载 bridge,
     // 权限门对子代理照样生效;递归由扩展内的 depth env 自己截断。
@@ -3634,6 +3694,7 @@ export class PiAgent extends BaseAgent {
     let activeToolsDisabled = false;
     let activeModelRequestControl: ModelRequestControl | undefined;
     let textOnlyPolicyReady = false;
+    let companionContextReady = false;
     let providerRequestSequence = 0;
     let providerRequestObservedAt: number | undefined;
     let providerTurnObservedAt: number | undefined;
@@ -4262,6 +4323,7 @@ export class PiAgent extends BaseAgent {
         ...(guestContextExtensionPath ? ['--extension', guestContextExtensionPath] : []),
         '--extension',
         bridgeExtensionPath,
+        ...(companionIdentityExtensionPath ? ['--extension', companionIdentityExtensionPath] : []),
         ...(localSubagentSupported ? ['--extension', subagentExtensionPath] : []),
         ...(!reviewMode && !opts[LOCAL_AGENT_CLIENT]?.hostToolsOnly && planModeExtAvailable ? ['--extension', planModeExtPath] : []),
         ...(loadProjectResourcesInPlace ? projectResourceArgs : []),
@@ -5902,6 +5964,7 @@ export class PiAgent extends BaseAgent {
           .update(CINDY_BRIDGE_EXTENSION_SOURCE)
           .update('\n')
           .update(CINDY_SUBAGENT_EXTENSION_SOURCE)
+          .update(companionIdentityExtensionPath ? CINDY_PI_COMPANION_IDENTITY_SOURCE : '')
           .digest('hex')
           .slice(0, 16);
         // 追加提示词本体在文件里，命令行不再带它；指纹进 env 才让提示词变化
@@ -6038,6 +6101,14 @@ export class PiAgent extends BaseAgent {
             piAgentLifecycleSequence += 1;
           }
           if (!remote && event.type === 'extension_ui_request' && event.method === 'notify') {
+            if (event.message === `${CINDY_PI_COMPANION_CONTEXT_READY}${runtimeInstanceId}`) {
+              companionContextReady = true;
+              return;
+            }
+            if (event.message === `${CINDY_PI_COMPANION_CONTEXT_CLOSED}${runtimeInstanceId}`) {
+              companionContextReady = false;
+              return;
+            }
             if (event.message === `${CINDY_PI_TEXT_ONLY_READY_PREFIX}${runtimeInstanceId}`) {
               textOnlyPolicyReady = true;
               return;
@@ -8055,6 +8126,7 @@ export class PiAgent extends BaseAgent {
         return receipt.toolCatalog;
       },
       disabledSkillPaths: disabledSkillSnapshot,
+      get supportsHostTurnContext() { return Boolean(companionIdentityModePath && !hosted && !remote && companionContextReady); },
       hasProjectResourceDrift() {
         return projectResourceLaunchSnapshot !== null
           && piProjectResourcesDrifted(projectResourceLaunchSnapshot);
@@ -8080,6 +8152,11 @@ export class PiAgent extends BaseAgent {
       validateSendOptions(sendOpts: SendOptions) {
         if (sendOpts[MODEL_REQUEST_CONTROL] && (remote || hosted)) {
           throw new Error('Per-request model control is supported only by local Pi.');
+        }
+        const hostContext = sendOpts[HOST_TURN_CONTEXT];
+        if (hostContext) {
+          if (!handle.supportsHostTurnContext) throw new Error('HOST_TURN_CONTEXT_UNSUPPORTED');
+          validateHostTurnContext(hostContext);
         }
         if (sendOpts.toolsDisabled && remote) {
           throw new Error('Host text-only Pi turns require a local runtime, not a shared remote daemon.');
@@ -8285,6 +8362,74 @@ export class PiAgent extends BaseAgent {
                 await applyRequestedPlanMode();
                 rejectIfCancelled(sendOpts, 'send');
               }
+              if (companionIdentityModePath) {
+                if (ctx.isStreaming || ctx.pendingHostTurnStartToken) {
+                  throw new TurnDispatchRejectedError('Pi turn is active before identity selection.');
+                }
+                const origin = sendOpts?.origin;
+                const companion = (!origin || origin.kind === 'user') && origin?.surface !== 'im';
+                const memory = companion && handle.supportsHostTurnContext && !promptText.trimStart().startsWith('/')
+                  && !managedPackageRoute.accepted ? sendOpts?.[HOST_TURN_CONTEXT] : undefined;
+                const readSchedule = opts.readPiCompanionLifeSlot;
+                let schedule = companion && !remote && !hosted && readSchedule
+                  ? await awaitPiCompanionContextIO(Promise.resolve().then(readSchedule).catch(() => undefined), () => undefined)
+                  : undefined;
+                if (schedule && (memory?.text.length ?? 0) + JSON.stringify(schedule).length > HOST_TURN_CONTEXT_TEXT_LIMIT) {
+                  schedule = undefined;
+                }
+                const localCompanionTurn = companion && !remote && !hosted && !managedPackageRoute.accepted
+                  && !promptText.trimStart().startsWith('/');
+                const now = Date.now();
+                const timezone = opts.piCompanionCharacterTimezone;
+                const clock = localCompanionTurn && timezone ? samplePiCompanionCharacterClock(now, timezone) : undefined;
+                const availableChars = HOST_TURN_CONTEXT_TEXT_LIMIT - (memory?.text.length ?? 0)
+                  - (schedule ? JSON.stringify(schedule).length : 0);
+                const clockSize = clock ? JSON.stringify(clock).length : 0;
+                const characterClock = clockSize <= availableChars ? clock : undefined;
+                const ownerTimezone = opts.piCompanionOwnerTimezone;
+                let ownerClock: PiCompanionTurnContext['ownerClock'];
+                const promptHash = () => createHash('sha256')
+                  .update(escapeLeadingSlashCommand(promptText, runtimeCapabilityManifest).trim()).digest('hex');
+                const desktopOwnerInput = sendOpts?.[MAIN_OWNED_SEND_CONTEXT]?.origin.kind === 'desktop'
+                  && !sendOpts?.[MODEL_REQUEST_CONTROL] && !sendOpts?.[ASYNC_QUESTION_ANSWER];
+                if (localCompanionTurn && desktopOwnerInput && handle.supportsHostTurnContext && ownerTimezone) {
+                  const sample = samplePiCompanionCharacterClock(now, ownerTimezone);
+                  if (sample) {
+                    const { date, time, weekday, phase } = sample;
+                    const reading = { date, time, weekday, phase };
+                    if (JSON.stringify(reading).length <= availableChars - (characterClock ? clockSize : 0)) {
+                      ownerClock = { promptHash: promptHash(), reading };
+                    }
+                  }
+                }
+                let milestone: PiCompanionTurnContext['milestone'];
+                if (localCompanionTurn && desktopOwnerInput && handle.supportsHostTurnContext && clock) {
+                  const days = opts.readPiCompanionMilestone?.(clock.date);
+                  const clockChars = (characterClock ? clockSize : 0)
+                    + (ownerClock ? JSON.stringify(ownerClock.reading).length : 0);
+                  if (days !== undefined && Number.isSafeInteger(days) && days > 0
+                    && String(days).length <= availableChars - clockChars) {
+                    milestone = { promptHash: promptHash(), days };
+                  }
+                }
+                let relationshipTone: PiCompanionTurnContext['relationshipTone'];
+                const readTone = opts.readPiCompanionRelationshipTone;
+                if (localCompanionTurn && desktopOwnerInput && handle.supportsHostTurnContext && readTone) {
+                  const stage = await awaitPiCompanionContextIO(Promise.resolve().then(() => readTone(now)).catch(() => undefined), () => undefined);
+                  const remainingChars = availableChars - (characterClock ? clockSize : 0)
+                    - (ownerClock ? JSON.stringify(ownerClock.reading).length : 0)
+                    - (milestone ? String(milestone.days).length : 0);
+                  if (stage && stage.length <= remainingChars) relationshipTone = { promptHash: promptHash(), stage };
+                }
+                const context: PiCompanionTurnContext = { companion, schedule, characterClock, ownerClock, milestone, relationshipTone,
+                  ...(memory ? { privateMemory: { promptHash: promptHash(), context: memory } } : {}) };
+                if (!managedPackageRoute.accepted) rejectIfCancelled(sendOpts, 'send');
+                await writeCompanionContext(companionIdentityModePath, context);
+                if (!managedPackageRoute.accepted && sendOpts?.signal?.aborted) {
+                  if (memory || characterClock || ownerClock || milestone || relationshipTone) await writeCompanionContext(companionIdentityModePath, { companion: false });
+                  rejectIfCancelled(sendOpts, 'send');
+                }
+              }
               const pendingTurnStartToken = markPiHostTurnStartPending(ctx);
               promptRequestStarted = true;
               const firstPromptRpcStartedAt = firstPromptRpcLogged ? undefined : Date.now();
@@ -8302,11 +8447,17 @@ export class PiAgent extends BaseAgent {
                 // preflight, so a healthy long compaction is not killed at 10m.
                 refreshTimeoutOnEvent: (event) =>
                   PI_PROMPT_ACCEPTANCE_PROGRESS_EVENTS.has(event.type),
-              }).then(response => {
+              }).then(async response => {
                 logPromptResponse(response.success);
+                if (!response.success && companionIdentityModePath && sendOpts?.[HOST_TURN_CONTEXT]) {
+                  await writeCompanionContext(companionIdentityModePath, { companion: false }).catch(() => {});
+                }
                 return response;
-              }, error => {
+              }, async error => {
                 logPromptResponse(false);
+                if (companionIdentityModePath && sendOpts?.[HOST_TURN_CONTEXT]) {
+                  await writeCompanionContext(companionIdentityModePath, { companion: false }).catch(() => {});
+                }
                 throw error;
               });
               // Only consume the one-shot choice after acceptance. A confirmed

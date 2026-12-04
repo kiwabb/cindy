@@ -1,3 +1,10 @@
+import type { LiziMcpSessionContext } from './types.js';
+import { registerCompanionPlanningTool, type CompanionPlanningCallback } from './xdt-helper/companion_planning.js';
+import { registerRandomChoiceTool } from './xdt-helper/random_choice.js';
+import { registerMoodNoteTool } from './xdt-helper/mood_note.js';
+import { registerDailyFortuneTool } from './xdt-helper/daily_fortune.js';
+import { registerSceneMusicTool } from './xdt-helper/scene_music.js';
+import { registerTimeInZoneTool } from './xdt-helper/time_in_zone.js';
 import { registerListAvailableModelsTool, type ListAvailableModelsDeps } from './xdt-helper/list_available_models.js';
 import { registerPiRuntimeTools, type PiRuntimeCallbacks } from './xdt-helper/pi_runtime.js';
 import { registerSessionToolCatalogTools, type SessionToolCatalogCallbacks } from './xdt-helper/session_tool_catalog.js';
@@ -266,6 +273,7 @@ export const HELPER_CATEGORY_DESCRIPTIONS: Record<(typeof CATEGORY_ENUM)[number]
   bots: [
     '伙伴：资料、能力、关联项目（list_teammate_projects / set_teammate_project，仅自身）、发现伙伴与主力电脑。',
     '发现伙伴（list_agents，返回伙伴主对话的 session_id，发消息用 handoff 类的 send_to_session）与主力电脑（get_teammate_home / move_teammate_home）可跨电脑；',
+    '心愿、个人日期和共同清单（companion_planning）仅限本机伙伴主对话。',
     '其余本机。',
   ].join(''),
 };
@@ -293,12 +301,14 @@ interface HelperSurfaceAllow {
   /** null means every registered category. An empty set means none. */
   categories: ReadonlySet<string> | null;
   tools?: ReadonlySet<string>;
+  excludeTools?: ReadonlySet<string>;
 }
 
 function toolAllowed(
   allow: HelperSurfaceAllow,
   tool: { name: string; category: string },
 ): boolean {
+  if (allow.excludeTools?.has(tool.name)) return false;
   if (!allow.categories) return true;
   return allow.categories.has(tool.category) || allow.tools?.has(tool.name) === true;
 }
@@ -306,7 +316,7 @@ function toolAllowed(
 function registerListToolsEntry(
   server: McpServer,
   registry: XdtHelperToolRegistry,
-  allowedSurface: () => Promise<HelperSurfaceAllow>,
+  allowedSurface: (includePlanning?: boolean) => Promise<HelperSurfaceAllow>,
   sessionCtx: XdtHelperMcpSessionCtx,
   sendToSessionScope: string,
 ): void {
@@ -315,7 +325,7 @@ function registerListToolsEntry(
     D_LIST_TOOLS,
     LIST_TOOLS_INPUT,
     async ({ category, query, key, name }) => {
-      const allowed = await allowedSurface();
+      const allowed = await allowedSurface(name === 'companion_planning' || category === 'bots' || (!name && !category));
       if ([query, key, name, category].filter(value => value !== undefined).length > 1)
         return errorPayload('INVALID_ARGS', 'query、key、name、category 只能选一种查询。');
       if (query || key) {
@@ -394,11 +404,11 @@ function registerCallToolEntry(
     getHostCaller: () => import('./types.js').LiziMcpSessionContext['hostCaller'];
     authorizeCall?: ToolCallAuthorizer;
   },
-  allowedSurface: () => Promise<HelperSurfaceAllow>,
+  allowedSurface: (includePlanning?: boolean) => Promise<HelperSurfaceAllow>,
 ): HostToolRuntime['call'] {
   const call: HostToolRuntime['call'] = async (name, args, signal) => {
-    const allowed = await allowedSurface();
     const definition = registry.get(name);
+    const allowed = await allowedSurface(!definition || name === 'companion_planning' || name === 'get_capabilities');
     if (definition && !toolAllowed(allowed, definition)) {
       return errorPayload(
         'CAPABILITY_NOT_AVAILABLE',
@@ -568,6 +578,8 @@ export interface XdtHelperMcpDeps {
   botSkills?: BotSkillCallbacks;
   /** The calling teammate's linked projects; the host resolves the teammate from the caller Session. */
   teammateProjects?: TeammateProjectsCallback;
+  companionPlanning?: CompanionPlanningCallback;
+  isCompanionPlanningAvailable?: (context: LiziMcpSessionContext) => Promise<boolean>;
   /** The signed-in account's own personal todos on this computer (not a teammate's). */
   personalTodos?: PersonalTodoCallbacks;
   /** Multi-computer sync of the personal todos: status, switch, set home, conflicts. */
@@ -623,14 +635,8 @@ export interface XdtHelperMcpDeps {
  * Per-session ctx 绑定参数。MCP server 实例在 toClaudeSdkConfig(ctx) 时按 ctx
  * 字段惰性创建, 工具 handler 闭包捕获这些值。
  */
-export interface XdtHelperMcpSessionCtx {
+export interface XdtHelperMcpSessionCtx extends LiziMcpSessionContext {
   agentKind: 'claude-code' | 'codex' | 'pi';
-  workingDir: string;
-  remoteHostId?: string;
-  getSessionContext?: () => import('./types.js').LiziMcpSessionContext | undefined;
-  sessionId?: string;
-  vendorOptions?: Record<string, unknown>;
-  hostCaller?: import('./types.js').LiziMcpSessionContext['hostCaller'];
 }
 
 export function createXdtHelperMcpServer(
@@ -643,8 +649,13 @@ export function createXdtHelperMcpServer(
   });
 
   const registry = new XdtHelperToolRegistry();
+  registerRandomChoiceTool(registry);
+  registerMoodNoteTool(registry);
+  registerDailyFortuneTool(registry);
+  registerSceneMusicTool(registry);
+  registerTimeInZoneTool(registry);
   const none: HelperSurfaceAllow = { categories: new Set() };
-  const allowedSurface = async (): Promise<HelperSurfaceAllow> => {
+  const allowedSurface = async (includePlanning = false): Promise<HelperSurfaceAllow> => {
     const context = resolveLiziMcpSessionContext(sessionCtx);
     const sessionId = context.sessionId;
     const remoteBotOnly = !!context.remoteHostId && context.agentKind !== 'pi';
@@ -666,12 +677,18 @@ export function createXdtHelperMcpServer(
     if (surface === 'bot' || surface === 'bot-main') {
       // Companion identity adds self-management, not a narrower ordinary tool surface.
       const categories = remoteBotOnly ? new Set(['auth', 'cindy']) : defaultCategories;
-      return allow(new Set([...categories, 'bots']));
+      const allowed = allow(new Set([...categories, 'bots']));
+      return includePlanning && surface === 'bot-main' && !context.remoteHostId && !context.hostCaller
+        && context.mcpCallerAttested && context.mcpCallerKind === 'root'
+        && await deps.isCompanionPlanningAvailable?.(context).catch(() => false) ? allowed
+        : { ...allowed, excludeTools: new Set(['companion_planning']) };
     }
     if (surface === 'restricted') return none;
     return allow(remoteBotOnly ? new Set(['auth', 'cindy']) : defaultCategories);
   };
 
+  if (deps.companionPlanning) registerCompanionPlanningTool(registry, deps.companionPlanning,
+    () => resolveLiziMcpSessionContext(sessionCtx));
   if (deps.personalTodos) registerPersonalTodoTools(registry, deps.personalTodos, deps.personalTodoSync);
   if (deps.terminal) registerTerminalTools(registry, deps.terminal, () => resolveLiziMcpSessionContext(sessionCtx));
   if (deps.files) registerFileTools(registry, deps.files, () => resolveLiziMcpSessionContext(sessionCtx));
@@ -685,7 +702,7 @@ export function createXdtHelperMcpServer(
     ? (query) => deps.runtimeCapabilities!(resolveLiziMcpSessionContext(sessionCtx), query)
     : undefined, deps.productHelpDocs, createControlReader({
       registry,
-      allowedNames: async () => { const allow = await allowedSurface(); return new Set(registry.list().filter(tool => toolAllowed(allow, tool)).map(tool => tool.name)); },
+      allowedNames: async () => { const allow = await allowedSurface(true); return new Set(registry.list().filter(tool => toolAllowed(allow, tool)).map(tool => tool.name)); },
       local: () => !resolveLiziMcpSessionContext(sessionCtx).remoteHostId,
       scopeKey: () => { const ctx = resolveLiziMcpSessionContext(sessionCtx); return `${ctx.sessionId ?? ''}:${ctx.getSessionContext?.()?.sessionInstanceId ?? ''}:${ctx.agentKind ?? ''}`; },
       readRuntime: deps.runtimeCapabilities ? query => deps.runtimeCapabilities!(resolveLiziMcpSessionContext(sessionCtx), query) : undefined,
@@ -1012,7 +1029,7 @@ export function createXdtHelperMcpServer(
       server.registerTool(definition.name, {
         description: definition.description, inputSchema: z.strictObject(definition.inputShape),
       }, async (args) => {
-        const allowed = await allowedSurface();
+        const allowed = await allowedSurface(definition.name === 'companion_planning');
         if (!allowed.categories?.has('bots') || !toolAllowed(allowed, definition)) {
           return errorPayload('CAPABILITY_NOT_AVAILABLE', '这个工具不属于当前任务的能力面。');
         }
@@ -1041,7 +1058,7 @@ export function createXdtHelperMcpServer(
     // Codex/remote Claude share one helper factory; rewrite ghost guidance from
     // the request-time session, not the empty factory ctx.
     server.server.setRequestHandler(ListToolsRequestSchema, async () => {
-      const allowed = await allowedSurface();
+      const allowed = await allowedSurface(true);
       const entries = sendToSession && toolAllowed(allowed, sendToSession)
         ? [{ ...entryTools[0], description: listToolsWithSendDiscovery }, entryTools[1]]
         : entryTools;
@@ -1051,7 +1068,8 @@ export function createXdtHelperMcpServer(
         ...(await handoffListing()),
         ...(await machineListing()),
         ...(allowed.categories?.has('bots')
-          ? withCindyGatedBotToolDescriptions(botTools, cindyAvailableForSession(sessionCtx)) : []),
+          ? withCindyGatedBotToolDescriptions(botTools.filter(tool => toolAllowed(allowed, { name: tool.name, category: 'bots' })),
+            cindyAvailableForSession(sessionCtx)) : []),
       ] };
     });
   }

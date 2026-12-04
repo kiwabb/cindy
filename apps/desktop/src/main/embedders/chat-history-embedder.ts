@@ -181,11 +181,14 @@ export function isChatEmbeddingEnabled(): boolean {
  *
  * 全程不抛出: 任何错都吞 + log warn, 避免影响 createMessage IPC 返回。
  */
-export async function onMessageCreated(msg: Message): Promise<void> {
-  if (!_enabled || !_deps) return;
+export async function onMessageCreated(msg: Message, isOwnerCurrent?: () => boolean): Promise<void> {
+  const deps = _deps;
+  if (!_enabled || !deps) return;
+  const isCurrent = () => _deps === deps && isOwnerCurrent?.() !== false;
   try {
-    const cutoff = await readCutoff();
-    if (cutoff === null) return;
+    if (!isCurrent()) return;
+    const cutoff = await readCutoff(isCurrent);
+    if (cutoff === null || !isCurrent()) return;
     // msg.createdAt 在 mapper.ts 是 ISO 字符串; 转回 ms。
     // 早期写入路径 msg.createdAt 也可能是 number — 都兜住。
     const createdAtMs =
@@ -199,7 +202,7 @@ export async function onMessageCreated(msg: Message): Promise<void> {
     // 按字节数算 (TextEncoder 即时一次), 防 4-byte 表情 / 大段中文撑爆 token 限额
     const byteLen = Buffer.byteLength(text, 'utf-8');
     if (byteLen > MAX_TEXT_BYTES) {
-      _deps.log.info(
+      deps.log.info(
         JSON.stringify({
           event: 'chatHistoryEmbedder.skip.tooLarge',
           messageId: msg.id,
@@ -209,7 +212,7 @@ export async function onMessageCreated(msg: Message): Promise<void> {
       );
       return;
     }
-    await _deps.service.enqueueJobs({
+    await deps.service.enqueueJobs({
       source: SOURCE,
       items: [
         {
@@ -220,7 +223,7 @@ export async function onMessageCreated(msg: Message): Promise<void> {
       ],
     });
   } catch (err) {
-    _deps.log.warn(
+    deps.log.warn(
       JSON.stringify({
         event: 'chatHistoryEmbedder.onMessageCreated.error',
         messageId: msg.id,
@@ -239,14 +242,16 @@ export async function onMessageCreated(msg: Message): Promise<void> {
  * 但本 module-level 的 _cutoffMs / _cutoffLoaded 不会自动重置 —— 由 setup 路径
  * 在每次重启时强制 reset (resetCacheForNewDb)。
  */
-async function readCutoff(): Promise<number | null> {
-  if (!_deps) return null;
+async function readCutoff(isOwnerCurrent?: () => boolean): Promise<number | null> {
+  const deps = _deps;
+  if (!deps) return null;
   if (_cutoffLoaded) return _cutoffMs;
   try {
-    const row = await _deps.getDbClient().queryOne<{ value: string | null }>(
+    const row = await deps.getDbClient().queryOne<{ value: string | null }>(
       `SELECT value FROM embedding_meta WHERE key = ?`,
       [CUTOFF_KEY],
     );
+    if (deps !== _deps || isOwnerCurrent?.() === false) return null;
     if (row && row.value) {
       const n = Number(row.value);
       _cutoffMs = Number.isFinite(n) ? n : null;
@@ -256,7 +261,7 @@ async function readCutoff(): Promise<number | null> {
     _cutoffLoaded = true;
     return _cutoffMs;
   } catch (err) {
-    _deps.log.warn(
+    deps.log.warn(
       JSON.stringify({
         event: 'chatHistoryEmbedder.readCutoff.error',
         error: err instanceof Error ? err.message : String(err),

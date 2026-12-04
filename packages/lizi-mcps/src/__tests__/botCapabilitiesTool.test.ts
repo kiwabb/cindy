@@ -84,6 +84,33 @@ describe('Bot capability tools', () => {
 });
 
 describe('Bot self control', () => {
+  it('routes a character-only rename without accepting other profile fields', async () => {
+    const registry = new XdtHelperToolRegistry();
+    const updateProfile = vi.fn(async () => ({ ok: true as const, effective: 'next-turn' as const }));
+    registerBotCapabilityTools(registry, {
+      getSessionContext: () => ({ sessionId: 'self', agentKind: 'pi', workingDir: '/w' }),
+      callbacks: { ...fixture().callbacks, updateProfile },
+    });
+    const patch = { expectedVersion: 2, characterName: ' 小爪 ' };
+    expect((await registry.call('update_teammate_profile', { ...patch, name: 'Other' })).isError).toBe(true);
+    expect(updateProfile).not.toHaveBeenCalled();
+    expect((await registry.call('update_teammate_profile', patch)).isError).not.toBe(true);
+    expect(updateProfile).toHaveBeenCalledWith({ callerSessionId: 'self', expectedVersion: 2, characterName: '小爪' });
+    expect((await registry.call('update_teammate_profile', { ...patch, conversationStyle: 'Direct' })).isError).toBe(true);
+    expect((await registry.call('update_teammate_profile', { expectedVersion: 3, conversationStyle: null })).isError).not.toBe(true);
+    expect(updateProfile).toHaveBeenLastCalledWith({ callerSessionId: 'self', expectedVersion: 3, conversationStyle: null });
+    const ownerPreferences = { formOfAddress: ' 小爪 ', replyLanguage: 'zh-Hans', timezone: 'Asia/Shanghai' };
+    expect((await registry.call('update_teammate_profile', { expectedVersion: 4, ownerPreferences })).isError).not.toBe(true);
+    expect(updateProfile).toHaveBeenLastCalledWith({ callerSessionId: 'self', expectedVersion: 4,
+      ownerPreferences: { ...ownerPreferences, formOfAddress: '小爪' } });
+    expect((await registry.call('update_teammate_profile', {
+      expectedVersion: 4, characterName: 'Other', ownerPreferences,
+    })).isError).toBe(true);
+    expect((await registry.call('update_teammate_profile', {
+      expectedVersion: 4, ownerPreferences: {},
+    })).isError).toBe(true);
+  });
+
   it('binds profile updates to the current caller, validates patches, and preserves version conflicts', async () => {
     const registry = new XdtHelperToolRegistry();
     const updateProfile = vi.fn(async () => ({ ok: false as const, errorCode: 'BOT_PROFILE_UPDATE_FAILED', message: 'changed' }));

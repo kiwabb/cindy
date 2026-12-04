@@ -1,3 +1,4 @@
+import type { reconcileCompanionVoiceMutation } from './companionVoiceTx.js';
 import type Database from 'better-sqlite3';
 
 /**
@@ -12,7 +13,9 @@ import type Database from 'better-sqlite3';
  *  - abort：只删除仍然隐藏的任务行（消息、来源记录随外键级联删除），从不删除已显示的任务；
  *    带 requestId 时只删属于该请求的。
  */
-export function runSessionImportTransaction(db: Database.Database, raw: unknown): unknown {
+export function runSessionImportTransaction(
+  db: Database.Database, raw: unknown, reconcileVoice: typeof reconcileCompanionVoiceMutation,
+): unknown {
   const body = raw as Record<string, unknown>;
   const action = body.action;
   const text = (value: unknown): string | null => (typeof value === 'string' ? value : null);
@@ -140,14 +143,17 @@ export function runSessionImportTransaction(db: Database.Database, raw: unknown)
       let changed = 0;
       for (const row of rows) {
         const key = required(row.key, 'row.key');
+        const clientId = `${prefix}${key}`;
+        const role = required(row.role, 'row.role');
+        const content = required(row.content, 'row.content');
         changed += upsert.run({
           id: `${idPrefix}${key}`,
-          clientId: `${prefix}${key}`,
+          clientId,
           sessionId,
-          role: required(row.role, 'row.role'),
-          content: required(row.content, 'row.content'),
+          role,
+          content,
           toolUseId: text(row.toolUseId),
-          agentMeta: text(row.agentMeta),
+          agentMeta: reconcileVoice(db, sessionId, clientId, content, role, text(row.agentMeta), true),
           agentKind: text(row.agentKind),
           createdAt: finite(row.createdAt, 'row.createdAt'),
         }).changes;

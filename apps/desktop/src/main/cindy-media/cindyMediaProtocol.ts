@@ -21,6 +21,7 @@ import * as blobStore from './blobStore.desktop';
 import * as ledger from './ledger';
 import { buildRangedFileResponse, buildRangedMediaResponse } from './rangeResponse';
 import { createLogger } from '../logger';
+import { isCompanionVoicePlaybackUrl, serveCompanionVoicePlayback } from '../companion-media/voicePlayback.desktop.js';
 
 const log = createLogger('cindyMediaProtocol');
 
@@ -42,6 +43,7 @@ export const cindyMediaSchemePrivilege: CustomScheme = {
 export function registerCindyMediaProtocolHandler(): void {
   protocol.handle(SCHEME, async (request) => {
     try {
+      if (isCompanionVoicePlaybackUrl(request.url)) return serveCompanionVoicePlayback(request);
       if (blobStore.parseClientWallpaperUrl(request.url)?.ext === '.mp4') {
         return await buildRangedFileResponse({
           ...(await blobStore.openClientWallpaperVideo(request.url)),

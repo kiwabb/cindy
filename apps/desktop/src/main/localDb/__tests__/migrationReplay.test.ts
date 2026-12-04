@@ -191,10 +191,10 @@ describeMigrationReplay('migration replay', () => {
         db.exec(readFileSync(path.join(drizzleDir(), '0088_thankful_captain_midlands.sql'), 'utf-8'));
         db.exec(readFileSync(path.join(drizzleDir(), '0045_living_namor.sql'), 'utf-8'));
         const result = runMigrationReplay(db, { drizzleDir: drizzleDir(), currentVersion: 124 });
-        expect(result.applied.map((migration) => migration.seq)).toEqual([
-          125, 126, 127, 128, 129, 130, 131, 132, 133, 134, 135, 136, 137, 138, 139, 140, 141, 142,
-          143, 144, 145, 146, 147, 148, 149, 150, 151, 152, 153, 154, 155,
-        ]);
+        expect(result.applied.map((migration) => migration.seq)).toEqual(
+          Array.from({ length: maxMigrationSeq() - 124 }, (_, index) => 125 + index),
+        );
+        expect(tableExists(db, 'protected_memory_markers')).toBe(true);
         expect(columnNames(db, 'chat_cache_rooms')).toEqual(['namespace', 'room_id', 'state', 'version']);
         expect(columnNames(db, 'sessions')).toContain('scheduled_model_baseline');
         expect(columnNames(db, 'auxiliary_usage_receipts')).toContain('receipt_id');
@@ -372,9 +372,9 @@ describeMigrationReplay('migration replay', () => {
       db.exec(readFileSync(path.join(drizzleDir(), '0088_thankful_captain_midlands.sql'), 'utf-8'));
       db.exec(readFileSync(path.join(drizzleDir(), '0045_living_namor.sql'), 'utf-8'));
       const result = runMigrationReplay(db, { drizzleDir: drizzleDir(), currentVersion: 129 });
-      expect(result.applied.map((migration) => migration.seq)).toEqual([
-        130, 131, 132, 133, 134, 135, 136, 137, 138, 139, 140, 141, 142, 143, 144, 145, 146, 147, 148, 149, 150, 151, 152, 153, 154, 155,
-      ]);
+      expect(result.applied.map((migration) => migration.seq)).toEqual(
+        Array.from({ length: maxMigrationSeq() - 129 }, (_, index) => 130 + index),
+      );
       expect(columnNames(db, 'sessions')).toContain('notifications_muted');
       // 存量任务全部回填为「未静音」：升级不能替用户少发提醒。
       expect(db.prepare('SELECT id, notifications_muted FROM sessions ORDER BY id').all()).toEqual([
@@ -614,6 +614,7 @@ describeMigrationReplay('migration replay', () => {
       expect(indexExists(db, 'uniq_orca_workers_focused_per_team')).toBe(true);
       expect(indexExists(db, 'idx_orca_workers_workflow_id')).toBe(false);
       expect(columnNames(db, 'schedules')).toContain('fast_mode');
+      expect(columnNames(db, 'schedules')).toContain('companion_follow_up_at');
     } finally {
       cleanup();
     }

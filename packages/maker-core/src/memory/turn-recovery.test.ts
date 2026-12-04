@@ -2,16 +2,20 @@ import { it, expect, vi } from 'vitest';
 import { MemoryTurnContext, resolveMemoryRecovery, type MemoryTurnSnapshot } from './turn-context.js';
 import { HOST_TURN_CONTEXT } from '../agents/shared/host-turn-context.js';
 const scope = JSON.stringify(['unit-owner', 'unit-bot', 'unit-session']);
-function fixture(hostTerminals = false, contribute?: ConstructorParameters<typeof MemoryTurnContext>[0]["contribute"]) {
+function fixture(hostTerminals = false, contribute?: ConstructorParameters<typeof MemoryTurnContext>[0]["contribute"], verifyPersistedRecall = false) {
   const rows = new Map<string, MemoryTurnSnapshot>();
   const snapshots = { get: vi.fn(async (s: string, id: string) => s === scope ? structuredClone(rows.get(id) ?? null) : null),
     prepareOnce: vi.fn(async (v: MemoryTurnSnapshot) => { if (!rows.has(v.requestId)) rows.set(v.requestId, structuredClone(v)); return structuredClone(rows.get(v.requestId)!); }) };
-  const memory = { search: vi.fn(async () => [{ filename: 'unit.md', title: 'unit', snippet: '', score: 1, type: 'reference' as const }]), read: vi.fn(async () => ({ body: 'frozen fact' })) };
+  const memory = {
+    search: vi.fn(async () => [{ filename: 'unit.md', title: 'unit', snippet: '', score: 1, type: 'reference' as const }]),
+    read: vi.fn(async () => ({ filename: 'unit.md', frontmatter: { title: 'unit' }, body: 'frozen fact' })),
+  };
   const committed: any[] = [];
-  const controller = new MemoryTurnContext({ scope, snapshots, memory, hostTerminals, contribute, receipts: { get: async () => null, commitOnce: async r => { committed.push(structuredClone(r)); } }, assertCurrent() {} });
+  const assertCurrent = vi.fn();
+  const controller = new MemoryTurnContext({ scope, snapshots, memory, hostTerminals, contribute, verifyPersistedRecall, receipts: { get: async () => null, commitOnce: async r => { committed.push(structuredClone(r)); } }, assertCurrent });
   let listener: (event: any) => void = () => {};
   const session = { onEvent: (cb: typeof listener) => { listener = cb; return () => {}; }, onStatusChange: () => () => {} };
-  return { rows, snapshots, memory, controller, session, committed, emit: (event: any) => listener(event) };
+  return { rows, snapshots, memory, controller, session, committed, assertCurrent, emit: (event: any) => listener(event) };
 }
 async function prepare(f: ReturnType<typeof fixture>, id: string, from?: string, guard = () => {}) {
   const turn = await f.controller.prepare(f.session, id, { identity: id, query: from ? '' : 'unit', inheritFrom: from }, { assertRecoveryCurrent: guard });
@@ -157,4 +161,76 @@ it('rejects oversized contribution before snapshot persistence and aborts a pend
   const work = waiting.controller.prepare(waiting.session, 'cancel-capture', { identity: 'cancel-capture', query: 'fixture' }, { signal: abort.signal });
   await started; abort.abort(new Error('CANCELLED_FIXTURE')); release();
   await expect(work).rejects.toThrow('CANCELLED_FIXTURE'); expect(waiting.rows.size).toBe(0);
+});
+
+// Unit regression via prepare/augment: an unchanged body with a corrected
+// title previously replayed the old visible title. Body edits, deletion and
+// unchanged memory distinguish invalidation from valid frozen recall.
+it.each(['title edit', 'body edit', 'deletion', 'unchanged'] as const)('validates persisted recall before recovery after %s', async (change) => {
+  const f = fixture(false, undefined, true);
+  (await prepare(f, 'original')).cancel();
+  const original = structuredClone(f.rows.get('original')!);
+  if (change === 'deletion') {
+    f.memory.read.mockRejectedValue(new Error('Memory deleted'));
+  } else {
+    f.memory.read.mockResolvedValue({
+      filename: 'unit.md',
+      frontmatter: { title: change === 'title edit' ? 'corrected title' : 'unit' },
+      body: change === 'body edit' ? 'corrected fixture fact' : 'frozen fact',
+    });
+  }
+  const recovered = await prepare(f, 'retry', 'original');
+  expect(JSON.parse(recovered.augment({})[HOST_TURN_CONTEXT]!.text).memories)
+    .toEqual(change === 'unchanged' ? original.recalled : []);
+  expect(f.rows.get('original')).toEqual(original);
+  recovered.cancel();
+});
+
+// Unit: the optional snapshot write can fail for a fresh authorized send.
+// Holding a stale binding or losing a recovery write must still reject.
+it('classifies a fresh snapshot IO failure without weakening scope or recovery checks', async () => {
+  const prepareOnce = async () => { throw Object.assign(new Error('fixture disk unavailable'), { code: 'EIO' }); };
+  const f = fixture(false, undefined, true);
+  (await prepare(f, 'source')).cancel();
+  const write = f.snapshots.prepareOnce.getMockImplementation()!;
+  f.snapshots.prepareOnce.mockImplementationOnce(prepareOnce);
+  await expect(f.controller.prepare(f.session, 'fresh', { identity: 'fresh', query: 'unit' },
+    { allowOptionalFailure: true })).rejects.toThrow('MEMORY_TURN_OPTIONAL_UNAVAILABLE');
+  f.snapshots.prepareOnce.mockImplementationOnce(prepareOnce);
+  await expect(f.controller.prepare(f.session, 'recover', { identity: 'recover', query: '', inheritFrom: 'source' },
+    { allowOptionalFailure: true, assertRecoveryCurrent() {} })).rejects.toThrow('fixture disk unavailable');
+  f.snapshots.prepareOnce.mockImplementationOnce(async () => {
+    f.assertCurrent.mockImplementationOnce(() => { throw Error('fixture owner changed'); });
+    return prepareOnce();
+  });
+  await expect(f.controller.prepare(f.session, 'stale', { identity: 'stale', query: 'unit' },
+    { allowOptionalFailure: true }))
+    .rejects.toThrow('fixture owner changed');
+  f.snapshots.prepareOnce.mockImplementation(write);
+  const retried = await prepare(f, 'fresh');
+  expect(JSON.parse(retried.augment({})[HOST_TURN_CONTEXT]!.text).memories).toHaveLength(1);
+  retried.cancel();
+});
+
+// Unit deadline: a stalled read cannot occupy the next ordinary turn or
+// publish an abandoned snapshot after the host has degraded the send.
+it('lets a new preparation finish after an optional IO deadline', async () => {
+  const f = fixture();
+  let finishRead!: (value: Awaited<ReturnType<typeof f.memory.search>>) => void;
+  f.memory.search.mockImplementationOnce(() => new Promise(resolve => { finishRead = resolve; }));
+  vi.useFakeTimers();
+  try {
+    const first = f.controller.prepare(f.session, 'timed-out', { identity: 'timed-out', query: 'unit' },
+      { allowOptionalFailure: true });
+    const rejected = expect(first).rejects.toThrow('MEMORY_TURN_OPTIONAL_UNAVAILABLE');
+    await vi.advanceTimersByTimeAsync(1500);
+    await rejected;
+    const next = await prepare(f, 'next');
+    finishRead([]);
+    expect(f.rows.has('timed-out')).toBe(false);
+    expect(JSON.parse(next.augment({})[HOST_TURN_CONTEXT]!.text).memories).toHaveLength(1);
+    next.cancel();
+  } finally {
+    vi.useRealTimers();
+  }
 });

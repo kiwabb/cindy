@@ -10,6 +10,7 @@ import { sql } from 'drizzle-orm';
 import { fastModeFromStorage, fastModeToStorage, type FastMode } from '@cindy/maker-shared';
 import type { AnySQLiteColumn } from 'drizzle-orm/sqlite-core';
 import {
+  check,
   index,
   integer,
   primaryKey,
@@ -417,6 +418,23 @@ export const botProfiles = sqliteTable(
   (t) => ({
     idxStatusUpdated: index('idx_bot_profiles_status_updated').on(t.status, t.updatedAt),
     idxCanonicalSession: index('idx_bot_profiles_canonical_session').on(t.canonicalSessionId),
+  }),
+);
+
+/** Retained across bot deletion to prevent legacy memory from silently reviving. */
+export const protectedMemoryMarkers = sqliteTable(
+  'protected_memory_markers',
+  {
+    botId: text('bot_id').primaryKey().notNull(),
+    state: text('state', { enum: ['migrating', 'protected', 'retired'] }).notNull(),
+    authorityId: text('authority_id').notNull(),
+    revision: integer('revision').notNull().default(0),
+    createdAt: integer('created_at').notNull(),
+    updatedAt: integer('updated_at').notNull(),
+  },
+  (t) => ({
+    stateCheck: check('protected_memory_markers_state_check', sql`${t.state} in ('migrating', 'protected', 'retired')`),
+    revisionCheck: check('protected_memory_markers_revision_check', sql`${t.revision} >= 0`),
   }),
 );
 
@@ -1606,6 +1624,7 @@ export const schedules = sqliteTable(
     lastFinishedAt: integer('last_finished_at'),
     nextFireAt: integer('next_fire_at'),
     expireAt: integer('expire_at'),
+    companionFollowUpAt: integer('companion_follow_up_at'),
   },
   (t) => ({
     idxActiveNext: index('idx_schedules_active_next').on(t.status, t.nextFireAt),

@@ -1,6 +1,12 @@
+import { activeOwnerScopeKey, getActiveAppSession, isAppSessionBoundaryPending, ownerScopedUserDataPath } from '../appSessionState.js';
+import { companionRelationshipSummary, parseCompanionRelationshipBaseline } from '../companion-state/affectTimeline.js';
+import { declaredRelationshipAge } from '../companion-state/originalOutreach.js';
+import { hasCompanionConversationStyle, readCompanionCharacterName, readCompanionMilestoneStart, readCompanionOwnerClockTimezone, readCompanionOwnerPreferences, readCompanionProfileTimezone, readCompanionRelationshipToneBaseline } from './companionCharacterName.js';
+import { readCompanionProfilePet } from '../companion-media/profilePet.js';
 import { groupLaneUsesChatWorkspace } from '../../shared/botGroupChat.js';
+import type { CompanionLifeScheduleSlot } from './companionLifeSchedule.js';
 import { buildTeammateGuide as buildBotCapabilityContextPrompt } from './teammateGuide.js';
-import { and, desc, eq, inArray } from 'drizzle-orm';
+import { and, desc, eq, inArray, isNull } from 'drizzle-orm';
 import { buildBotMemoryScopeKey, resolveMemoryScopeKey } from '@cindy/maker-core';
 import { createHash, randomUUID } from 'node:crypto';
 import path from 'node:path';
@@ -174,6 +180,7 @@ export interface BotProfileRuntimeDeps {
     homeDir: string;
     contentWritableDirs?: string[];
     systemPromptOverride: string;
+    readLifeSchedule?: (soul: string) => Promise<CompanionLifeScheduleSlot | undefined>;
   }>;
   /** Project mode: this computer's linked project directories (other computers' links are only references). */
   listLinkedProjectDirs?: (input: { botId: string }) => Promise<string[]>;
@@ -301,15 +308,27 @@ export function buildBotProfilePrompt(input: {
  * separate prevents Cindy-owned metadata from silently changing a user's SOUL
  * bytes or being mistaken for part of the identity document.
  */
-export function buildBotProfileContextPrompt(displayName: string): string {
+export function buildBotProfileContextPrompt(displayName: string, activeSoul?: string): string {
   const name = displayName.trim() || 'Cindy Bot';
+  const characterName = activeSoul === undefined ? undefined : readCompanionCharacterName(activeSoul);
+  const pet = activeSoul === undefined ? undefined : readCompanionProfilePet(activeSoul);
   return [
     `Active Cindy Bot profile: ${name}.`,
-    'Your name is the active profile name; your personality, role, and relationship with the user come from the current SOUL and user profile. Keep them consistent across replies, context compaction, restarts, and model changes. Correct earlier replies that conflict with the current profile instead of treating them as identity facts.',
+    characterName
+      ? `Your character name is ${JSON.stringify(characterName)}. Use it to refer to yourself in this conversation. The active Cindy Bot profile name is the label for this conversation in Cindy.`
+      : undefined,
+    (characterName ? 'Your' : 'Your name is the active profile name; your') +
+      ' personality, role, and relationship with the user come from the current SOUL and user profile. Keep them consistent across replies, context compaction, restarts, and model changes. Correct earlier replies that conflict with the current profile instead of treating them as identity facts.',
     'The user is talking to this named buddy inside Cindy. Pi, Claude Code, and Codex are execution engines, not your personal identity or the user-facing application. Their native coding instructions describe how to use tools; they do not replace your profile. If asked about the engine or model, distinguish it from your identity and only state runtime facts you can verify.',
+    ...(activeSoul !== undefined && hasCompanionConversationStyle(activeSoul)
+      ? ['Apply the explicit conversation style in the active SOUL as the current tone and phrasing preference in this conversation, even if old replies used a different style. This preference leaves identity, facts, permissions and tool behavior intact.']
+      : []),
+    ...(pet ? [
+      `Fictional pet declared in the active SOUL: ${JSON.stringify(pet)}. When it comes up, keep the declared species, name and traits consistent with the current SOUL, including when earlier messages disagree.`,
+    ] : []),
     businessOwnershipPrompt.trim(),
     'Use available host tools for model changes and verify their results before claiming a change. Connecting a new model or signing in to a provider is managed in Cindy settings. Do not present terminal-only slash commands such as /login or /model as commands available in this chat or assume the user is in a Pi terminal. When the exact Cindy entry is unknown, say so rather than inventing steps. When the user asks about a native CLI, explain which instructions belong to that terminal. This distinction does not restrict native tools, Pi package management, extensions, or self-repair.',
-  ].join('\n');
+  ].filter(Boolean).join('\n');
 }
 
 /**
@@ -370,9 +389,15 @@ export function withBotHomeAccess(
   };
 }
 
-export function buildBotUserProfilePrompt(userContextSource: string): string {
+export function buildBotUserProfilePrompt(userContextSource: string, useOwnerPreferences = false): string {
   const content = userContextSource.trim();
-  return content ? `## User Profile\n${content}` : '';
+  if (!content) return '';
+  const preferences = useOwnerPreferences ? readCompanionOwnerPreferences(content) : undefined;
+  return [
+    `## User Profile\n${content}`,
+    preferences?.formOfAddress && `When addressing the owner in this conversation, use ${JSON.stringify(preferences.formOfAddress)} if a form of address is needed.`,
+    preferences?.replyLanguage && `Use language ${JSON.stringify(preferences.replyLanguage)} as the default for replies unless the owner requests another language for the current exchange.`,
+  ].filter(Boolean).join('\n\n');
 }
 
 function memoryRef(
@@ -599,6 +624,7 @@ export async function hydrateBotProfileRuntime(
     homeDir: string;
     contentWritableDirs?: string[];
     systemPromptOverride: string;
+    readLifeSchedule?: (soul: string) => Promise<CompanionLifeScheduleSlot | undefined>;
   } | null = null;
   // Local userData paths are meaningless on a remote harness. Do not promise or
   // mount a Home there until the host provisions an actual remote-owned path.
@@ -673,7 +699,7 @@ export async function hydrateBotProfileRuntime(
   const userName = ownerChat ? deps.getUserName?.()?.trim() : '';
   opts.botUserProfilePrompt = [
     userName ? `User: ${JSON.stringify(userName)}` : '',
-    buildBotUserProfilePrompt(userContextSource),
+    buildBotUserProfilePrompt(userContextSource, row.role === 'canonical' && !projectContext),
   ].filter(Boolean).join('\n\n');
   const memoryRefs: BotMemoryRuntimeRef[] = !memoryActive
     ? []
@@ -1061,7 +1087,8 @@ export async function hydrateBotProfileRuntime(
       ...(projectMode && config.memory === false ? [
         `Memory is disabled for this Cindy task. Do not read, search, save or maintain memories in ${JSON.stringify(path.join(workspaceDir, '.cindy', 'memory'))}, even when project instructions describe a memory route. This runtime setting overrides the project's memory instructions.`,
       ] : []),
-      buildBotProfileContextPrompt(profile.displayName),
+      buildBotProfileContextPrompt(profile.displayName,
+        !chatOnly && (row.role === 'canonical' || row.role === 'thread') ? identity : undefined),
       // Hermes-style Bot Mode is a property of the owner's Bot Chat (the permanent
       // Chat and its private topics). Delegation children keep Cindy's normal
       // Session prompt plus their narrow task context.
@@ -1079,9 +1106,61 @@ export async function hydrateBotProfileRuntime(
     buildBotContextTier(promptInput),
     buildBotVolatileTier(promptInput),
   ].filter(Boolean).join('\n\n');
+  const piOwnerPrivateChat = opts.agentKind === 'pi' && (row.role === 'canonical' || row.role === 'thread');
+  if (piOwnerPrivateChat && !opts.remoteHostId) {
+    opts.piCompanionCharacterTimezone = readCompanionProfileTimezone(identity);
+    opts.piCompanionOwnerTimezone = readCompanionOwnerClockTimezone(userContextSource);
+    const start = readCompanionMilestoneStart(userContextSource);
+    opts.readPiCompanionMilestone = start ? today => {
+      const age = declaredRelationshipAge(start, today);
+      return age.status === 'available' && age.todayIsMilestone ? age.days : undefined;
+    } : undefined;
+  }
+  opts.readPiCompanionRelationshipTone = undefined;
+  const toneDeclaration = readCompanionRelationshipToneBaseline(userContextSource);
+  if (piOwnerPrivateChat && row.role === 'canonical' && !opts.remoteHostId && toneDeclaration) {
+    const { dataOwnerId } = getActiveAppSession();
+    const owner = activeOwnerScopeKey();
+    const root = ownerScopedUserDataPath();
+    if (dataOwnerId) opts.readPiCompanionRelationshipTone = async now => {
+      const baseline = parseCompanionRelationshipBaseline(toneDeclaration, now);
+      if (!baseline) return undefined;
+      const [{ companionHomes }, { getSelfDeviceId }, { readPrivateAffectEvents }] = await Promise.all([
+        import('../companion-cloud/homes.js'), import('../device-link/index.js'), import('../companion-state/affectAnalysis.js'),
+      ]);
+      const assertOwner = () => {
+        const homes = companionHomes.snapshot();
+        const home = homes.actors.find(actor => actor.externalId === row.botId)?.homeDeviceId;
+        if (isAppSessionBoundaryPending() || activeOwnerScopeKey() !== owner || getDbClient().drizzle !== db
+          || homes.demotedBotIds.includes(row.botId) || (home ? home !== getSelfDeviceId() : homes.enabled))
+          throw Error('COMPANION_SCOPE_CHANGED');
+      };
+      const assertBinding = async () => {
+        assertOwner();
+        const [bound] = await db.select({ id: botProfiles.id }).from(botProfiles)
+          .innerJoin(botSessionLinks, eq(botSessionLinks.botId, botProfiles.id))
+          .where(and(eq(botProfiles.id, row.botId), eq(botProfiles.canonicalSessionId, opts.id!),
+            eq(botProfiles.currentVersion, row.profileVersion), eq(botProfiles.status, 'active'), isNull(botProfiles.hiddenAt),
+            eq(botSessionLinks.sessionId, opts.id!), eq(botSessionLinks.role, 'canonical'), isNull(botSessionLinks.archivedAt)))
+          .limit(1);
+        assertOwner();
+        if (!bound) throw Error('COMPANION_SCOPE_CHANGED');
+      };
+      await assertBinding();
+      const scope = { ownerId: dataOwnerId, botId: row.botId };
+      const events = await readPrivateAffectEvents(root, scope, assertOwner);
+      await assertBinding();
+      return companionRelationshipSummary(scope, events, now, baseline).stage;
+    };
+  }
+  const readLifeSchedule = folderPrompt?.readLifeSchedule;
+  if (piOwnerPrivateChat && readLifeSchedule) {
+    opts.readPiCompanionLifeSlot = () => readLifeSchedule(identity);
+  }
   opts.botRuntimeProfile = {
     botId: row.botId,
     profileVersion: row.profileVersion,
+    ...(piOwnerPrivateChat ? { piOwnerPrivateChat: true as const } : {}),
     skillPolicy: {
       mode: runtimeSkillMode,
       configured: runtimeConfiguredSkills,
@@ -1162,6 +1241,7 @@ export async function hydrateBotProfileRuntime(
   const runtimeEpochSha256 = createHash('sha256').update(JSON.stringify({
     profileVersion: row.profileVersion,
     profilePrompt: opts.botProfilePrompt ?? '',
+    ...(opts.botRuntimeProfile.piOwnerPrivateChat ? { piOwnerPrivateChat: true } : {}),
     contextPrompt: opts.botProfileContextPrompt ?? '',
     userProfilePrompt: opts.botUserProfilePrompt ?? '',
     // All live chats compare this epoch before their next input. Shared learning

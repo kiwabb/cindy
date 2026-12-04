@@ -7,6 +7,7 @@ import { rawAll } from './opHandlers/rawAll.js';
 import { rawGet } from './opHandlers/rawGet.js';
 import { run } from './opHandlers/run.js';
 import { tx } from './opHandlers/tx.js';
+import { runProtectedMemoryRpc } from './opHandlers/protectedMemoryRpc.js';
 
 export async function dispatch(
   op: string,
@@ -26,8 +27,11 @@ export async function dispatch(
       return rawGet(db, args);
     case 'run':
       return run(db, args);
-    case 'tx':
+    case 'tx': {
+      const request = args as {name?:unknown;args?:unknown} | null;
+      if (request?.name === 'protectedMemory.execute') return runProtectedMemoryRpc(db,request.args);
       return tx(db, args);
+    }
     case 'closeDb':
       return closeDb(db);
     default:

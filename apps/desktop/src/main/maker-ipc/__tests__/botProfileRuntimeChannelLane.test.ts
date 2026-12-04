@@ -16,7 +16,7 @@ import { MemoryStorage, memoryScopeDirName, resolveMemoryScopeKey } from '@cindy
 import type { MakerSessionCreateOpts } from '../sessionRequest';
 import { BOT_IM_CHANNELS_VENDOR_KEY, type BotImChannel } from '../../../shared/botImConnection';
 
-const SOUL = '我是小满，主人的老搭档。\n\n说话简短直接，群里少说话。\n';
+const SOUL = '我是小满，主人的老搭档。\n\n说话简短直接，群里少说话。\n时区：Asia/Shanghai\n';
 
 function seed(
   role: string,
@@ -33,6 +33,46 @@ function seed(
 function prompt(opts: MakerSessionCreateOpts): string {
   return [opts.botProfilePrompt, opts.botProfileContextPrompt].join('\n');
 }
+
+describe('Pi companion identity is selected by the persisted Bot lane', () => {
+  it.each([
+    ['pi', 'canonical', true],
+    ['pi', 'thread', true],
+    ['pi', 'delegation', false],
+    ['pi', 'routine', false],
+    ['pi', 'channel', false],
+    ['pi', 'group', false],
+    ['pi', null, false],
+    ['codex', 'canonical', false],
+    ['claude-code', 'canonical', false],
+  ] as const)('selects %s %s only for a Pi owner chat', async (agentKind, role, enabled) => {
+    if (role) seed(role, null, { memory: false, mcpMode: 'inherit', toolsetMode: 'inherit',
+      userContextSource: '时区：America/Los_Angeles\n对话时钟：开启' });
+    else state.rows = [[]];
+    const opts = { id: 'same-title-and-workspace', agentKind, workingDir: '/bots/bot/workspace', model: 'm' } as MakerSessionCreateOpts;
+    const readLifeSchedule = vi.fn(async (_soul: string) => undefined);
+    await hydrateBotProfileRuntime(opts, {
+      readProfileFolder: async () => ({ homeDir: '/bots/bot', systemPromptOverride: '', readLifeSchedule }),
+    }, { persistSnapshot: false });
+    expect(opts.botRuntimeProfile?.piOwnerPrivateChat === true).toBe(enabled);
+    expect(typeof opts.readPiCompanionLifeSlot === 'function').toBe(enabled);
+    expect(opts.piCompanionCharacterTimezone).toBe(enabled ? 'Asia/Shanghai' : undefined);
+    expect(opts.piCompanionOwnerTimezone).toBe(enabled ? 'America/Los_Angeles' : undefined);
+    expect(readLifeSchedule).not.toHaveBeenCalled();
+    if (enabled) {
+      await opts.readPiCompanionLifeSlot?.();
+      expect(readLifeSchedule).toHaveBeenCalledWith(SOUL.trim());
+    }
+  });
+  it('requires an explicit, unambiguous clock opt-in separate from the timezone', async () => {
+    const opts = { id: 'clock', agentKind: 'pi', workingDir: '/bots/bot/workspace', model: 'm' } as MakerSessionCreateOpts;
+    for (const sharing of ['', '\n对话时钟：关闭', '\n对话时钟：开启\nShare local clock: off']) {
+      seed('canonical', null, { memory: false, userContextSource: '时区：America/Los_Angeles' + sharing });
+      await hydrateBotProfileRuntime(opts, {}, { persistSnapshot: false });
+      expect(opts.piCompanionOwnerTimezone).toBeUndefined();
+    }
+  });
+});
 
 describe('IM channel lanes hydrate the full Bot profile', () => {
   // Unit: an owner's group project differs from the teammate workspace. Verify the

@@ -1,3 +1,5 @@
+import type { CompanionPlanningReceiptStatus } from '../../../shared/companionPlanningReceipt';
+import { CompanionPlanningReceiptLabel } from './CompanionPlanningReceiptLabel';
 import { FileTypeIcon } from '@/components/ui/file-type-icon';
 /**
  * ToolCallCard
@@ -64,6 +66,7 @@ interface ToolCallCardProps {
   summary: string;
   /** tool_result content (string or structured) — undefined if result hasn't arrived yet */
   toolResult?: string;
+  planningReceipt?: CompanionPlanningReceiptStatus;
 }
 
 /**
@@ -96,7 +99,7 @@ export function getToolSummary(toolName: string, input: unknown): string {
   return `${toolName}()`;
 }
 
-export function ToolCallCard({ toolName, toolInput, summary, toolResult }: ToolCallCardProps) {
+export function ToolCallCard({ toolName, toolInput, summary, toolResult, planningReceipt }: ToolCallCardProps) {
   const { t } = useTranslation();
   const [expanded, setExpanded] = useState(false);
   const compactedToolResult = parseToolResultCompactionMarker(toolResult);
@@ -167,6 +170,8 @@ export function ToolCallCard({ toolName, toolInput, summary, toolResult }: ToolC
             {summary}
           </span>
         </button>
+
+        <CompanionPlanningReceiptLabel status={planningReceipt} />
 
         {/* Expanded content */}
         <Collapse open={expanded}>

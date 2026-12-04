@@ -1,3 +1,4 @@
+import { CompanionPlanningReceiptLabel } from './CompanionPlanningReceiptLabel';
 import { readFailedImageDelivery, readToolProcessMedia, readToolProcessText } from '@cindy/maker-shared/tool-process-media';
 import { isSharedTaskPeer } from '@cindy/device-link';
 import { Button } from '@/components/ui/button';
@@ -1174,6 +1175,7 @@ export function AgentActionRow({
           {isInlineExpand && expanded ? <ChevronDown size={13} /> : <ChevronRight size={13} />}
         </span>
       </button>
+      <CompanionPlanningReceiptLabel status={message.companionPlanningReceipt} />
       {rawCommand && !expanded && (
         <div
           data-agent-action-raw-command="true"

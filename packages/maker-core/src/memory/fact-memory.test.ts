@@ -100,6 +100,18 @@ describe('opt-in fact memory, fixture analysis only', () => {
     expect(analyze).toHaveBeenCalledTimes(1);
   });
 
+  it('does not recreate a deleted derived summary after later facts or restart', async () => {
+    await added();
+    const summary = await store.read('digest_fact_summary.md');
+    await store.delete(summary.filename, summary.frontmatter.updatedAt);
+    queue.dispose(); await bind();
+    complete(laterSource()); await queue.drain();
+    const records = await store.list();
+    expect(queue.inspect().at(-1)?.status).toBe('done');
+    expect(records.filter(record => record.frontmatter.type === 'user')).toHaveLength(2);
+    expect(records.some(record => record.filename === summary.filename)).toBe(false);
+  });
+
   it('applies UPDATE/DELETE with original message provenance and scrubs completed queue payloads', async () => {
     const first = await added();
     const { name: _, ...update } = add;

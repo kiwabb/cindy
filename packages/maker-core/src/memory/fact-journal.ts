@@ -8,12 +8,22 @@ export class FactJournal {
   constructor(private readonly db: Database.Database) {
     db.exec(`CREATE TABLE IF NOT EXISTS memory_fact_derivations (
       filename TEXT NOT NULL, content_hash TEXT NOT NULL, sources TEXT NOT NULL, invalidated INTEGER NOT NULL DEFAULT 0, PRIMARY KEY(filename, content_hash))`);
+    db.exec(`CREATE TABLE IF NOT EXISTS memory_fact_suppressed_derivations (
+      filename TEXT PRIMARY KEY)`);
   }
   static contentHash(record: Pick<MemoryRecord, 'body' | 'frontmatter'>): string {
     return createHash('sha256').update(JSON.stringify([record.frontmatter.title, record.frontmatter.description, record.body.trim()])).digest('hex');
   }
   rememberDerived(filename: string, contentHash: string, sources: Array<{ filename: string; updatedAt: string }>): void {
     this.db.prepare('INSERT OR REPLACE INTO memory_fact_derivations VALUES (?, ?, ?, 0)').run(filename, contentHash, JSON.stringify(sources));
+  }
+  suppressIfDerived(record: MemoryRecord): void {
+    this.db.prepare(`INSERT OR IGNORE INTO memory_fact_suppressed_derivations(filename)
+      SELECT filename FROM memory_fact_derivations WHERE filename=? AND content_hash=?`)
+      .run(record.filename, FactJournal.contentHash(record));
+  }
+  isDerivationSuppressed(filename: string): boolean {
+    return !!this.db.prepare('SELECT 1 FROM memory_fact_suppressed_derivations WHERE filename=?').get(filename);
   }
   derivations(): Array<{ filename: string; content_hash: string; sources: string; invalidated: number }> {
     return this.db.prepare('SELECT * FROM memory_fact_derivations').all() as Array<{ filename: string; content_hash: string; sources: string; invalidated: number }>;

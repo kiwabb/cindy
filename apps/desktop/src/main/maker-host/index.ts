@@ -1,6 +1,7 @@
 import { applyProjectDirectoriesForTurn } from '../projectDirectoryRuntime.js';
 import { createOneShotUsageRecorder } from '../usage/auxiliaryUsage.js';
 import { attachmentPreservation, attachmentStorageRoots } from './oversized-attachment-recovery.js';
+import { createCompanionLifeScheduleReader } from '../maker-ipc/companionLifeSchedule.js';
 import { createCodexLocalModelSink } from './codexLocalModelSink.js';
 import { createCodexSpawnConfig, createCodexRoutingSignature } from './codexSpawnConfigCore.js';
 import { refreshCodexGatewayRuntime } from './codexGatewayRefresh.js';
@@ -149,12 +150,14 @@ import {
   getOrcaWorkerReportQueue,
   getSessionActiveInputClientIds,
   getSessionInputProvenance,
+  confirmTaskAction,
   isActiveInputOwnerAuthored,
   isActiveInputAccountScoped,
   isSessionInTurn,
   wireSessionToIpc,
   releaseSessionBindingsForOwnerBoundary,
 } from '../maker-ipc/register.js';
+import { captureCompanionOwnerTurn } from '../companion-state/nativeTurns.js';
 import { MAKER_PUSH } from '../maker-ipc/channels.js';
 import { readProviderGroupBinding } from '../provider-group/bindings.desktop.js';
 import { createSubscriptionFastPolicy } from './subscription-fast-policy.js';
@@ -929,6 +932,24 @@ export async function listBotRuntimeMcpServers({ agentKind, remoteHostId }: { ag
 function createDesktopBotCapabilityService() {
   return createBotCapabilityService({
     getMaker, getPluginRegistry, isBotToolsetAvailable,
+    confirmOwnerPreferences: async (sessionId, preferences) => {
+      const maker = getMaker();
+      const session = maker.getSession(sessionId);
+      const generation = session?.getTurnControlSnapshot().turnGeneration;
+      if (!session || session.remoteHostId || session.agentDeviceId || generation == null) return;
+      const turn = captureCompanionOwnerTurn(session, generation);
+      if (!turn || !isActiveInputOwnerAuthored(sessionId)) return;
+      const assertCurrent = () => {
+        turn.assertCurrent();
+        if (getMaker() !== maker || maker.getSession(sessionId) !== session ||
+            session.getStatus() !== 'active' || session.getTurnControlSnapshot().turnGeneration !== generation ||
+            !isActiveInputOwnerAuthored(sessionId)) throw Error('Companion owner turn changed');
+      };
+      assertCurrent();
+      if (!await confirmTaskAction(sessionId, 'update_teammate_profile', { ownerPreferences: preferences })) return;
+      assertCurrent();
+      return assertCurrent;
+    },
     listMcpServers: (input) => listBotRuntimeMcpServers({ ...input, agentKind: requireBuiltinAgentKind(input.agentKind, 'teammate tools') }),
     markOfficialSkills: markCindyOfficialSkills,
     readConversationConnections: async (botId) => {
@@ -2480,12 +2501,19 @@ export function getMaker(): Maker {
       // 伙伴的家在哪(本机 userData),外加用户维护的 prompt overlay。身份与用户画像不走
       // 这里 —— 它们已经由对账收进冻结快照,运行时认快照。
       readProfileFolder: async ({ botId }) => {
+        const owner = activeOwnerScopeKey();
         const ownerRoot = ownerScopedUserDataPath();
+        const homeDir = botProfileDir(ownerRoot, botId);
         const legacyUserDataDir = app.getPath('userData');
         await migrateLegacyBotProfileFolder(ownerRoot, legacyUserDataDir, botId);
         const folder = await readBotProfileFolder(ownerRoot, botId);
         return {
-          homeDir: botProfileDir(ownerRoot, botId),
+          homeDir,
+          readLifeSchedule: createCompanionLifeScheduleReader({
+            ownerRoot,
+            botHome: homeDir,
+            isCurrent: () => !isAppSessionBoundaryPending() && activeOwnerScopeKey() === owner,
+          }),
           contentWritableDirs: await ensureBotContentDirs(ownerRoot, botId, legacyUserDataDir),
           systemPromptOverride: folder.systemPromptOverride,
         };

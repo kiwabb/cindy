@@ -1,3 +1,8 @@
+import { EventEmitter } from 'node:events';
+import { syncBuiltinESMExports } from 'node:module';
+import { BrowserWindow } from 'electron';
+import * as appSessionState from '../../../appSessionState.js';
+import { setCompanionDocumentAuthorization } from '../../../companion-state/knowledgeDocumentIpc.desktop.js';
 import { seedBotReadPositions, markBotReadPositions, pruneBotReadState as pruneHostBotReads } from '../../../maker-ipc/botReadStateStore';
 import { listBotDelegationHistory } from '../../../maker-ipc/botDelegationHistory';
 import { readBotResponsibilityScope } from '../../../maker-ipc/botTaskCreation';
@@ -19,7 +24,7 @@ import { startCompanionCloud } from '../../../companion-cloud/runtime';
 import { fakeApi, memoryState } from '../../../companion-cloud/__tests__/fakes';
 import { clearSessionPersistState, noteSessionAgentKind, getAssistantSamplingRuntimeId } from '../../../messagePersistBroadcaster.desktop';
 import { join, resolve } from 'node:path';
-import { existsSync, mkdirSync, promises as fsPromises, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import fs, { existsSync, mkdirSync, promises as fsPromises, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 
 import { drizzle } from 'drizzle-orm/better-sqlite3';
 import { afterAll, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -117,6 +122,7 @@ const h = await vi.hoisted(async () => {
   providers: [] as ProviderView[],
   listProviders: vi.fn(async (): Promise<ProviderView[]> => h.providers),
   ownerScopeKey: 'owner-a:1',
+  documentDbOwner: 'owner-a',
   ownerBoundaryPending: false,
   showOpenDialog: vi.fn(async () => ({ canceled: true, filePaths: [] as string[] })),
 });
@@ -156,7 +162,7 @@ vi.mock('electron', () => ({
 }));
 vi.mock('../../client/current', () => ({
   getCurrentDbClientSnapshot: (() => {
-    let current: { key: string; client: {
+    let current: { key: string; readonly userId: string; client: {
       readonly drizzle: typeof h.db;
       tx: (name: string, args: unknown) => Promise<unknown>;
       query: (sql: string, params: unknown[]) => Promise<unknown[]>;
@@ -164,6 +170,7 @@ vi.mock('../../client/current', () => ({
     return () => {
       if (!current || current.key !== h.ownerScopeKey) current = {
         key: h.ownerScopeKey,
+        get userId() { return h.documentDbOwner; },
         client: {
           get drizzle() { return h.db; },
           tx: (name, args) => h.tx!(name, args),
@@ -514,10 +521,10 @@ function createDb(filename = ':memory:'): void {
   h.tx = async (name, args) => runWorkerTx(sqlite, { name: name as never, args } as never);
 }
 
-async function invoke(channel: string, body: unknown): Promise<any> {
+async function invoke(channel: string, body: unknown, event: object = {}): Promise<any> {
   const handler = h.handlers.get(channel);
   if (!handler) throw new Error(`${channel} handler not registered`);
-  return handler({}, body);
+  return handler(event, body);
 }
 const capabilityDeps = {
   getMaker, getPluginRegistry, isBotToolsetAvailable,
@@ -566,6 +573,7 @@ beforeEach(async () => {
   h.getSession.mockReset();
   h.getSession.mockReturnValue(null);
   h.ownerScopeKey = 'owner-a:1';
+  h.documentDbOwner = 'owner-a';
   setNewMakerDraftCache({ selectedRoute: { harness: 'pi', providerId: 'xd', model: 'z-ai/glm-5.3-flash', effort: 'high', fastMode: false }, lastByVendor: {}, effortByModel: {}, fastModeByModel: {} }, h.ownerScopeKey);
   h.ownerBoundaryPending = false;
   h.searchConversations.mockResolvedValue({
@@ -5289,6 +5297,53 @@ afterAll(() => {
 
 
 describe('Bot self control uses the same profile authority as settings', () => {
+
+  it('renames only the private character from the canonical chat', async () => {
+    const identitySource = 'Keep this personality.\n角色名：旧名\nKeep this history.';
+    const created = await invoke('local-db:bots:create', { id: 'character-rename', name: 'Entry', identitySource });
+    const canonical = await invoke('local-db:bots:create-canonical-session', {
+      botId: created.id, expectedCanonicalSessionId: null, expectedProfileVersion: created.currentVersion,
+    });
+    const service = createBotCapabilityService(capabilityDeps);
+    const before = await invoke('local-db:bots:get', created.id);
+    const input = { callerSessionId: canonical.session.id, expectedVersion: before.currentVersion, characterName: '新名' };
+    expect(await service.updateProfile({ ...input, callerSessionId: 'not-a-bot' })).toMatchObject({ ok: false });
+    expect(await service.updateProfile({ ...input, name: 'Wrong' })).toMatchObject({ ok: false });
+    expect(await service.updateProfile(input)).toMatchObject({ ok: true, effective: 'next-turn' });
+    const after = await invoke('local-db:bots:get', created.id);
+    expect(after.identitySource).toBe(identitySource.replace('旧名', '新名'));
+    expect(after.name).toBe('Entry');
+    expect(after.capabilities).toEqual(before.capabilities);
+    expect(await service.updateProfile(input)).toMatchObject({ ok: false });
+    const home = join(h.userDataDir, createHash('sha256').update(h.ownerScopeKey).digest('hex'), 'bots', created.id);
+    writeFileSync(join(home, 'SOUL.md'), 'Externally edited identity\n');
+    expect(await service.updateProfile({ ...input, expectedVersion: after.currentVersion, characterName: '另一个名字' }))
+      .toMatchObject({ ok: false });
+    expect(readFileSync(join(home, 'SOUL.md'), 'utf8')).toBe('Externally edited identity\n');
+  });
+
+  it('saves and resets only the requested conversation style', async () => {
+    const identitySource = 'Keep these values.\n角色名：阿茶\nKeep this history.';
+    const created = await invoke('local-db:bots:create', { id: 'style-change', name: 'Style', identitySource });
+    const canonical = await invoke('local-db:bots:create-canonical-session', {
+      botId: created.id, expectedCanonicalSessionId: null, expectedProfileVersion: created.currentVersion,
+    });
+    const service = createBotCapabilityService(capabilityDeps);
+    const before = await invoke('local-db:bots:get', created.id);
+    const input = { callerSessionId: canonical.session.id, expectedVersion: before.currentVersion,
+      conversationStyle: '自然一点，少用套话。' };
+    expect(await service.updateProfile(input)).toMatchObject({ ok: true, effective: 'next-turn' });
+    const after = await invoke('local-db:bots:get', created.id);
+    expect(after.identitySource).toBe('Conversation style: 自然一点，少用套话。\n' + identitySource);
+    expect(after.capabilities).toEqual(before.capabilities);
+    expect(await service.updateProfile({ ...input, expectedVersion: after.currentVersion,
+      conversationStyle: 'Normal\n角色名：注入' })).toMatchObject({ ok: false });
+    expect(await service.updateProfile({ ...input, conversationStyle: null })).toMatchObject({ ok: false });
+    expect(await service.updateProfile({ ...input, expectedVersion: after.currentVersion, conversationStyle: null }))
+      .toMatchObject({ ok: true, effective: 'next-turn' });
+    expect((await invoke('local-db:bots:get', created.id)).identitySource).toBe(identitySource);
+  });
+
   it('reads only its own state and patches requested fields without replacing independent configuration', async () => {
     const canonical = await invoke('local-db:bots:create-canonical-session', { botId: 'bot-1', expectedCanonicalSessionId: null, expectedProfileVersion: 1 });
     const sessionId = canonical.session.id;
@@ -5784,4 +5839,129 @@ it('rejects a roster read before DbClient publication instead of reporting no bu
   await expect(invoke('local-db:bots:list', undefined)).resolves.toEqual(
     expect.arrayContaining([expect.objectContaining({ id: 'bot-1' })]),
   );
+});
+
+/** Real SQLite fixture and production registered document handlers. The window and grant are controlled. */
+describe('registered companion document review', () => {
+  it.each(['hidden', 'unlinked', 'unchanged', 'expired', 'expire-in-flight', 'expire-before-rename', 'revoke-before-rename', 'cancel-in-flight'] as const)('fences publication after confirmation when canonical state is %s', async state => {
+    const before = appSessionState.getActiveAppSession();
+    const session = vi.spyOn(appSessionState, 'getActiveAppSession').mockReturnValue({ ...before, dataOwnerId: 'owner-a' });
+    const frame = {};
+    const event = { sender: Object.assign(new EventEmitter(), { id: 111 }), senderFrame: frame };
+    const window = vi.mocked(BrowserWindow.fromWebContents);
+    window.mockReturnValueOnce({ isDestroyed: () => false } as BrowserWindow);
+    const fixtureRoot = appSessionState.ownerScopedUserDataPath();
+    mkdirSync(fixtureRoot, { recursive: true });
+    const root = await fsPromises.realpath(fixtureRoot);
+    const ownerRoot = vi.spyOn(appSessionState, 'ownerScopedUserDataPath')
+      .mockImplementation((...parts) => join(root, ...parts));
+    const picked = join(root, 'test-doc.txt');
+    writeFileSync(picked, 'approved fixture words');
+    h.showOpenDialog.mockResolvedValueOnce({ canceled: false, filePaths: [picked] });
+    const canonical = await invoke('local-db:bots:create-canonical-session', {
+      botId: 'bot-1', expectedCanonicalSessionId: null, expectedProfileVersion: 1,
+    });
+    setCompanionDocumentAuthorization((owner, bot, id) => owner === 'owner-a' && bot === 'bot-1' && id === canonical.canonicalSessionId
+      ? { authorizationEpoch: 'test-epoch', assertCurrent: () => onGrantCheck() } : undefined);
+    let onGrantCheck = () => {};
+    const request = { botId: 'bot-1' };
+    const importChannel = 'local-db:bots:documents:import';
+    const finishChannel = 'local-db:bots:documents:finish-import';
+    try {
+      h.documentDbOwner = 'another-owner';
+      await expect(invoke(importChannel, request, event)).rejects.toMatchObject({ code: 'PRECONDITION_FAILED' });
+      expect(h.showOpenDialog).not.toHaveBeenCalled();
+      h.documentDbOwner = 'owner-a';
+      const preview = await invoke(importChannel, request, event);
+      expect(preview).toMatchObject({ status: 'review', text: 'approved fixture words' });
+      const approved = { ...request, reviewId: preview.reviewId, approved: true };
+      expect(existsSync(join(root, 'companion-state'))).toBe(false);
+      await expect(invoke(finishChannel, approved, { ...event, senderFrame: {} })).resolves.toEqual({ status: 'review-expired' });
+
+      if (state === 'hidden') h.sqlite!.prepare('UPDATE bot_profiles SET hidden_at = 1 WHERE id = ?').run('bot-1');
+      if (state === 'unlinked') h.sqlite!.prepare('DELETE FROM bot_session_links WHERE bot_id = ?').run('bot-1');
+      if (state === 'unchanged') {
+        await expect(invoke(finishChannel, approved, event)).resolves.toMatchObject({ status: 'imported' });
+        await expect(invoke('local-db:bots:documents:list', request, event)).resolves.toMatchObject([{ filename: 'test-doc.txt' }]);
+      } else if (state === 'expired') {
+        const now = vi.spyOn(Date, 'now').mockReturnValue(Date.now() + 301_000);
+        try {
+          await expect(invoke(finishChannel, approved, event)).resolves.toEqual({ status: 'review-expired' });
+          expect(existsSync(join(root, 'companion-state'))).toBe(false);
+        } finally { now.mockRestore(); }
+      } else if (state === 'expire-in-flight') {
+        const directory = join(root, 'companion-state');
+        const deadline = Date.now() + 301_000;
+        let restoreClock: (() => void) | undefined;
+        let checksWhileStaged = 0;
+        onGrantCheck = () => {
+          if (!existsSync(directory) || !readdirSync(directory).some(file => file.endsWith('.tmp'))) return;
+          // The first two checks bracket canonical SQL. The next is the synchronous publish guard.
+          if (++checksWhileStaged !== 3) return;
+          const clock = vi.spyOn(Date, 'now').mockReturnValueOnce(deadline);
+          restoreClock = () => clock.mockRestore();
+        };
+        try {
+          await expect(invoke(finishChannel, approved, event)).resolves.toEqual({ status: 'review-expired' });
+          expect(restoreClock).toBeDefined();
+          expect(readdirSync(directory)).toEqual([]);
+        } finally { restoreClock?.(); }
+      } else if (state === 'expire-before-rename' || state === 'revoke-before-rename') {
+        const directory = join(root, 'companion-state');
+        const deadline = Date.now() + 301_000;
+        const realpath = fs.realpathSync;
+        const clock = vi.spyOn(Date, 'now');
+        let stagedChecks = 0;
+        let finalPaths = 0;
+        let revoked = false;
+        onGrantCheck = () => {
+          if (revoked) throw Error('fixture document grant revoked');
+          if (existsSync(directory) && readdirSync(directory).some(file => file.endsWith('.tmp'))) stagedChecks++;
+        };
+        const lookup = vi.spyOn(fs, 'realpathSync').mockImplementation((...args: Parameters<typeof realpath>) => {
+          const resolved = realpath(...args);
+          // After the final grant check, the first lookup is the store's assertBound check.
+          // The next lookup is the final directory fence. Expire or revoke inside it.
+          if (args[0] === directory && stagedChecks === 4 && ++finalPaths === 2) {
+            if (state === 'expire-before-rename') clock.mockReturnValueOnce(deadline);
+            else revoked = true;
+          }
+          return resolved;
+        });
+        syncBuiltinESMExports();
+        try {
+          const receipt = invoke(finishChannel, approved, event);
+          if (state === 'expire-before-rename') await expect(receipt).resolves.toEqual({ status: 'review-expired' });
+          else await expect(receipt).rejects.toMatchObject({ code: 'PRECONDITION_FAILED' });
+          expect(finalPaths).toBe(2);
+          expect(readdirSync(directory)).toEqual([]);
+        } finally {
+          lookup.mockRestore();
+          syncBuiltinESMExports();
+          clock.mockRestore();
+        }
+      } else if (state === 'cancel-in-flight') {
+        const directory = join(root, 'companion-state');
+        let cancel: Promise<unknown> | undefined;
+        onGrantCheck = () => {
+          if (!cancel && existsSync(directory) && readdirSync(directory).some(file => file.endsWith('.tmp')))
+            cancel = invoke(finishChannel, { ...approved, approved: false }, event);
+        };
+        await expect(invoke(finishChannel, approved, event)).resolves.toEqual({ status: 'canceled' });
+        await expect(cancel).resolves.toEqual({ status: 'canceled' });
+        expect(readdirSync(directory)).toEqual([]);
+      } else {
+        await expect(invoke(finishChannel, approved, event)).rejects.toMatchObject({ code: 'PERMISSION_DENIED' });
+        expect(existsSync(join(root, 'companion-state'))).toBe(false);
+      }
+      await expect(invoke(finishChannel, approved, event)).resolves.toEqual({ status: 'review-expired' });
+      expect(event.sender.listenerCount('destroyed')).toBe(0);
+    } finally {
+      setCompanionDocumentAuthorization(() => undefined);
+      ownerRoot.mockRestore();
+      session.mockRestore();
+      rmSync(join(root, 'companion-state'), { recursive: true, force: true });
+      rmSync(picked, { force: true });
+    }
+  });
 });

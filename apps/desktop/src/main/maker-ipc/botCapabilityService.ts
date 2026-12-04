@@ -5,9 +5,12 @@ import { and, eq } from 'drizzle-orm';
 import { botProfiles, botProfileVersions, botSessionLinks, sessions } from '../localDb/schema.js';
 import { getDbClient } from '../localDb/client/current.js';
 import { updateBotProfile } from '../localDb/ipc/bots.js';
-import { activeOwnerScopeKey, isAppSessionBoundaryPending } from '../appSessionState.js';
+import { withCompanionCharacterName, withCompanionConversationStyle, withCompanionOwnerPreferences } from './companionCharacterName.js';
+import { readBotProfileFolder } from './botProfileFolder.js';
+import { activeOwnerScopeKey, isAppSessionBoundaryPending, ownerScopedUserDataPath } from '../appSessionState.js';
 import { listCustomMcpServers } from '../maker-host/custom-mcp-store.desktop.js';
 import { normalizeBotToolCapabilities } from '../../shared/botCapabilitySelection.js';
+import { buildDefaultBotIdentity } from '../../shared/botProfileDefaults.js';
 import { readBotProjectMode } from '../../shared/botProjectMode.js';
 import { BOT_BASELINE_PLUGIN_IDS } from '../maker-host/plugins/types.js';
 import type { AgentKind, Maker } from '@cindy/maker-core';
@@ -24,6 +27,9 @@ type Entry = { id: string; name: string; description: string; available: boolean
 export interface BotCapabilityServiceDeps {
   markOfficialSkills?: <T extends { path?: string }>(skills: readonly T[], remoteHostId?: string) => Promise<Array<T & { cindyOfficial: boolean }>>;
   readConversationConnections?(botId: string): Promise<NonNullable<BotControlState['conversations']>['connections']>;
+  confirmOwnerPreferences?(sessionId: string,
+    preferences: NonNullable<Parameters<NonNullable<BotCapabilityCallbacks['updateProfile']>>[0]['ownerPreferences']>
+  ): Promise<(() => void) | undefined>;
   getMaker: () => Pick<Maker, 'listAgentSkills'>;
   resolveBotAgentKind: (sessionId: string, modelChain?: BotModelRoute[]) => Promise<AgentKind | null>;
   getPluginRegistry: () => Pick<PluginRegistry, 'getPlugins' | 'getEnableState'>;
@@ -345,6 +351,73 @@ export function createBotCapabilityService(deps: BotCapabilityServiceDeps) {
       }
     },
     async updateProfile(input: Parameters<NonNullable<BotCapabilityCallbacks['updateProfile']>>[0]) {
+      const { characterName, conversationStyle, ownerPreferences } = input;
+      const scopedChanges = [characterName, conversationStyle, ownerPreferences].filter(value => value !== undefined).length;
+      if (scopedChanges) {
+        try {
+          const ctx = await context(input.callerSessionId);
+          const userDataDir = ownerScopedUserDataPath();
+          if (ctx.role !== 'canonical' || ctx.canonicalSessionId !== input.callerSessionId || ctx.remoteHostId ||
+              ctx.version !== input.expectedVersion || input.name !== undefined || input.description !== undefined ||
+              input.identitySource !== undefined || input.modelChain !== undefined ||
+              scopedChanges !== 1) throw new Error('Invalid profile declaration update');
+          const ownerContext = typeof ctx.config.userContextSource === 'string' ? ctx.config.userContextSource : '';
+          let assertOwnerTurn: (() => void) | undefined;
+          const assertUnchanged = async () => {
+            assertOwnerTurn?.();
+            await assertTaskActionCurrent();
+            const current = await context(input.callerSessionId);
+            const folder = await readBotProfileFolder(userDataDir, ctx.botId, { strict: true });
+            ctx.assertOwner();
+            if (current.botId !== ctx.botId || current.role !== 'canonical' ||
+                current.canonicalSessionId !== input.callerSessionId || current.remoteHostId ||
+                current.version !== ctx.version ||
+                (ownerPreferences !== undefined ? folder.userContextSource.trim() !== ownerContext.trim()
+                  : folder.identitySource.trim() !== ctx.identitySource.trim())) {
+              throw new Error('Profile declaration changed');
+            }
+            await assertTaskActionCurrent();
+            ctx.assertOwner();
+            assertOwnerTurn?.();
+          };
+          if (ownerPreferences !== undefined) {
+            const userContextSource = withCompanionOwnerPreferences(ownerContext, ownerPreferences);
+            await assertUnchanged();
+            assertOwnerTurn = await deps.confirmOwnerPreferences?.(input.callerSessionId, ownerPreferences);
+            if (!assertOwnerTurn) return { ok: false as const, errorCode: 'BOT_OWNER_PREFERENCES_NOT_APPROVED',
+              message: '主人偏好未保存。请在本机伙伴主对话确认这次修改。' };
+            await assertUnchanged();
+            if (userContextSource !== ownerContext)
+              await updateBotProfile({ id: ctx.botId, userContextSource }, ctx.version, assertUnchanged);
+            ctx.assertOwner();
+            const saved = await readBotProfileFolder(userDataDir, ctx.botId, { strict: true });
+            ctx.assertOwner();
+            if (saved.userContextSource.trim() !== userContextSource.trim())
+              throw new Error('Owner preferences save was not confirmed');
+            return { ok: true as const, effective: 'next-turn' as const };
+          }
+          const patched = conversationStyle !== undefined
+            ? withCompanionConversationStyle(ctx.identitySource, conversationStyle)
+            : withCompanionCharacterName(ctx.identitySource, characterName!);
+          const identitySource = patched.trim() || buildDefaultBotIdentity(ctx.displayName, ctx.description);
+          await assertUnchanged();
+          if (identitySource !== ctx.identitySource) {
+            await updateBotProfile({ id: ctx.botId, identitySource }, ctx.version, assertUnchanged);
+          }
+          ctx.assertOwner();
+          const saved = await readBotProfileFolder(userDataDir, ctx.botId, { strict: true });
+          ctx.assertOwner();
+          if (saved.identitySource.trim() !== identitySource.trim()) throw new Error('Profile declaration save was not confirmed');
+          return { ok: true as const, effective: 'next-turn' as const };
+        } catch {
+          if (ownerPreferences !== undefined) return { ok: false as const, errorCode: 'BOT_OWNER_PREFERENCES_UPDATE_FAILED',
+            message: '未能确认主人偏好已保存。请在本机伙伴主对话检查偏好值、资料声明和当前伙伴版本后重试。' };
+          if (conversationStyle !== undefined) return { ok: false as const, errorCode: 'BOT_CONVERSATION_STYLE_UPDATE_FAILED',
+            message: '未能确认对话风格已保存。请在本机伙伴主对话检查 SOUL 声明和当前伙伴版本后重试。' };
+          return { ok: false as const, errorCode: 'BOT_CHARACTER_NAME_UPDATE_FAILED',
+            message: '未能确认角色名已保存。请在本机伙伴主对话重试，先检查 SOUL 的角色名声明和当前伙伴版本。' };
+        }
+      }
       try {
         const ctx = await context(input.callerSessionId);
         if (ctx.version !== input.expectedVersion) throw new Error('Profile changed');

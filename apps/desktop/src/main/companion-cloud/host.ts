@@ -1,9 +1,10 @@
+import { readMirrorRowsAfter } from './mirrorRowsAfter.js';
 /** Local (Electron + SQLite + Bot Home) side of cloud companions; see runtime.ts. */
 import { createHash, randomUUID } from 'node:crypto';
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import { app } from 'electron';
-import { and, asc, desc, eq, gt, gte, inArray, isNull, lt, lte, ne, or, sql } from 'drizzle-orm';
+import { and, desc, eq, gte, inArray, isNull, lt, lte, ne, or, sql } from 'drizzle-orm';
 import type { DeviceLinkDeviceView } from '../../shared/deviceLinkIpc.js';
 import { activeOwnerScopeKey, ownerScopedUserDataPath } from '../appSessionState.js';
 import { atomicWriteFileSync, readAtomicFileSync } from '../utils/atomicWriteFile.js';
@@ -34,6 +35,8 @@ import { applyCompanionRoutines } from './routines.js';
 import { applyProjectAutomations, applyProjectCarryover, applyProjectRules, mergeProjectRules, readProjectValues } from './project.js';
 import { backupTeammateProject, companionProjectIo, teammateStoreMemoryDirs, upgradeArrivedTeammate } from './projectHost.js';
 import { readTeammateMemories, readTeammateMemory, teammateMemoryDirs } from '../maker-ipc/botProjectMemory.js';
+import { protectedMemoryWorker } from '../maker-ipc/protectedMemoryWorker.desktop.js';
+import { withMemoryCloudGate } from './memoryCloudGate.js';
 import { companionHomes, inactiveCompanionCopyIds } from './homes.js';
 import { createMcpServerNamesReader } from './mcpServerNames.js';
 import { companionHasLocalData } from './localData.js';
@@ -139,7 +142,9 @@ export async function readCompanionValues(botId: string, selfDeviceId: string | 
 async function readMemoriesAndSkills(values: CompanionPreferenceValue[], userDataDir: string, botId: string, projectMode: boolean): Promise<void> {
   // A V2 teammate's memories are its project's (the same keys, so older computers still read them).
   // A read error aborts this cycle, so the uploader never tombstones memories it failed to read.
-  for (const { filename, content } of await readTeammateMemories(await teammateMemoryDirs(userDataDir, botId, projectMode))) {
+  const paused = (await protectedMemoryWorker.markerStatus(botId)).marked;
+  if (paused) values.push({ key: COMPANION_MEMORY_PREFIX, value: null, unread: true });
+  else for (const { filename, content } of await readTeammateMemories(await teammateMemoryDirs(userDataDir, botId, projectMode))) {
     values.push({ key: `${COMPANION_MEMORY_PREFIX}${filename}`, value: { filename, content } });
   }
   // Strict too: a skill that cannot be read must not look deleted (the uploader would tombstone it).
@@ -309,15 +314,20 @@ function createMaterializer(input: {
       fence.assertCurrent();
       return target;
     },
-    readMemory: async (botId, filename) => {
+    isMemorySyncPaused: async botId => (await protectedMemoryWorker.markerStatus(botId)).marked,
+    readMemory: (botId, filename) => withMemoryCloudGate(botId, async () => {
+      if ((await protectedMemoryWorker.markerStatus(botId)).marked) throw Error('COMPANION_PRIVATE_MEMORY_LOCAL_ONLY');
       if (path.basename(filename) !== filename) return null;
-      // Where the memory service writes it (a V2 teammate's project memory), so a restore compares
-      // with what it would replace. Only a missing file is "no memory"; other errors keep the
-      // take-over demoted for a retry.
       return readTeammateMemory(await teammateStoreMemoryDirs(ownerScopedUserDataPath(), botId), filename);
-    },
-    restoreMemory: (botId, filename, raw) => getBotMemoryService().restoreRaw(botId, filename, raw),
-    removeMemory: (botId, filename) => getBotMemoryService().removeRaw(botId, filename),
+    }),
+    restoreMemory: (botId, filename, raw) => withMemoryCloudGate(botId, async () => {
+      if ((await protectedMemoryWorker.markerStatus(botId)).marked) throw Error('COMPANION_PRIVATE_MEMORY_LOCAL_ONLY');
+      await getBotMemoryService().restoreRaw(botId, filename, raw);
+    }),
+    removeMemory: (botId, filename) => withMemoryCloudGate(botId, async () => {
+      if ((await protectedMemoryWorker.markerStatus(botId)).marked) throw Error('COMPANION_PRIVATE_MEMORY_LOCAL_ONLY');
+      await getBotMemoryService().removeRaw(botId, filename);
+    }),
     readSkill: readSkillContent,
     saveSkill: async (botId, slug, content, enabled) => { await saveBotSkillSourceForBot(botId, slug, content, { enabled }); },
     removeSkill: async (botId, slug) => { await deleteBotSkillForBot(botId, slug); },
@@ -371,12 +381,7 @@ async function readReplyBlob(url: string, sessionId: string): Promise<{ mimeType
   return stat.isFile() ? { mimeType, size: stat.size } : null;
 }
 
-export async function readMirrorRowsAfter(sessionId: string, cursor: CompanionMirrorCursor, limit: number): Promise<CompanionMirrorRow[]> {
-  return getDbClient().drizzle.select(mirrorColumns).from(messages)
-    .where(and(visibleRows(sessionId), or(gt(messages.createdAt, cursor.createdAt),
-      and(eq(messages.createdAt, cursor.createdAt), gt(messages.id, cursor.id)))))
-    .orderBy(asc(messages.createdAt), asc(messages.id)).limit(limit);
-}
+export { readMirrorRowsAfter };
 
 /** Rows older than `cursor`, newest first: walking a conversation back a page at a time. */
 export async function readMirrorRowsBefore(sessionId: string, cursor: CompanionMirrorCursor, limit: number): Promise<CompanionMirrorRow[]> {

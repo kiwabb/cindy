@@ -34,6 +34,7 @@ import {
   computeInlineDiffRanges,
   computeInlineDiffRangesUncached,
   INLINE_DIFF_MAX_PAIR_COUNT,
+  INLINE_DIFF_MIN_COMMON_RATIO,
   mergeInlineDiffRanges,
   renderInlineDiffHtml,
   shouldSkipInlineDiffCollection,
@@ -758,10 +759,28 @@ describe('PlainUnifiedDiff inline diff helpers', () => {
     const oldText = 'const color = "red";';
     const newText = 'const color = "blue";';
 
-    const result = computeInlineDiffRanges(oldText, newText);
+    // Range geometry is independent of the runner's wall-clock scheduling.
+    const clock = vi.spyOn(Date, 'now').mockReturnValue(100);
+    try {
+      const result = computeInlineDiffRanges(oldText, newText);
+      expect(result?.deleteRanges).toEqual([{ start: oldText.indexOf('red'), end: oldText.indexOf('red') + 3 }]);
+      expect(result?.addRanges).toEqual([{ start: newText.indexOf('blue'), end: newText.indexOf('blue') + 4 }]);
+    } finally {
+      clock.mockRestore();
+    }
+  });
 
-    expect(result?.deleteRanges).toEqual([{ start: oldText.indexOf('red'), end: oldText.indexOf('red') + 3 }]);
-    expect(result?.addRanges).toEqual([{ start: newText.indexOf('blue'), end: newText.indexOf('blue') + 4 }]);
+  it('omits word ranges when the inline diff exhausts its 20 ms budget', () => {
+    const clock = vi.spyOn(Date, 'now').mockReturnValueOnce(100).mockReturnValue(121);
+    try {
+      // Bypass the cache so the real diff algorithm must evaluate its budget.
+      expect(computeInlineDiffRangesUncached('const color = "red";', 'const color = "blue";', {
+        maxLineLength: HIGHLIGHT_MAX_LINE_LENGTH,
+        minCommonRatio: INLINE_DIFF_MIN_COMMON_RATIO,
+      })).toBeNull();
+    } finally {
+      clock.mockRestore();
+    }
   });
 
   it('merges adjacent ranges and drops invalid ranges', () => {

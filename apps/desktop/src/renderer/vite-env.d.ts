@@ -5340,6 +5340,7 @@ interface ElectronAPI {
         body: import('../shared/botCreation').BotCreationRequest,
       ) => Promise<import('../shared/botCreation').BotCreationDraft>;
       generateAvatar: (token: string) => Promise<{ avatarImageBase64: string }>;
+      companionDocuments: import('../shared/companionDocuments').CompanionDocumentBridge;
       chooseAvatarSource: () => Promise<{ canceled: boolean; previewDataUrl?: string }>;
       chooseAvatar: (body: { botId: string; avatarImageBase64?: string }) => Promise<{
         canceled: boolean;
@@ -5402,6 +5403,8 @@ interface ElectronAPI {
         get: (body: {botId:string}) => Promise<import('../shared/botMemory').MemoryPreviewStatus>;
         set: (body: {botId:string;enabled:boolean;expectedRevision:string}) => Promise<import('../shared/botMemory').MemoryPreviewStatus>;
       };
+      protectedMemory: import('../shared/protectedMemory').ProtectedMemoryBridge;
+      nightlyMemory: import('../shared/protectedMemory').NightlyMemoryBridge;
       privateFacts: {
         list: (body: {botId: string; query?: string}) => Promise<{source: 'bot-private'; botId: string; items: import('../shared/botMemory').BotMemorySummary[]}>;
         read: (body: {botId: string; filename: string}) => Promise<{source: 'bot-private'; botId: string; item: import('../shared/botMemory').BotMemoryDetail}>;
@@ -5619,6 +5622,7 @@ interface ElectronAPI {
       resetCollaborationSettings: () => Promise<unknown>;
     };
     messages: {
+      companionVoice?: (sessionId: string, clientId: string) => Promise<string | undefined>;
       historyView: (
         sessionId: string,
         opts?: { before?: string | null; lazyDetails?: boolean },
@@ -7580,6 +7584,8 @@ interface ElectronAPI {
       }) => Promise<unknown>;
       get: (id: string) => Promise<unknown | null>;
       create: (input: unknown) => Promise<unknown>;
+      companionAutonomous: (input: { botId: string; update?: { greeting?: boolean; sharing?: boolean; paused?: boolean; resume?: boolean } }) => Promise<{ greeting: boolean; sharing: boolean; paused: boolean; homeChanged: boolean; canEdit: boolean }>;
+      createCompanionFollowUp: (input: { botId: string; topic: string; dueAt: number }) => Promise<unknown>;
       update: (id: string, patch: unknown) => Promise<unknown>;
       delete: (id: string) => Promise<void>;
       pause: (id: string) => Promise<unknown>;

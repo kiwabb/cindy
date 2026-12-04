@@ -127,6 +127,8 @@ export interface PluginModelRouteNote {
  * 只接受 SDK 自己分配的 uuid，所以这是 fork 的唯一主键。
  */
 export interface CcMeta {
+  /** Host-written media publication receipt. */
+  companionMedia?: import('../../shared/companionMediaReceipt.js').CompanionMediaReceipt;
   /** 新任务「让插件选」的结果(宿主写入，非模型回复)。 */
   pluginModelRoute?: PluginModelRouteNote;
   /** Model boundary recorded by the host when the next input is dispatched. */
@@ -320,6 +322,8 @@ export interface CcMeta {
    */
   /** Automatic reply to a private Bot message; retained without unread attention. */
   botPrivateReply?: boolean;
+  /** Local display-only status for an operation on this original tool row. */
+  companionPlanningReceipt?: import('../../shared/companionPlanningReceipt').CompanionPlanningReceiptStatus;
   /** The accepted user input (clientId) the turn that wrote this row answers. */
   replyToClientId?: string;
   /** Main-owned input receipt, retained for audit; never an authorization grant. */
@@ -603,6 +607,8 @@ export interface ContextRebuildMeta {
 }
 
 export interface Message {
+  /** Read hint only. Main validates the native attachment before returning a playback grant. */
+  companionVoiceRevision?: string;
   /** Local durable-push order, retained by the display cache. */
   cacheReceipt?: import('@cindy/maker-shared/message-window').HistoryCacheReceipt;
   id: string;

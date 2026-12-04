@@ -91,7 +91,9 @@ it('recovers prepared context after controller restart without re-retrieval; com
   };
   const search = vi.fn(async () => [{ filename: 'unit.md', type: 'user' as const,
     title: 'Unit fixture', snippet: 'original', score: -1 }]);
-  const create = () => new MemoryTurnContext({ scope: 'unit-scope', memory: { search, read: async () => ({ body: 'original' }) }, assertCurrent: () => {},
+  const create = () => new MemoryTurnContext({ scope: 'unit-scope', memory: {
+    search, read: async () => ({ filename: 'unit.md', frontmatter: { title: 'Unit fixture' }, body: 'original' }),
+  }, assertCurrent: () => {},
     receipts: new FileMemoryTurnReceipts(path.join(directory, 'completed'), () => {}),
     snapshots: new FileMemoryTurnSnapshots(path.join(directory, 'prepared'), () => {}),
   });

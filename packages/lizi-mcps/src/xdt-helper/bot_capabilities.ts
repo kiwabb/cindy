@@ -19,6 +19,9 @@ export interface BotCapabilityCallbacks {
     name?: string;
     description?: string;
     identitySource?: string;
+    characterName?: string;
+    conversationStyle?: string | null;
+    ownerPreferences?: { formOfAddress?: string | null; replyLanguage?: string | null; timezone?: string | null };
     modelChain?: { id: string; effort?: string; fastMode?: boolean | 'ultrafast' }[] | null;
   }): Promise<ControlResult<{ effective: "next-turn" }, string>>;
   list(params: {
@@ -136,12 +139,19 @@ export function registerBotCapabilityTools(
   if (deps.callbacks.updateProfile) registry.register({
     name: "update_teammate_profile",
     category: "bots",
-    description: TEAMMATE_CONTROL_GUIDANCE,
+    description: TEAMMATE_CONTROL_GUIDANCE + ' Use characterName alone, with expectedVersion, when the owner explicitly asks to change the character’s own name in the local main chat. name edits the Cindy entry label instead. Use conversationStyle alone, with expectedVersion, when the owner explicitly asks to change the companion’s tone or phrasing in its local main chat. Send one short style preference, or null to remove the saved style preference. Keep identity, permissions and model settings separate.' + ' Use ownerPreferences alone with expectedVersion in the local main chat when the owner explicitly requests a preferred form of address, default reply language (BCP 47), or personal IANA timezone. Set a field to null only when asked to clear that preference. This does not change account identity or the clock-sharing setting.',
     inputShape: {
       expectedVersion: z.number().int().positive(),
       name: z.string().trim().min(1).max(200).optional(),
       description: z.string().max(12000).optional(),
       identitySource: z.string().max(12000).optional(),
+      characterName: z.string().trim().min(1).max(80).optional(),
+      conversationStyle: z.string().trim().min(1).max(600).nullable().optional(),
+      ownerPreferences: z.strictObject({
+        formOfAddress: z.string().trim().min(1).max(80).nullable().optional(),
+        replyLanguage: z.string().trim().min(2).max(35).nullable().optional(),
+        timezone: z.string().trim().min(3).max(80).nullable().optional(),
+      }).refine(value => Object.values(value).some(field => field !== undefined)).optional(),
       modelChain: z.array(z.strictObject({
         id: z.string().min(1).max(2048).describe('Enabled route id from get_app_default_model.'),
         effort: z.string().max(64).optional(),
@@ -151,8 +161,12 @@ export function registerBotCapabilityTools(
     handler: async (input) => {
       const callerSessionId = deps.getSessionContext().sessionId;
       if (!callerSessionId) return errorPayload("NOT_A_BOT_SESSION", "当前调用未绑定伙伴任务");
-      if (input.name === undefined && input.description === undefined && input.identitySource === undefined && input.modelChain === undefined)
-        return errorPayload("INVALID_PARAMS", "请选择要修改的资料");
+      const hasOtherChanges = input.name !== undefined || input.description !== undefined ||
+        input.identitySource !== undefined || input.modelChain !== undefined;
+      const scopedChanges = [input.characterName, input.conversationStyle, input.ownerPreferences]
+        .filter(value => value !== undefined).length;
+      if (scopedChanges > 1 || (scopedChanges ? hasOtherChanges : !hasOtherChanges))
+        return errorPayload("INVALID_PARAMS", "角色名、对话风格或主人偏好需单独修改，或选择其他要修改的资料");
       const result = await deps.callbacks.updateProfile!({ ...input, callerSessionId });
       return result.ok ? okPayload({ effective: result.effective }) : errorPayload(result.errorCode, result.message);
     },

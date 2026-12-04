@@ -3,6 +3,7 @@ import { HOST_TURN_CONTEXT } from '../agents/shared/host-turn-context.js';
 import type { Session, SessionSendOptions, SessionSendResult } from '../session.js';
 import { isTerminalAgentErrorEvent, type AgentEvent } from '../types/events.js';
 import type { MakerMemoryStore } from './store.js';
+import { MemoryError, type MemoryRecord } from './types.js';
 
 export interface MemoryTurnReceipt {
   version: 1;
@@ -34,15 +35,20 @@ export function validateMemoryTurnContribution(value: unknown): asserts value is
     throw new Error('INVALID_MEMORY_TURN_CONTRIBUTION');
 }
 
+type RecallRecord = Pick<MemoryRecord, 'filename' | 'body'> & {
+  frontmatter: Pick<MemoryRecord['frontmatter'], 'title'>;
+};
+
 export interface MemoryTurnContextDeps {
   /** Main-only pure-state contribution, captured once; recovery never calls it again. */
   contribute?: (signal: AbortSignal) => Promise<MemoryTurnContribution>;
 
   /** Host-authenticated account + bot scope, not a display name or caller-supplied path. */
   scope: string;
-  memory: Pick<MakerMemoryStore, 'search'> & { read(filename: string): Promise<{ body: string }> };
+  memory: Pick<MakerMemoryStore, 'search'> & { read(filename: string): Promise<RecallRecord> };
   receipts: MemoryTurnReceiptStore;
   snapshots?: MemoryTurnSnapshotStore;
+  verifyPersistedRecall?: boolean;
   preparationTimeoutMs?: number;
   hostTerminals?: boolean;
   completionTimeoutMs?: number;
@@ -55,7 +61,29 @@ export type MemoryTurnDispatch =
   | { kind: 'already-completed' }
   | { kind: 'dispatched'; dispatch: SessionSendResult; settled: Promise<MemoryTurnSettlement> };
 
+export class MemoryTurnOptionalUnavailableError extends Error {
+  constructor() {
+    super('MEMORY_TURN_OPTIONAL_UNAVAILABLE');
+  }
+}
+
+function isOptionalMemoryIOError(error: unknown): boolean {
+  if (error instanceof MemoryError) return error.code === 'io-error' || error.code === 'not-found';
+  if (!(error instanceof Error)) return false;
+  const code = (error as NodeJS.ErrnoException).code ?? '';
+  return /^(EACCES|EAGAIN|EBUSY|EDQUOT|EIO|EMFILE|ENFILE|ENOENT|ENOSPC|ENOTDIR|EPERM|EROFS|ESTALE|ETIMEDOUT)$/.test(code)
+    || /^SQLITE_(BUSY|LOCKED|IOERR|FULL|READONLY|CANTOPEN)(_|$)/.test(code);
+}
+
 const digest = (text: string): string => createHash('sha256').update(text).digest('hex');
+
+function projectRecall(record: RecallRecord): MemoryTurnSnapshot['recalled'][number] {
+  return {
+    file: record.filename.slice(0, 240),
+    title: record.frontmatter.title.slice(0, 160),
+    excerpt: record.body.slice(0, 500),
+  };
+}
 
 /** Bounded lexical recall; full natural-language questions are often too strict for FTS. */
 export async function searchTurnMemories(memory: Pick<MakerMemoryStore, 'search'>, query: string,
@@ -162,7 +190,7 @@ export class MemoryTurnContext {
     session: Pick<Session, 'onEvent' | 'onStatusChange'>,
     requestId: string,
     input: { identity: string; query: string; userSource?: MemoryTurnSnapshot['userSource']; inheritFrom?: string; requireInheritedSource?: boolean },
-    options: Pick<SessionSendOptions, 'signal'> & { assertRecoveryCurrent?: () => void } = {},
+    options: Pick<SessionSendOptions, 'signal'> & { assertRecoveryCurrent?: () => void; allowOptionalFailure?: boolean } = {},
   ): Promise<PreparedMemoryTurn | { kind: 'already-completed' }> {
     if (this.busy) throw new Error('MEMORY_TURN_BUSY');
     if (!requestId || requestId.length > 200 || !this.deps.scope) throw new Error('INVALID_MEMORY_TURN');
@@ -172,9 +200,21 @@ export class MemoryTurnContext {
     const abortPreparation = () => preparation.abort(options.signal?.reason ?? new Error('MEMORY_TURN_CANCELLED'));
     options.signal?.addEventListener('abort', abortPreparation, { once: true });
     if (options.signal?.aborted) abortPreparation();
-    const timeout = setTimeout(() => preparation.abort(new Error('MEMORY_TURN_PREPARATION_TIMEOUT')),
+    const deadline = new Error('MEMORY_TURN_PREPARATION_TIMEOUT');
+    const timeout = setTimeout(() => preparation.abort(deadline),
       this.deps.preparationTimeoutMs ?? 1500);
     const current = () => { preparation.signal.throwIfAborted(); this.deps.assertCurrent(); options.assertRecoveryCurrent?.(); };
+    const prepareOptional = async <T>(work: () => Promise<T>): Promise<T> => {
+      try {
+        return await bounded(work, preparation.signal);
+      } catch (error) {
+        if (!options.allowOptionalFailure || input.inheritFrom || (error !== deadline && !isOptionalMemoryIOError(error))) throw error;
+        options.signal?.throwIfAborted();
+        this.deps.assertCurrent();
+        options.assertRecoveryCurrent?.();
+        throw new MemoryTurnOptionalUnavailableError();
+      }
+    };
     try {
       current();
       const inputHash = digest(input.identity);
@@ -183,7 +223,7 @@ export class MemoryTurnContext {
         ? await bounded(() => resolveMemoryRecovery(this.deps.snapshots!, this.deps.scope, requestId, input.inheritFrom!, current, input.requireInheritedSource), preparation.signal)
         : undefined;
       current();
-      const existing = await bounded(() => this.deps.receipts.get(this.deps.scope, requestId), preparation.signal);
+      const existing = await prepareOptional(() => this.deps.receipts.get(this.deps.scope, requestId));
       current();
       if (existing) {
         if (existing.inputHash !== inputHash) throw new Error('MEMORY_TURN_ID_CONFLICT');
@@ -191,8 +231,9 @@ export class MemoryTurnContext {
         this.busy = false;
         return { kind: 'already-completed' };
       }
-      if (this.deps.snapshots) {
-        this.prepared = await bounded(() => this.deps.snapshots!.get(this.deps.scope, requestId), preparation.signal) ?? undefined;
+      const snapshots = this.deps.snapshots;
+      if (snapshots) {
+        this.prepared = await prepareOptional(() => snapshots.get(this.deps.scope, requestId)) ?? undefined;
         current();
       }
       if (this.prepared?.requestId === requestId && this.prepared.inputHash !== inputHash) {
@@ -203,34 +244,48 @@ export class MemoryTurnContext {
       if (this.prepared?.requestId !== requestId && inherited) {
         this.prepared = { version: 1, scope: this.deps.scope, requestId, inputHash, ...inherited };
       }
+      const needsRecall = this.prepared?.requestId !== requestId;
       if (this.prepared?.requestId !== requestId) {
         const hits = input.query.trim()
-          ? await bounded(() => searchTurnMemories(this.deps.memory, input.query, preparation.signal), preparation.signal) : [];
+          ? await prepareOptional(() => searchTurnMemories(this.deps.memory, input.query, preparation.signal)) : [];
         current();
         const recalled: MemoryTurnSnapshot['recalled'] = [];
         for (const hit of hits.slice(0, 5)) {
           // FTS may choose a title/description snippet; it is not the recalled fact.
           // Read through the same owner-scoped store and existing preparation deadline.
-          const record = await bounded(() => this.deps.memory.read(hit.filename), preparation.signal);
+          const record = await prepareOptional(() => this.deps.memory.read(hit.filename));
           current();
-          recalled.push({ file: hit.filename.slice(0, 240), title: hit.title.slice(0, 160),
-            excerpt: record.body.slice(0, 500) });
+          recalled.push(projectRecall(record));
         }
-        const contribution = this.deps.contribute
-          ? await bounded(() => this.deps.contribute!(preparation.signal), preparation.signal) : undefined;
+        const contribute = this.deps.contribute;
+        const contribution = contribute
+          ? await prepareOptional(() => contribute(preparation.signal)) : undefined;
         current();
         if (contribution !== undefined) validateMemoryTurnContribution(contribution);
         this.prepared = { version: 1, scope: this.deps.scope, requestId, inputHash, recalled,
           ...(contribution !== undefined ? { contribution: structuredClone(contribution) } : {}), ...(input.userSource ? { userSource: structuredClone(input.userSource) } : {}) };
       }
-      if (this.deps.snapshots) {
+      if (snapshots) {
         const candidate = this.prepared;
-        this.prepared = await bounded(() => this.deps.snapshots!.prepareOnce(candidate, preparation.signal), preparation.signal);
+        this.prepared = await prepareOptional(() => snapshots.prepareOnce(candidate, preparation.signal));
         current();
       }
       if (inherited && JSON.stringify(this.prepared.contribution) !== JSON.stringify(inherited.contribution))
         throw new Error('MEMORY_RECOVERY_LINEAGE_CHANGED');
-      const recalled = this.prepared.recalled;
+      let recalled = this.prepared.recalled;
+      if (!needsRecall && this.deps.verifyPersistedRecall) {
+        const checked: typeof recalled = [];
+        for (const entry of recalled) {
+          const live = await bounded(() => this.deps.memory.read(entry.file), preparation.signal)
+            .catch(() => undefined);
+          current();
+          if (!live) continue;
+          const currentRecall = projectRecall(live);
+          if (currentRecall.file === entry.file && currentRecall.title === entry.title
+            && currentRecall.excerpt === entry.excerpt) checked.push(entry);
+        }
+        recalled = checked;
+      }
       const contribution = this.prepared.contribution ? structuredClone(this.prepared.contribution) : undefined;
       const completion = new AbortController();
       let generation: number | undefined;
@@ -308,6 +363,7 @@ export class MemoryTurnContext {
     } catch (error) {
       release?.();
       this.busy = false;
+      if (error instanceof MemoryTurnOptionalUnavailableError) this.prepared = undefined;
       throw error;
     } finally {
       clearTimeout(timeout);

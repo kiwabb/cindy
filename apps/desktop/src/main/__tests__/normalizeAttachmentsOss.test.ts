@@ -47,6 +47,8 @@ const BLOB_HASH = 'a'.repeat(64);
 const BLOB_URL = `cindy-media://blobs/${BLOB_HASH}.png`;
 const ingestMedia = vi.hoisted(() => vi.fn());
 vi.mock('../cindy-media/ingest.js', () => ({ ingestMedia }));
+const mediaDb = vi.hoisted(() => ({}));
+vi.mock('../localDb/client/current.js', () => ({ getDbClient: () => ({ drizzle: mediaDb }) }));
 const removeRefById = vi.hoisted(() => vi.fn(async () => 1));
 const deleteZeroRefBlobRecord = vi.hoisted(() => vi.fn(async () => false));
 vi.mock('../cindy-media/ledger.js', () => ({ removeRefById, deleteZeroRefBlobRecord }));
@@ -174,13 +176,12 @@ describe('peer attachment materialization', () => {
     await registry.discardClient('sess-1', 'client-1', survivor ?? undefined);
 
     expect(survivor).toBe(ownerId);
-    expect(removeRefById.mock.calls).toEqual([['ref-b']]);
-    expect(deleteBlobFile).toHaveBeenCalledWith(hashB, '.png');
-    expect(deleteBlobFile).not.toHaveBeenCalledWith(hashA, '.png');
+    expect(removeRefById.mock.calls).toEqual([['ref-b', mediaDb]]);
+    expect(deleteBlobFile).not.toHaveBeenCalled();
 
     // Discarding the item later releases the kept attachment exactly once.
     await registry.discardClient('sess-1', 'client-1');
-    expect(removeRefById.mock.calls).toEqual([['ref-b'], ['ref-a']]);
+    expect(removeRefById.mock.calls).toEqual([['ref-b', mediaDb], ['ref-a', mediaDb]]);
   });
 });
 
@@ -208,7 +209,7 @@ describe('queued attachment cleanup regression', () => {
       }),
     ).rejects.toThrow();
     // 拒绝路径清掉本地物化(cindy-media 引用),已成功的 OSS 保持可重试;坏对象本身立即删。
-    expect(removeRefById).toHaveBeenCalledWith('ref-1');
+    expect(removeRefById).toHaveBeenCalledWith('ref-1', mediaDb);
     expect(removeRemote).toHaveBeenCalledWith('oss/second.pdf');
     expect(removeRemote).not.toHaveBeenCalledWith('oss/first.png');
   });
@@ -631,9 +632,9 @@ describe('materializeDirectSendOssAttachments — message + persistUserMessage �
 
     await out.cleanupBeforeAcceptance?.();
 
-    expect(removeRefById).toHaveBeenCalledWith('ref-1');
-    expect(deleteZeroRefBlobRecord).toHaveBeenCalledWith(BLOB_HASH, expect.any(Number));
-    expect(deleteBlobFile).toHaveBeenCalledWith(BLOB_HASH, '.png');
+    expect(removeRefById).toHaveBeenCalledWith('ref-1', mediaDb);
+    expect(deleteZeroRefBlobRecord).not.toHaveBeenCalled();
+    expect(deleteBlobFile).not.toHaveBeenCalled();
     expect(removeRemote).not.toHaveBeenCalled();
 
     out.cleanupAfterAcceptance?.();
