@@ -53,9 +53,42 @@ it('migrates a legacy memory, forgets it without deleting the original, and fenc
     db = new Database(ownerDatabasePath(root, ownerId));
     await expect(runProtectedMemoryRpc(db, { ...request, op: 'userRead', filename: 'user_preference.md' }))
       .rejects.toThrow('memory:not-found');
+    const marker = db.prepare('SELECT * FROM protected_memory_markers WHERE bot_id = ?').get(botId) as {
+      bot_id: string; state: string; authority_id: string; revision: number; created_at: number; updated_at: number;
+    };
+    db.prepare('DELETE FROM protected_memory_markers WHERE bot_id = ?').run(botId);
+    await expect(runProtectedMemoryRpc(db, { ...request, op: 'markerStatus' })).rejects.toThrow('COMPANION_AUTHORITY_MARKER_MISSING');
+    await expect(runProtectedMemoryRpc(db, { ...request, op: 'stage' })).rejects.toThrow('COMPANION_AUTHORITY_MARKER_MISSING');
+    db.prepare('INSERT INTO protected_memory_markers VALUES (@bot_id, @state, @authority_id, @revision, @created_at, @updated_at)').run(marker);
     db.prepare("UPDATE bot_profiles SET canonical_session_id = 'other' WHERE id = ?").run(botId);
     await expect(runProtectedMemoryRpc(db, { ...request, op: 'userRead', filename: 'user_preference.md' }))
       .rejects.toThrow('COMPANION_CANONICAL_CHANGED');
+  } finally {
+    db.close();
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+it('refuses legacy fallback and restaging when an authority has lost its marker', async () => {
+  const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'protected-orphan-')));
+  const ownerId = 'owner', botId = 'bot';
+  const directory = ownerScopedPath(root, ownerId, 'bots', botId, 'private-memory');
+  fs.mkdirSync(directory, { recursive: true });
+  fs.writeFileSync(path.join(directory, 'authority.db'), 'retained authority');
+  const db = new Database(ownerDatabasePath(root, ownerId));
+  db.exec(`CREATE TABLE sessions (id TEXT PRIMARY KEY, source TEXT, status TEXT);
+    CREATE TABLE bot_profiles (id TEXT PRIMARY KEY, status TEXT, canonical_session_id TEXT);
+    CREATE TABLE bot_session_links (bot_id TEXT, session_id TEXT, role TEXT, archived_at INTEGER);
+    CREATE TABLE protected_memory_markers (bot_id TEXT PRIMARY KEY, state TEXT, authority_id TEXT, revision INTEGER, created_at INTEGER, updated_at INTEGER);
+    INSERT INTO sessions VALUES ('session', 'bot', 'active');
+    INSERT INTO bot_profiles VALUES ('bot', 'active', 'session');
+    INSERT INTO bot_session_links VALUES ('bot', 'session', 'canonical', NULL);`);
+  const request = { ownerId, botId, ownerEpoch: 'epoch', clientEpoch: 1, canonicalSessionId: 'session' };
+  try {
+    await expect(runProtectedMemoryRpc(db, { ...request, op: 'markerStatus' })).rejects.toThrow('COMPANION_AUTHORITY_MARKER_MISSING');
+    await expect(runProtectedMemoryRpc(db, { ...request, op: 'stage' })).rejects.toThrow('COMPANION_AUTHORITY_MARKER_MISSING');
+    expect(db.prepare('SELECT * FROM protected_memory_markers').all()).toEqual([]);
+    expect(fs.readFileSync(path.join(directory, 'authority.db'), 'utf8')).toBe('retained authority');
   } finally {
     db.close();
     fs.rmSync(root, { recursive: true, force: true });

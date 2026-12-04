@@ -87,14 +87,23 @@ async function runProtectedMemoryRpcInLane(ownerDb:Database.Database, raw:unknow
   if (!databasePath || !path.isAbsolute(databasePath)) throw new Error('COMPANION_OWNER_DATABASE_REQUIRED');
   const userDataDir = path.dirname(databasePath);
   if (ownerDatabasePath(userDataDir,input.ownerId) !== databasePath) throw new Error('COMPANION_OWNER_MISMATCH');
+  const ownerRoot = ownerScopedPath(userDataDir,input.ownerId);
+  const authorityPath = path.join(ownerRoot,'bots',input.botId,'private-memory','authority.db');
+  const assertNoOrphanAuthority = async () => {
+    const exists = await fs.lstat(authorityPath).then(() => true,error => {
+      if ((error as NodeJS.ErrnoException).code === 'ENOENT') return false;
+      throw error;
+    });
+    if (exists) throw new Error('COMPANION_AUTHORITY_MARKER_MISSING');
+  };
   if (input.op === 'markerStatus') {
     const row = ownerDb.prepare('SELECT state,authority_id FROM protected_memory_markers WHERE bot_id=?').get(input.botId) as {state:string;authority_id:string} | undefined;
+    if (!row) await assertNoOrphanAuthority();
     if (row && !['migrating','protected','retired'].includes(row.state)) throw new Error('COMPANION_MARKER_INVALID');
     const restart = row?.state === 'migrating' ? /^restart:[0-9a-f-]+:[0-9a-f]{64}:(\d+):([0-9a-f]{64})$/.exec(row.authority_id) : null;
     return {marked:!!row,state:row?.state ?? null,
       restart:restart ? {expectedRevision:Number(restart[1]),expectedManifest:restart[2]} : null};
   }
-  const ownerRoot = ownerScopedPath(userDataDir,input.ownerId);
   if (input.op === 'nightlyStatus' || input.op === 'selectionStatus' || input.op === 'revokeSelection' || (input.op === 'nightlySet' && input.configuration === null)) {
     const authorityPath = path.join(ownerRoot,'bots',input.botId,'private-memory','authority.db');
     const ownerBefore = await fs.lstat(databasePath);
@@ -161,6 +170,7 @@ async function runProtectedMemoryRpcInLane(ownerDb:Database.Database, raw:unknow
   assertCurrent();
   let marker = ownerDb.prepare('SELECT state,authority_id,revision FROM protected_memory_markers WHERE bot_id=?').get(input.botId) as
     {state:'migrating'|'protected'|'retired';authority_id:string;revision:number} | undefined;
+  if (!marker) await assertNoOrphanAuthority();
   if (!marker && input.op === 'stage') {
     marker = ownerDb.transaction(() => {
       assertCurrent();
@@ -175,12 +185,6 @@ async function runProtectedMemoryRpcInLane(ownerDb:Database.Database, raw:unknow
     }).immediate();
   }
   if (!marker) {
-    const authorityPath = path.join(ownerRoot,'bots',input.botId,'private-memory','authority.db');
-    const exists = await fs.lstat(authorityPath).then(() => true,error => {
-      if ((error as NodeJS.ErrnoException).code === 'ENOENT') return false;
-      throw error;
-    });
-    if (exists) throw new Error('COMPANION_AUTHORITY_MARKER_MISSING');
     if (input.op === 'status') return {state:'not-staged'};
     throw new Error('COMPANION_MIGRATION_NOT_STAGED');
   }
