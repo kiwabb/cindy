@@ -1,4 +1,4 @@
-import { mkdtemp, rm } from 'node:fs/promises';
+import { mkdtemp, realpath, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
@@ -10,6 +10,7 @@ import type { CreateScheduleInput, Schedule } from '@cindy/maker-scheduler';
 import { EMPTY_COMPANION_CLOUD_SNAPSHOT } from '../../../shared/companionCloud.js';
 import { companionHomes } from '../../companion-cloud/homes.js';
 import { runMigrationReplay } from '../../localDb/migrationRunner.js';
+import { createPrivatePlanning } from '../../companion-state/privatePlanning.js';
 import { botProfiles, botProfileVersions, botSessionLinks, messages, sessions } from '../../localDb/schema.js';
 import {
   companionAutonomousSettings, startCompanionAutonomous, createCompanionFollowUp, readCompanionOutreachNote, withCompanionFollowUps,
@@ -17,17 +18,17 @@ import {
 import { currentPersonalFollowUpBinding, withPersonalFollowUpBinding } from '../personalFollowUpBinding.js';
 
 const h = vi.hoisted(() => ({
-  db: {} as unknown, ownerDir: '', generate: vi.fn(), publish: vi.fn(), plan: vi.fn(),
+  db: {} as unknown, client: {} as unknown, ownerDir: '', generate: vi.fn(), publish: vi.fn(), plan: vi.fn(),
 }));
 vi.mock('../../appSessionState.js', () => ({
-  getActiveAppSession: () => ({ mode: 'local' }), ownerScopedUserDataPath: () => h.ownerDir,
+  getActiveAppSession: () => ({ mode: 'local', dataOwnerId: 'owner-fixture' }), ownerScopedUserDataPath: () => h.ownerDir,
   activeOwnerScopeKey: () => 'local:fixture:1',
 }));
 vi.mock('../../device-link/broadcast-tap.js', () => ({
   captureDataOwnerBroadcastScope: () => ({}),
   isDataOwnerBroadcastScopeCurrent: () => true,
 }));
-vi.mock('../../localDb/client/current.js', () => ({ getDbClient: () => ({ drizzle: h.db }) }));
+vi.mock('../../localDb/client/current.js', () => ({ getDbClient: () => h.client }));
 vi.mock('../../localDb/ipc/bots.js', () => ({
   readBotSettingsProfile: async () => ({ enabled: true, currentVersion: 1, identitySource: 'Fixture companion' }),
 }));
@@ -75,8 +76,8 @@ it('expires a creation binding in detached asynchronous work', async () => {
 
 it.skipIf(process.platform !== 'darwin' && process.platform !== 'win32')('uses the current canonical route and stores only one assistant row across repeated host dispatch', async () => {
   const sqlite = new Database(':memory:');
-  const root = await mkdtemp(join(tmpdir(), 'cindy-follow-up-host-'));
-  h.ownerDir = join(root, 'owners', 'fixture');
+  const root = await realpath(await mkdtemp(join(tmpdir(), 'cindy-follow-up-host-')));
+  h.ownerDir = root;
   try {
     sqlite.loadExtension(join(process.cwd(), 'native', 'sqlite-vec',
       `${process.platform}-${process.arch}`, process.platform === 'win32' ? 'vec0.dll' : 'vec0.dylib'));
@@ -87,6 +88,10 @@ it.skipIf(process.platform !== 'darwin' && process.platform !== 'win32')('uses t
     const sessionId = 'session-fixture';
     const start = Date.parse('2026-11-20T12:00:00+08:00');
     vi.useFakeTimers({ toFake: ['Date'] });
+    h.client = { drizzle: db, tx: async (_name: string, args: { sessionId: string }) => ({
+      sessionId: args.sessionId, userSendAt: null, clearedAt: null, userMessageCount: 0,
+      latestUserRowid: null, latestUserCreatedAt: null,
+    }) };
     vi.setSystemTime(start);
     const createdAt = start;
     db.insert(sessions).values({
@@ -145,7 +150,8 @@ it.skipIf(process.platform !== 'darwin' && process.platform !== 'win32')('uses t
         content: body.content, agentMeta: JSON.stringify(body.agentMeta), createdAt: body.createdAt,
       }).run();
       await options.beforePublish();
-      return { id: body.clientId, createdAt: new Date(body.createdAt).toISOString() };
+      return { id: body.clientId, sessionId: id, clientId: body.clientId, role: body.role,
+        agentMeta: body.agentMeta, createdAt: new Date(body.createdAt).toISOString() };
     });
     expect(await runner.fire(schedule, ctx)).toMatchObject({ sessionId });
     expect(await runner.fire(schedule, { ...ctx, runId: 'retry-fixture' })).toMatchObject({ skipped: true });
@@ -245,6 +251,99 @@ it.skipIf(process.platform !== 'darwin' && process.platform !== 'win32')('uses t
       await engine.tick();
       expect(h.generate).toHaveBeenCalledTimes(generatedBeforeGuards + 2);
       expect(h.publish).toHaveBeenCalledTimes(4);
+
+      // The host must re-read the private wish after generation. Deleting it
+      // while the model is running must not send the stale draft.
+      vi.setSystemTime(evening + 24 * 3_600_000);
+      await companionAutonomousSettings(botId, { greeting: false, sharing: false, contextual: true });
+      const planning = createPrivatePlanning({
+        ownerRoot: root,
+        binding: { ownerId: 'owner-fixture', botId, sessionId, ownerEpoch: 'local:fixture:1',
+          instanceId: 'fixture', deviceId: 'local' },
+        assertCurrent() {}, assertOwnerCommand() {}, assertStagedCommand() {},
+        async verifyCompletedTurn() { return false; },
+      });
+      const wish = await planning.commitOwner('owner-wish', 0, {
+        action: 'put', item: { kind: 'wish', text: 'A private wish', urgency: 'high' },
+      });
+      h.generate.mockImplementationOnce(async (prompt, request) => {
+        expect(prompt).toContain('A private wish');
+        expect(await request.beforeDispatch({ agentKind: 'codex', providerId: 'fixture-provider', model: 'fixture-model' })).toBe(true);
+        await planning.commitOwner('owner-delete', 1, { action: 'delete', id: wish.id });
+        return { ok: true, providerId: 'fixture-provider', model: 'fixture-model', text: 'About that wish...' };
+      });
+      await engine.tick();
+      expect(h.publish).toHaveBeenCalledTimes(4);
+      const nextWish = await planning.commitOwner('owner-another-wish', 2, {
+        action: 'put', item: { kind: 'wish', text: 'Another private wish', urgency: 'high' },
+      });
+      vi.setSystemTime(evening + 24 * 3_600_000 + fiveMinutes);
+      h.generate.mockImplementationOnce(async () => ({
+        ok: true, providerId: 'fixture-provider', model: 'fixture-model', text: 'How is that wish going?',
+      }));
+      await engine.tick();
+      expect(h.publish).toHaveBeenCalledTimes(5);
+      expect((await planning.read()).items).toMatchObject([{ text: 'Another private wish', surfaceCount: 1 }]);
+      vi.setSystemTime(evening + 48 * 3_600_000);
+      const revision = (await planning.read()).revision;
+      await planning.commitOwner('owner-remove-wish', revision, { action: 'delete', id: nextWish.id });
+      const thirdWish = await planning.commitOwner('owner-third-wish', revision + 1, {
+        action: 'put', item: { kind: 'wish', text: 'Wish with revoked permission', urgency: 'high' },
+      });
+      h.generate.mockImplementationOnce(async (_prompt, request) => {
+        await companionAutonomousSettings(botId, { contextual: false });
+        expect(request.signal.aborted).toBe(true);
+        return { ok: true, providerId: 'fixture-provider', model: 'fixture-model', text: 'This must not be sent.' };
+      });
+      await engine.tick();
+      expect(h.publish).toHaveBeenCalledTimes(5);
+      // Date candidates use a stable occurrence identity, including after an
+      // ambiguous native write; a later tick must not publish the same date.
+      await planning.commitOwner('owner-remove-third', revision + 2, { action: 'delete', id: thirdWish.id });
+      await planning.commitOwner('owner-date', revision + 3, {
+        action: 'put', item: { kind: 'date', label: 'A private date', date: '2026-11-26', yearly: false },
+      });
+      await planning.commitOwner('owner-second-date', revision + 4, {
+        action: 'put', item: { kind: 'date', label: 'A second date', date: '2026-11-26', yearly: false },
+      });
+      await companionAutonomousSettings(botId, { contextual: true });
+      vi.setSystemTime(evening + 72 * 3_600_000);
+      h.generate.mockImplementationOnce(async () => ({
+        ok: true, providerId: 'fixture-provider', model: 'fixture-model', text: 'Thinking of this date.',
+      }));
+      await engine.tick();
+      expect(h.publish).toHaveBeenCalledTimes(6);
+      vi.setSystemTime(evening + 72 * 3_600_000 + fiveMinutes);
+      await engine.tick();
+      expect(h.publish).toHaveBeenCalledTimes(6);
+      const priorDates = await planning.read();
+      await planning.commitOwner('owner-third-date', priorDates.revision, {
+        action: 'put', item: { kind: 'date', label: 'A third date', date: '2026-11-26', yearly: false },
+      });
+      vi.setSystemTime(evening + 72 * 3_600_000 + 2 * fiveMinutes);
+      h.generate.mockImplementationOnce(async prompt => {
+        expect(prompt).toContain('A third date');
+        expect(prompt).not.toContain('A private date');
+        return { ok: true, providerId: 'fixture-provider', model: 'fixture-model', text: 'Another date today.' };
+      });
+      await engine.tick();
+      expect(h.publish).toHaveBeenCalledTimes(7);
+      const afterDate = await planning.read();
+      const firstDate = afterDate.items.find(item => item.kind === 'date')!;
+      await planning.commitOwner('owner-remove-date', afterDate.revision, { action: 'delete', id: firstDate.id });
+      await planning.commitOwner('owner-next-date', afterDate.revision + 1, {
+        action: 'put', item: { kind: 'date', label: 'Another date', date: '2026-11-27', yearly: false },
+      });
+      vi.setSystemTime(evening + 96 * 3_600_000);
+      h.generate.mockImplementationOnce(async () => ({
+        ok: true, providerId: 'fixture-provider', model: 'fixture-model', text: 'About another date.',
+      }));
+      h.publish.mockRejectedValueOnce(Error('publication acknowledgement lost'));
+      await engine.tick();
+      expect(h.publish).toHaveBeenCalledTimes(8);
+      vi.setSystemTime(evening + 96 * 3_600_000 + fiveMinutes);
+      await engine.tick();
+      expect(h.publish).toHaveBeenCalledTimes(8);
     } finally {
       engine.stop();
     }

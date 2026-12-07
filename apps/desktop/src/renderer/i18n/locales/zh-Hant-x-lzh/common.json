@@ -12749,6 +12749,8 @@
         "description": "依上海時，每五分一察，子正至辰正不發，日不過六訊。問候、虛擬行程可各啟。",
         "greeting": "偶爾問候",
         "sharing": "分享虛構計畫",
+        "contextual": "跟進個人話題",
+        "contextualDescription": "允許將心願、重要日期、未完話題和情緒提供給所選模型，用於主動私聊。可隨時關閉。",
         "pause": "暫停",
         "resume": "恢復",
         "homeChanged": "主動私訊今限本機模式。",

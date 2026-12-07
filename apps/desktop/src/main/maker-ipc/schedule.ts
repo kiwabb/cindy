@@ -429,10 +429,10 @@ export function registerScheduleHandlers(getMaker?: () => Maker | null): void {
       throwIpcError('INVALID_PARAMS', 'Use the local desktop companion settings');
     }
     const { botId, update: payload } = requireObject(raw, 'autonomous settings');
-    const update: { greeting?: boolean; sharing?: boolean; paused?: boolean; resume?: boolean } = {};
+    const update: { greeting?: boolean; sharing?: boolean; contextual?: boolean; paused?: boolean; resume?: boolean } = {};
     if (payload !== undefined) {
       const fields = requireObject(payload, 'settings update');
-      for (const key of ['greeting', 'sharing', 'paused', 'resume'] as const) {
+      for (const key of ['greeting', 'sharing', 'contextual', 'paused', 'resume'] as const) {
         const value = fields[key];
         if (value === undefined) continue;
         if (typeof value !== 'boolean') throwIpcError('INVALID_PARAMS', 'Expected a boolean setting');

@@ -12895,6 +12895,8 @@
         "description": "A cada cinco minutos fora do silêncio das 00:00 às 08:00, hora de Xangai. Até seis mensagens espontâneas por dia. As saudações e os planos fictícios podem ser ativados separadamente.",
         "greeting": "Cumprimentos ocasionais",
         "sharing": "Partilhar planos fictícios",
+        "contextual": "Retomar assuntos pessoais",
+        "contextualDescription": "Permita que desejos, datas importantes, assuntos pendentes e emoções sejam fornecidos ao modelo selecionado para conversas proativas. Pode desativar esta opção a qualquer momento.",
         "pause": "Pausar",
         "resume": "Retomar",
         "homeChanged": "As mensagens espontâneas só estão disponíveis no modo local.",

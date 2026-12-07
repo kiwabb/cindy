@@ -49,6 +49,7 @@ export function takeWishFallback(capability: WishFallbackCapability, binding: Fa
 interface PublicationHost {
   ownerRoot: string;
   binding: Binding;
+  ledger?: CompanionOutreachLedger;
   /** Assert owner epoch, companion, canonical session and proactive authority. */
   assertCurrent(): void;
   /** Use #41's admission and publication locks, spanning the native write. */
@@ -82,7 +83,7 @@ function persistedDelivery(attempt: z.infer<typeof identity>, row: NativeMessage
 export function createCompanionWishReceipts(host: PublicationHost) {
   const binding = Object.freeze({ ...host.binding });
   const scope = { ownerId: binding.ownerId, botId: binding.botId };
-  const ledger = new CompanionOutreachLedger(host.ownerRoot, binding.botId);
+  const ledger = host.ledger ?? new CompanionOutreachLedger(host.ownerRoot, binding.botId);
   const current = () => host.assertCurrent();
   const disk = createScopedStateFile<z.infer<typeof file>>(host.ownerRoot, scope, '-wish-outreach', current,
     (path, run) => withCrossProcessLock(path, { label: 'companion-wish-outreach', waitMs: 3000 }, async lock => {
@@ -116,6 +117,14 @@ export function createCompanionWishReceipts(host: PublicationHost) {
     const { revision } = await planning.read();
     return planning.recordWishDelivery(receipt.clientId, receipt.wishId, receipt.deliveredAt, revision);
   }
+  function blocked(state: z.infer<typeof file>, key: string, wishId: string) {
+    const now = (host.now ?? Date.now)();
+    assertTime(now);
+    return !!state.slots[key] || Object.values(state.slots).some(previous =>
+      previous.wishId === wishId && (previous.status === 'unknown'
+        || previous.status === 'delivered' && now - previous.deliveredAt < WISH_OUTREACH_COOLDOWN_MS));
+  }
+
 
   return {
     async readSlotReceipt(slotId: string): Promise<OriginalOutreachReceipt> {
@@ -125,11 +134,15 @@ export function createCompanionWishReceipts(host: PublicationHost) {
       current();
       return { ...scope, slotId, status: claimed ? 'claimed' : 'open' };
     },
+    async canAttempt(slotId: string, wishId: string) {
+      digest.parse(wishId);
+      const key = keyFor(slotId);
+      return !blocked(await disk.read(), key, wishId) && !await ledger.hasClaim(slotId);
+    },
     async repairCooldown(slotId: string) {
-      return host.withPublicationLock(async () => {
-        const saved = (await disk.read()).slots[keyFor(slotId)];
-        return saved?.status === 'delivered' ? writeCooldown(saved) : undefined;
-      });
+      const saved = await disk.read();
+      const receipt = saved.slots[keyFor(slotId)];
+      return receipt?.status === 'delivered' ? writeCooldown(receipt) : undefined;
     },
     async attempt(slotId: string, wishId: string, attemptId: string): Promise<
       { receipt: Entry; cooldown?: 'recorded' | 'pending'; fallback?: WishFallbackCapability } | null
@@ -139,21 +152,14 @@ export function createCompanionWishReceipts(host: PublicationHost) {
       const attempt = Object.freeze(identity.parse({
         slotId, wishId, attemptId, sessionId: binding.sessionId, clientId: ledger.clientId(slotId),
       }));
-      const blocked = (state: z.infer<typeof file>) => {
-        const now = (host.now ?? Date.now)();
-        assertTime(now);
-        return !!state.slots[key] || Object.values(state.slots).some(previous =>
-          previous.wishId === wishId && (previous.status === 'unknown'
-            || previous.status === 'delivered' && now - previous.deliveredAt < WISH_OUTREACH_COOLDOWN_MS));
-      };
-      return host.withPublicationLock(async () => {
+      const result = await host.withPublicationLock(async () => {
         current();
-        if (blocked(await disk.read()) || !await ledger.claim(slotId)) return null;
+        if (blocked(await disk.read(), key, wishId) || !await ledger.claim(slotId)) return null;
         const unknown = { ...attempt, status: 'unknown' } as const;
         // Different slots can race across hosts. Recheck under the journal's
         // lock before creating an unknown attempt and invoking the publisher.
         const reserved = await disk.transact(current, state => {
-          if (blocked(state)) return { value: false, changed: false };
+          if (blocked(state, key, wishId)) return { value: false, changed: false };
           state.slots[key] = unknown;
           return { value: true, changed: true };
         });
@@ -192,16 +198,17 @@ export function createCompanionWishReceipts(host: PublicationHost) {
           fallbackCapabilities.set(fallback, { ...scope, ownerRoot: host.ownerRoot, slotId, wishId, attemptId, assertCurrent: current });
           return { receipt, fallback };
         }
-        try {
-          await writeCooldown(receipt);
-          return { receipt, cooldown: 'recorded' };
-        } catch {
-          // The receipt is durable. A later authorized repair reads it and
-          // writes the same idempotency key without invoking the publisher.
-          current();
-          return { receipt, cooldown: 'pending' };
-        }
+        return { receipt };
       });
+      if (!result || result.receipt.status !== 'delivered') return result;
+      try {
+        await writeCooldown(result.receipt);
+        return { ...result, cooldown: 'recorded' };
+      } catch {
+        // Durable delivery remains authoritative even when cooldown bookkeeping fails.
+        current();
+        return { ...result, cooldown: 'pending' };
+      }
     },
   };
 }

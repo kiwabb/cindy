@@ -60,8 +60,19 @@ function CompanionAutonomousSettings({ botId }: { botId: string }) {
         <Switch checked={settings.sharing} disabled={!editable}
           onCheckedChange={sharing => void save({ sharing })} />
       </label>
+      <div className="space-y-1">
+        <label className="flex items-center justify-between gap-2 text-13">
+          {t(prefix + '.contextual')}
+          <Switch checked={settings.contextual} disabled={!editable}
+            aria-describedby="contextual-consent-description"
+            onCheckedChange={contextual => void save({ contextual })} />
+        </label>
+        <p id="contextual-consent-description" className="text-13 text-[var(--text-secondary)]">
+          {t(prefix + '.contextualDescription')}
+        </p>
+      </div>
       {settings.homeChanged && <p className="text-13">{t(prefix + '.homeChanged')}</p>}
-      {(settings.greeting || settings.sharing) && (
+      {(settings.greeting || settings.sharing || settings.contextual) && (
         <Button type="button" variant="secondary" disabled={!settings.canEdit || busy}
           onClick={() => void save(settings.paused ? { resume: true } : { paused: true })}>
           {t(prefix + (settings.paused ? '.resume' : '.pause'))}

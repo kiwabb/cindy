@@ -25,7 +25,7 @@ export async function readAutonomousSettings(root: string, id: string): Promise<
     const value = JSON.parse(await readFile(file, 'utf8')) as Partial<AutonomousSettings> | null;
     if (value && typeof value.greeting === 'boolean' && typeof value.sharing === 'boolean' &&
         typeof value.paused === 'boolean') {
-      return { greeting: value.greeting, sharing: value.sharing, paused: value.paused };
+      return { greeting: value.greeting, sharing: value.sharing, contextual: value.contextual === true, paused: value.paused };
     }
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code !== 'ENOENT' && !(error instanceof SyntaxError)) throw error;

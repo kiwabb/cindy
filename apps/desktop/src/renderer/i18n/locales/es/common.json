@@ -12895,6 +12895,8 @@
         "description": "Se evalúa cada cinco minutos fuera del horario de silencio de 00:00 a 08:00 de Shanghái. Hasta seis mensajes espontáneos al día. Los saludos y los planes ficticios se pueden activar por separado.",
         "greeting": "Saludos ocasionales",
         "sharing": "Compartir planes ficticios",
+        "contextual": "Retomar temas personales",
+        "contextualDescription": "Permite proporcionar deseos, fechas importantes, temas pendientes y emociones al modelo seleccionado para chats proactivos. Puedes desactivarlo en cualquier momento.",
         "pause": "Pausar",
         "resume": "Reanudar",
         "homeChanged": "Los mensajes espontáneos solo están disponibles en modo local.",

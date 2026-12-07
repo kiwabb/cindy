@@ -261,7 +261,7 @@ it('blocks a reopened slot and falls back only on its matching confirmed-unsent 
   expect(await prepareOriginalCompanionDraft(selection)).toBeNull();
   expect(await readdir(root)).toEqual([]);
   const wish = await api.commitOwner('approved:wish', 0, add);
-  await api.commitOwner('approved:date', 1, {
+  const date = await api.commitOwner('approved:date', 1, {
     action: 'put', item: { kind: 'date', label: 'Fixture date', date: '2026-12-01', yearly: false },
   });
   const scope = { ownerId: binding.ownerId, botId: binding.botId };
@@ -303,7 +303,11 @@ it('blocks a reopened slot and falls back only on its matching confirmed-unsent 
   expect(await prepareOriginalCompanionDraft(selection, { ...authorization, readSlotReceipt: reopened.readSlotReceipt })).toBeNull();
   expect(await matching?.afterWish?.({ ...capability })).toBeNull();
   const fallbacks = await Promise.all([matching?.afterWish?.(capability), secondHandle?.afterWish?.(capability)]);
-  expect(fallbacks.filter(Boolean)).toMatchObject([{ kind: 'date', occurrences: [{ label: 'Fixture date' }] }]);
+  expect(fallbacks.filter(Boolean)).toMatchObject([{ candidate: { kind: 'date', occurrences: [{ label: 'Fixture date' }] } }]);
+  const fallback = fallbacks.find(Boolean);
+  expect(await fallback?.isCurrent()).toBe(true);
+  await api.commitOwner('approved:delete-date', 2, { action: 'delete', id: date.id });
+  expect(await fallback?.isCurrent()).toBe(false);
   expect(await matching?.afterWish?.(capability)).toBeNull();
   expect(publish).not.toHaveBeenCalled();
   receipt = { ...slot, status: 'open' };
@@ -333,6 +337,7 @@ it('persists unknown before native publication and never turns a thrown write in
   expect(await first.attempt('autonomous:unknown', wish.id, 'attempt-1')).toMatchObject({ receipt: { status: 'unknown' } });
   const reopened = createCompanionWishReceipts(options);
   expect(await reopened.readSlotReceipt('autonomous:unknown')).toMatchObject({ status: 'unknown', wishId: wish.id, attemptId: 'attempt-1' });
+  expect(await reopened.canAttempt('autonomous:later-slot', wish.id)).toBe(false);
   expect(await reopened.attempt('autonomous:unknown', wish.id, 'attempt-2')).toBeNull();
   expect(await reopened.attempt('autonomous:later-slot', wish.id, 'attempt-later')).toBeNull();
   expect(await reopened.readSlotReceipt('autonomous:later-slot')).toMatchObject({ status: 'open' });
@@ -367,6 +372,37 @@ it('persists unknown before native publication and never turns a thrown write in
   });
   // Even with the same fixture root, the other owner cannot read the Wish receipt.
   expect(await anotherOwner.readSlotReceipt('autonomous:revoked')).toMatchObject({ ownerId: 'other-owner', status: 'claimed' });
+}));
+
+// Unit: a delivered receipt, not the optional cooldown write, prevents a second
+// instance from sending the same wish after bookkeeping fails.
+it('blocks another instance after delivery even when cooldown bookkeeping fails', () => fixture(async root => {
+  const { api, assertCurrent } = host(root);
+  const wish = await api.commitOwner('approved:wish', 0, add);
+  const claims = new Set<string>();
+  const ledger = new CompanionOutreachLedger(root, binding.botId, {
+    async readPublications() { return []; },
+    async recordPublication() { throw Error('receipt bookkeeping unavailable'); },
+    async hasClaim(_botId, key) { return claims.has(key); },
+    async claim(_botId, key) { if (claims.has(key)) return false; claims.add(key); return true; },
+  });
+  const publish = vi.fn(async (attempt: { slotId: string; attemptId: string; sessionId: string; clientId: string }) => ({
+    id: 'committed-message', role: 'assistant' as const, sessionId: attempt.sessionId, clientId: attempt.clientId,
+    createdAt: new Date(at).toISOString(),
+    agentMeta: { origin: { kind: 'scheduler' as const, scheduleId: attempt.slotId, scheduleName: 'wish', runId: attempt.attemptId } },
+  }));
+  const options = {
+    ownerRoot: root, binding, ledger, assertCurrent, now: () => at, publish,
+    beforeDispatch: async () => 'publish' as const,
+    withPublicationLock: <T,>(action: () => Promise<T>) => withBotProfileLocks([binding.botId], action),
+  };
+  expect(await createCompanionWishReceipts(options).attempt('autonomous:first', wish.id, 'first'))
+    .toMatchObject({ receipt: { status: 'delivered' }, cooldown: 'pending' });
+  const reopened = createCompanionWishReceipts(options);
+  expect(await reopened.canAttempt('autonomous:second', wish.id)).toBe(false);
+  expect(await reopened.attempt('autonomous:second', wish.id, 'second')).toBeNull();
+  expect((await api.read()).items).toMatchObject([{ id: wish.id }]);
+  expect(publish).toHaveBeenCalledOnce();
 }));
 
 // Real Node children exercise the production receipt entry and sidecar lock
@@ -490,9 +526,17 @@ it('uses committed affect and trusted silence through the scheduler draft bounda
     state.attempts['0'.repeat(64)] = 'reserved';
     return { value: undefined, changed: true };
   });
-  expect(await prepareOriginalCompanionDraft(selection, authorization)).toEqual({
+  const draft = await prepareOriginalCompanionDraft(selection, authorization);
+  expect(draft).toMatchObject({
     candidate: { kind: 'random', probability: 2 / 288 * 2.5 },
+    thread: { eventId: event.id, topic: 'Fixture', summary: 'Fixture summary' },
   });
+  expect(await draft?.isCurrent()).toBe(true);
+  await disk.transact(assertCurrent, state => {
+    delete state.attempts[event.id];
+    return { value: undefined, changed: true };
+  });
+  expect(await draft?.isCurrent()).toBe(false);
   const other = { ...scope, botId: 'other-bot' };
   expect(await prepareOriginalCompanionDraft(selection, {
     ...authorization, scope: other,
