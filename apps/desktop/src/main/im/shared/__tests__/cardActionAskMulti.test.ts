@@ -62,7 +62,8 @@ vi.mock('../../../maker-host/session-provider-store', () => ({
   getSessionProvider: vi.fn(() => null),
   normalizeSessionProviderId: (providerId: string | null | undefined) =>
     providerId === undefined ? undefined : providerId?.trim() || null,
-  setSessionProvider: vi.fn(),
+  setSessionProviderAfterFence: vi.fn(),
+  fenceSessionRouteChange: vi.fn(async () => {}),
 }));
 vi.mock('../../../maker-ipc/runtimeSetModel', () => ({
   applyRuntimeSetModelChange: vi.fn(),

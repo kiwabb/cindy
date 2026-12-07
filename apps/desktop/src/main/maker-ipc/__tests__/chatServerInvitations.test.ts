@@ -73,7 +73,7 @@ describe('Chat Server invitation contract', () => {
     });
     service = withChatServer({ dispose: vi.fn() } as unknown as BotGroupChatService, {} as BotGroupChatServiceDeps);
   });
-  afterEach(() => { service.dispose(); vi.clearAllMocks(); });
+  afterEach(async () => { await service.dispose(); vi.clearAllMocks(); });
   it.each([[null, true], ['2026-10-10T12:00:00.000Z', false], ['2026-10-10T12:00:00.000Z', undefined]] as const)('preserves expiry %s / reusable %s across creation and preview', async (value, reuse) => {
     expiresAt = value; reusable = reuse;
     expect(await service.chatServer!.createInvite({ groupId, clientId })).toEqual({ ok: true, link: shareLink, expiresAt, ...(reusable !== undefined ? { reusable } : {}) });

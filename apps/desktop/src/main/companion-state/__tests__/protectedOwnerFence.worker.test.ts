@@ -19,6 +19,14 @@ import { clearCurrentDbClient, getCurrentDbClientSnapshot, setCurrentDbClient, t
 import { createLifecycleDbClientManager } from '../../localDb/client/lifecycleDbClient.js';
 import { retainDbClient } from '../../localDb/client/pendingOperations.js';
 import { awaitProtectedOwnerClose, createProtectedOwnerFence } from '../protectedOwnerFence.js';
+import { quiescePersonalPublications } from '../personalPublicationBoundary.js';
+import {
+  blockPersonalOutreachPublications,
+  confirmPersonalOutreachOwnerWorkerTerminated,
+  installPersonalOutreachPublicationGate,
+  releasePersonalOutreachForSameOwnerRepair,
+  withPersonalOutreachPublication,
+} from '../../scheduler-host/personalOutreachPublicationGate.js';
 
 afterAll(() => fs.rmSync(fixture.root, { recursive: true, force: true }));
 
@@ -76,6 +84,95 @@ describe('owner boundary with an open worker SQLite transaction', () => {
     } finally {
       releaseRetained?.(); releaseBoundary?.(); fence.dispose();
       await manager.dispose('test-cleanup'); clearCurrentDbClient();
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  }, 20_000);
+
+  // DB tier: a real worker holds an uncommitted publication across owner
+  // teardown. Without the admission/drain boundary a new owner can become
+  // visible while the outgoing worker can still commit.
+  it.each(['switch', 'repair'] as const)(
+    '%s waits for a real in-flight publication before changing the owner generation', async (kind) => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'publication-owner-db-'));
+    const dbPath = path.join(dir, 'owner.db');
+    const drizzleDir = path.join(dir, 'migrations');
+    fs.mkdirSync(drizzleDir);
+    const manager = createLifecycleDbClientManager({
+      getCurrentDbPath: () => dbPath, closeMainDb() {}, quarantineMainDb() {},
+      createWorkerClient: options => createDbClient(options),
+      createInprocClient: async () => { throw new Error('worker required'); },
+      setCurrentDbClient, clearCurrentDbClient,
+      log: { info() {}, warn() {}, error() {} },
+    });
+    const started = Promise.withResolvers<void>();
+    const release = Promise.withResolvers<void>();
+    let releaseBoundary: (() => void) | undefined;
+    let uninstall: (() => void) | undefined;
+    let publication: Promise<unknown> | undefined;
+    try {
+      await manager.ensure('old-owner', { useInlineWorker: true, drizzleDir,
+        betterSqliteModulePath: require.resolve('better-sqlite3'), sqliteVecExtPath: path.join(dir, 'no-vector') });
+      const client = tryGetDbClient()!;
+      await client.exec('CREATE TABLE publications (body TEXT NOT NULL)');
+      commitActiveAppSession('cloud', 'old-owner');
+      const previousGeneration = getActiveAppSession().generation;
+      uninstall = installPersonalOutreachPublicationGate('old-scope', 'old-owner');
+      publication = withPersonalOutreachPublication('old-scope', async () => {
+        await client.exec('BEGIN IMMEDIATE');
+        await client.exec("INSERT INTO publications VALUES ('old-owner')");
+        started.resolve();
+        await release.promise;
+        await client.exec('COMMIT');
+      });
+      await started.promise;
+      releaseBoundary = beginAppSessionBoundary();
+      let publishedOwner = false;
+      const transition = (async () => {
+        await quiescePersonalPublications();
+        if (kind === 'switch') {
+          await manager.disposeProtectedFence('publication-owner-switch');
+          confirmPersonalOutreachOwnerWorkerTerminated();
+          await quiescePersonalPublications();
+          commitActiveAppSession('cloud', 'new-owner');
+        } else {
+          releasePersonalOutreachForSameOwnerRepair('old-scope');
+          commitActiveAppSession('cloud', 'old-owner', true);
+        }
+        publishedOwner = true;
+      })();
+      await expect(withPersonalOutreachPublication('old-scope', async () => {}))
+        .rejects.toThrow('admission is closed');
+      expect(publishedOwner).toBe(false);
+      expect(getActiveAppSession().dataOwnerId).toBe('old-owner');
+      const observer = new Database(dbPath, { readonly: true });
+      try { expect(observer.prepare('SELECT body FROM publications').all()).toEqual([]); } finally { observer.close(); }
+      release.resolve();
+      await publication;
+      await transition;
+      expect(getActiveAppSession().dataOwnerId).toBe(kind === 'switch' ? 'new-owner' : 'old-owner');
+      expect(getActiveAppSession().generation).toBeGreaterThan(previousGeneration);
+      if (kind === 'repair') {
+        expect(await client.query('SELECT body FROM publications')).toEqual([{ body: 'old-owner' }]);
+      } else {
+        expect(tryGetDbClient()).toBeNull();
+        const persisted = new Database(dbPath, { readonly: true });
+        try { expect(persisted.prepare('SELECT body FROM publications').all()).toEqual([{ body: 'old-owner' }]); }
+        finally { persisted.close(); }
+      }
+    } finally {
+      release.resolve();
+      await publication?.catch(() => {});
+      releaseBoundary?.();
+      if (uninstall) {
+        blockPersonalOutreachPublications();
+        await manager.disposeProtectedFence('test-cleanup');
+        confirmPersonalOutreachOwnerWorkerTerminated();
+        await quiescePersonalPublications();
+        uninstall();
+      } else {
+        await manager.dispose('test-cleanup');
+      }
+      clearCurrentDbClient();
       fs.rmSync(dir, { recursive: true, force: true });
     }
   }, 20_000);

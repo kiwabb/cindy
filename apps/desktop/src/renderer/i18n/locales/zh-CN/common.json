@@ -18100,6 +18100,11 @@
       "invalid": "请输入有效的日期和时间",
       "expired": "已到期"
     },
+    "personalFollowUpNotice": {
+      "title": "个人跟进",
+      "busy": "另一个个人版持有跟进或正在安全接管，普通任务仍可使用",
+      "unavailable": "无法访问个人跟进，普通任务仍可使用"
+    },
     "webhook": {
       "title": "Webhook 触发",
       "url": "接收地址",

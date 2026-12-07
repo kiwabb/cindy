@@ -65,7 +65,8 @@ import {
   setProviderOAuthTokenReader,
   setProviderViewsReader,
 } from '../provider-route';
-import { bindHostedSessionProvider, clearAllSessionProviders, getSessionProvider, setSessionProvider } from '../session-provider-store';
+import { bindHostedSessionProvider, clearAllSessionProviders, getSessionProvider, setSessionProvider,
+  registerSessionProviderChangeFence } from '../session-provider-store';
 import { registerPiProxySession } from '../pi-proxy-session-auth';
 import { decideProviderGroupFailure } from '../../provider-group/failurePolicy';
 
@@ -155,7 +156,7 @@ describe('Claude proxy routing for shared-provider guests', () => {
   });
 
   it('routes a guest request for a shared model to the shared provider and strips the token', async () => {
-    const { token } = registerGuestProviderRoute('guest-session', 'shared-a');
+    const { token } = await registerGuestProviderRoute('guest-session', 'shared-a');
     const decision = await Promise.resolve(transform(
       { model: 'shared-model' },
       ctxWith({ [GUEST_ROUTE_HEADER]: token, 'x-api-key': 'placeholder' }),
@@ -170,7 +171,7 @@ describe('Claude proxy routing for shared-provider guests', () => {
   // Unit / provider-groups §6.1: token validation alone covered stale bindings,
   // not a provider change between the async catalog check and final routing.
   it('stops group recovery when an admitted guest request finds a different session provider', async () => {
-    const { token } = registerGuestProviderRoute('guest-session', 'shared-a');
+    const { token } = await registerGuestProviderRoute('guest-session', 'shared-a');
     const request = () => Promise.resolve(transform(
       { model: 'shared-model' }, ctxWith({ [GUEST_ROUTE_HEADER]: token }),
     ));
@@ -192,7 +193,7 @@ describe('Claude proxy routing for shared-provider guests', () => {
     setCustomProviders([buildUserProvider({ id: 'shared-a', name: 'Shared', runtimes: {
       'claude-code': { baseUrl: SHARED_UPSTREAM, wireProtocol: 'anthropic-messages', models: [{ id: model, name: model }] },
     } })]);
-    const { token } = registerGuestProviderRoute('guest-session', 'shared-a');
+    const { token } = await registerGuestProviderRoute('guest-session', 'shared-a');
     await expectScopeRefusal(await transform({ model }, ctxWith({ [GUEST_ROUTE_HEADER]: token })));
   });
 
@@ -201,7 +202,7 @@ describe('Claude proxy routing for shared-provider guests', () => {
     ['a subscription-prefixed model', 'chatgpt/gpt-5.5'],
     ['an Anthropic model the shared provider does not offer', 'claude-haiku-4-5'],
   ])('refuses %s instead of re-routing it', async (_label, model) => {
-    const { token } = registerGuestProviderRoute('guest-session', 'shared-a');
+    const { token } = await registerGuestProviderRoute('guest-session', 'shared-a');
     const decision = await Promise.resolve(transform(
       { model },
       ctxWith({ [GUEST_ROUTE_HEADER]: token, 'x-api-key': 'sk-gw' }),
@@ -216,8 +217,8 @@ describe('Claude proxy routing for shared-provider guests', () => {
       ctxWith({ [GUEST_ROUTE_HEADER]: 'forged', 'x-api-key': 'sk-gw' }),
     ));
     expect(await statusOf(unknown)).toBe(401);
-    const binding = registerGuestProviderRoute('guest-session', 'shared-a');
-    binding.release();
+    const binding = await registerGuestProviderRoute('guest-session', 'shared-a');
+    await binding.release();
     const released = await Promise.resolve(transform(
       { model: 'shared-model' },
       ctxWith({ [GUEST_ROUTE_HEADER]: binding.token, 'x-api-key': 'sk-gw' }),
@@ -229,8 +230,8 @@ describe('Claude proxy routing for shared-provider guests', () => {
   // The catalog offers this model, but each person's current grant must remain the authority.
   it('isolates model grants for two people and enforces revocation on the next proxy request', async () => {
     let allowed = true;
-    const first = registerGuestProviderRoute('first-person', 'shared-a', () => allowed);
-    const second = registerGuestProviderRoute('second-person', 'shared-a', () => false);
+    const first = await registerGuestProviderRoute('first-person', 'shared-a', () => allowed);
+    const second = await registerGuestProviderRoute('second-person', 'shared-a', () => false);
     const request = (token: string) => Promise.resolve(transform(
       { model: 'shared-model' }, ctxWith({ [GUEST_ROUTE_HEADER]: token, 'x-api-key': 'placeholder' }),
     ));
@@ -253,7 +254,7 @@ describe('Claude proxy routing for shared-provider guests', () => {
         models: [{ id: 'shared-model', name: 'Standard' }, { id: 'shared-model[1m]', name: '1M' }],
       } },
     })]);
-    const { token } = registerGuestProviderRoute('guest-session', 'shared-a', model => model === granted);
+    const { token } = await registerGuestProviderRoute('guest-session', 'shared-a', model => model === granted);
     const request = (model: string) => Promise.resolve(transform(
       { model }, ctxWith({ [GUEST_ROUTE_HEADER]: token, 'x-api-key': 'placeholder' }),
     ));
@@ -271,7 +272,7 @@ describe('Claude proxy routing for shared-provider guests', () => {
     });
     provider.models['claude-code']![1]!.disabled = true;
     setCustomProviders([provider]);
-    const { token } = registerGuestProviderRoute('guest-session', 'shared-a', () => true);
+    const { token } = await registerGuestProviderRoute('guest-session', 'shared-a', () => true);
     const decision = await Promise.resolve(transform(
       { model: 'shared-model[1m]' }, ctxWith({ [GUEST_ROUTE_HEADER]: token, 'x-api-key': 'placeholder' }),
     ));
@@ -279,13 +280,13 @@ describe('Claude proxy routing for shared-provider guests', () => {
   });
 
   it('refuses a body-less request unless the shared provider is the default gateway', async () => {
-    const { token } = registerGuestProviderRoute('guest-session', 'shared-a');
+    const { token } = await registerGuestProviderRoute('guest-session', 'shared-a');
     const decision = await Promise.resolve(transform(undefined, ctxWith({ [GUEST_ROUTE_HEADER]: token })));
     await expectScopeRefusal(decision);
   });
 
   it('refuses a guest Pi request whose token belongs to another provider', async () => {
-    registerGuestProviderRoute('pi-guest', 'shared-a');
+    await registerGuestProviderRoute('pi-guest', 'shared-a');
     const disposeRoot = registerPiProxySession('pi-guest', 'root-token', () => 'shared-a');
     // 假设子代理令牌被签发给了本机的其它供应商：受邀者守门仍然拒绝。
     const disposeChild = registerPiProxySession('pi-guest', 'child-token', () => 'other-b', { scope: 'subagent-route' });
@@ -317,7 +318,7 @@ describe('Claude proxy routing for shared-provider guests', () => {
   // A loopback mismatch alone is not evidence of shared scope. Only a live
   // guest binding makes this the same scope family as the child-token refusal.
   it.each(['guest', 'owner'])('classifies a Pi token/provider mismatch for %s without changing its rejection', async trust => {
-    if (trust === 'guest') registerGuestProviderRoute('pi-mismatch', 'shared-a');
+    if (trust === 'guest') await registerGuestProviderRoute('pi-mismatch', 'shared-a');
     else setSessionProvider('pi-mismatch', 'shared-a');
     const dispose = registerPiProxySession('pi-mismatch', 'root-token', () => 'shared-a');
     try {
@@ -352,9 +353,9 @@ describe('Claude proxy routing for shared-provider guests', () => {
     const wireId = (id: string) => providerId === 'openai' ? id.replace(/^chatgpt\//, '')
       : providerId === 'xai' ? id.replace(/^xai\//, '') : id;
     let allowedModel = first.id;
-    if (trust === 'guest') registerGuestProviderRoute('pi-model-guest', providerId, async model => model === allowedModel);
+    if (trust === 'guest') await registerGuestProviderRoute('pi-model-guest', providerId, async model => model === allowedModel);
     else bindHostedSessionProvider('pi-model-guest', providerId, (id, model) => id === providerId && model === allowedModel);
-    registerGuestProviderRoute('other-person', providerId, () => false);
+    await registerGuestProviderRoute('other-person', providerId, () => false);
     const disposers = [
       registerPiProxySession('pi-model-guest', 'root-token', () => providerId),
       registerPiProxySession('pi-model-guest', 'child-token', () => providerId, { scope: 'subagent-route' }),
@@ -412,7 +413,7 @@ describe('Claude proxy routing for shared-provider guests', () => {
   it.each(['guest', 'owner'])('routes $0 compressed Pi subscription requests to the decoding handler', async trust => {
     const model = 'chatgpt/gpt-6.1-sol';
     const binding = trust === 'guest'
-      ? registerGuestProviderRoute('pi-compressed', 'openai', candidate => candidate === model)
+      ? await registerGuestProviderRoute('pi-compressed', 'openai', candidate => candidate === model)
       : bindHostedSessionProvider('pi-compressed', 'openai', (provider, candidate) => provider === 'openai' && candidate === model);
     const dispose = registerPiProxySession('pi-compressed', 'compressed-token', () => 'openai');
     try {
@@ -426,7 +427,7 @@ describe('Claude proxy routing for shared-provider guests', () => {
         url: '/codex/responses',
       });
       expect(await statusOf(decision)).toBe(204);
-    } finally { dispose(); binding.release(); }
+    } finally { dispose(); await binding.release(); }
   });
 
   it('allows an authorized owner child provider independently of the parent provider', async () => {
@@ -479,22 +480,82 @@ describe('guest provider route store', () => {
     setCustomProviders([]);
   });
 
-  it('binds the session provider, replaces an older binding and releases only its own', () => {
-    const first = registerGuestProviderRoute('s1', 'shared-a');
+  it('binds the session provider, replaces an older binding and releases only its own', async () => {
+    const first = await registerGuestProviderRoute('s1', 'shared-a');
     expect(getSessionProvider('s1')).toBe('shared-a');
     expect(guestProviderRouteForToken(first.token)).toEqual({ sessionId: 's1', providerId: 'shared-a' });
-    const second = registerGuestProviderRoute('s1', 'shared-a');
+    const second = await registerGuestProviderRoute('s1', 'shared-a');
     expect(guestProviderRouteForToken(first.token)).toBeNull();
-    first.release();
+    await first.release();
     expect(guestProviderRouteForSession('s1')).toEqual({ sessionId: 's1', providerId: 'shared-a' });
     expect(getSessionProvider('s1')).toBe('shared-a');
-    second.release();
+    await second.release();
     expect(guestProviderRouteForSession('s1')).toBeNull();
     expect(getSessionProvider('s1')).toBeNull();
   });
+  it('does not publish a replacement when its route fence fails or its owner becomes stale', async () => {
+    const first = await registerGuestProviderRoute('s1', 'shared-a');
+    const unregisterFailure = registerSessionProviderChangeFence('s1', async () => { throw new Error('drain failed'); });
+    await expect(registerGuestProviderRoute('s1', 'other-b')).rejects.toThrow('drain failed');
+    unregisterFailure();
+    expect(getSessionProvider('s1')).toBe('shared-a');
+    expect(guestProviderRouteForToken(first.token)).toEqual({ sessionId: 's1', providerId: 'shared-a' });
+    const reached = Promise.withResolvers<void>();
+    const release = Promise.withResolvers<void>();
+    const unregister = registerSessionProviderChangeFence('s1', async () => { reached.resolve(); await release.promise; });
+    let current = true;
+    try {
+      const replacing = registerGuestProviderRoute('s1', 'other-b', undefined, undefined, undefined, undefined, () => current);
+      const rejected = expect(replacing).rejects.toThrow('owner changed');
+      await reached.promise;
+      current = false;
+      release.resolve();
+      await rejected;
+      expect(getSessionProvider('s1')).toBe('shared-a');
+      expect(guestProviderRouteForToken(first.token)).toEqual({ sessionId: 's1', providerId: 'shared-a' });
+    } finally {
+      release.resolve();
+      unregister();
+      await first.release();
+    }
+  });
 
-  it('stops honouring a token once the session provider is cleared', () => {
-    const { token } = registerGuestProviderRoute('s1', 'shared-a');
+  it('does not let a draining old release erase a newer binding', async () => {
+    const first = await registerGuestProviderRoute('s1', 'shared-a');
+    const reached = Promise.withResolvers<void>();
+    const release = Promise.withResolvers<void>();
+    const unregister = registerSessionProviderChangeFence('s1', async () => { reached.resolve(); await release.promise; });
+    try {
+      const closing = first.release();
+      await reached.promise;
+      const second = await registerGuestProviderRoute('s1', 'shared-a');
+      release.resolve();
+      await closing;
+      expect(guestProviderRouteForToken(first.token)).toBeNull();
+      expect(guestProviderRouteForToken(second.token)).toEqual({ sessionId: 's1', providerId: 'shared-a' });
+      unregister();
+      await second.release();
+    } finally {
+      release.resolve();
+      unregister();
+    }
+  });
+  it('does not let a previous owner release a newly rebound provider with the same id', async () => {
+    let current = true;
+    const first = await registerGuestProviderRoute('s1', 'shared-a', undefined, undefined, undefined, undefined, () => current);
+    current = false;
+    clearAllSessionProviders();
+    setSessionProvider('s1', 'shared-a');
+    expect(guestProviderRouteForToken(first.token)).toBeNull();
+    expect(guestProviderRouteForSession('s1')).toBeNull();
+    await first.release();
+    expect(getSessionProvider('s1')).toBe('shared-a');
+  });
+
+
+
+  it('stops honouring a token once the session provider is cleared', async () => {
+    const { token } = await registerGuestProviderRoute('s1', 'shared-a');
     clearAllSessionProviders();
     expect(guestProviderRouteForToken(token)).toBeNull();
   });

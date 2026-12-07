@@ -100,7 +100,8 @@ vi.mock('../../../maker-host/session-provider-store', () => ({
   getSessionProvider: mocks.getSessionProvider,
   normalizeSessionProviderId: (providerId: string | null | undefined) =>
     providerId === undefined ? undefined : providerId?.trim() || null,
-  setSessionProvider: mocks.setSessionProvider,
+  setSessionProviderAfterFence: mocks.setSessionProvider,
+  fenceSessionRouteChange: vi.fn(async () => {}),
 }));
 vi.mock('../../../maker-ipc/runtimeSetModel', async (importOriginal) => {
   const actual = await importOriginal<typeof import('../../../maker-ipc/runtimeSetModel')>();

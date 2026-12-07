@@ -27,7 +27,7 @@ import { canRecoverUndeliveredOrcaReport } from '../../../shared/sharedTaskRecov
 import { AutoResumeBookkeeping } from '../autoResumeBookkeeping.js';
 import { createInterruptedTurnAutoResumeHooks } from '../interruptedTurnAutoResumeHooks.js';
 import { ProviderGroupUsageLimitError, providerGroupSwitchCause } from '../../provider-group/failurePolicy.js';
-import { SUPERSEDE_ASYNC_QUESTIONS, type Session } from '@cindy/maker-core';
+import { SUPERSEDE_ASYNC_QUESTIONS, Session } from '@cindy/maker-core';
 import { createSessionBindingLifecycle, createSessionCloseTeardown } from '../sessionBindingLifecycle.js';
 import { captureProductTurnFailureOwner, createDeferredProductTurnFailureGate } from '../productTurnFailureOwner.js';
 import { createProviderGroupHeldRecovery, createProviderGroupHeldTurnErrors } from '../../provider-group/heldTurnErrors.js';
@@ -50,6 +50,14 @@ import {
   createPiTranslateContext, disposePiTranslateContext, translatePiEvent,
 } from '../../../../../../packages/maker-core/src/agents/pi/translator.js';
 import type { AgentEvent } from '../../../../../../packages/maker-core/src/types/events.js';
+import { createAsyncQueue } from '../../../../../../packages/maker-core/src/agents/shared/async-queue.js';
+import type { AgentSessionHandle } from '../../../../../../packages/maker-core/src/agents/base-agent.js';
+import {
+  beginPersonalSessionTransition, blockPersonalOutreachPublications,
+  confirmPersonalOutreachOwnerWorkerTerminated, drainPersonalOutreachPublications,
+  installPersonalOutreachPublicationGate, withPersonalOutreachPublication,
+} from '../../scheduler-host/personalOutreachPublicationGate.js';
+import { createDbTransportError, DB_TRANSPORT_OUTCOME_UNKNOWN } from '../../localDb/client/DbTransport.js';
 import type { Logger } from '../../../../../../packages/maker-core/src/interfaces/logger.js';
 import {
   InterruptedTurnAutoResumeGuard, INTERRUPTED_TURN_MAX_CONSECUTIVE_ATTEMPTS,
@@ -1080,6 +1088,49 @@ describe('discarding the welcome an unfinished meeting queued', () => {
 });
 
 describe('AgentInputCoordinator Orca priority queue transactions', () => {
+  it('does not persist a pause when authorization expires while the fence drains', async () => {
+    const h = createHarness(), sid = 'pause-fence';
+    const entered = Promise.withResolvers<void>(), release = Promise.withResolvers<void>();
+    vi.spyOn(h.coordinator, 'setExecutionPausedFenced').mockImplementationOnce(async (_id, _paused, guard) => {
+      entered.resolve();
+      await release.promise;
+      await guard?.();
+    });
+    let current = true;
+    const persist = vi.fn(async () => {});
+    const action = runSessionExecutionAction({ targetSessionId: sid, action: 'pause',
+      beforeMutation: async () => { if (!current) throw new Error('expired'); } },
+      { coordinator: h.coordinator, persist, compact: async () => {} });
+    const outcome = expect(action).rejects.toThrow('expired');
+    await entered.promise;
+    expect(persist).not.toHaveBeenCalled();
+    current = false;
+    release.resolve();
+    await outcome;
+    expect(persist).not.toHaveBeenCalled();
+  });
+
+  it('waits for the resume fence before persisting and reporting resumed queue state', async () => {
+    const h = createHarness(), sid = 'resume-fence';
+    const entered = Promise.withResolvers<void>(), release = Promise.withResolvers<void>();
+    const resume = h.coordinator.resumeFenced.bind(h.coordinator);
+    vi.spyOn(h.coordinator, 'resumeFenced').mockImplementationOnce(async id => {
+      entered.resolve();
+      await release.promise;
+      return resume(id);
+    });
+    const persist = vi.fn(async () => {});
+    let settled = false;
+    const result = runSessionExecutionAction({ targetSessionId: sid, action: 'resume', beforeMutation: async () => {} },
+      { coordinator: h.coordinator, persist, compact: async () => {} }).then(value => { settled = true; return value; });
+    await entered.promise;
+    expect(persist).not.toHaveBeenCalled();
+    expect(settled).toBe(false);
+    release.resolve();
+    await expect(result).resolves.toMatchObject({ ok: true, result: { executionPaused: false, queuePaused: false } });
+    expect(persist).toHaveBeenCalledOnce();
+  });
+
   // Unit / second-round control findings: exercise the real action transaction,
   // coordinator and SharedPermission. Prior tests resumed only queued messages.
   it('releases a held permission on resume and excludes paused time from its timeout', async () => {
@@ -2070,6 +2121,8 @@ function createHarness(opts?: {
   awaitQueuePersistence?: AgentInputCoordinatorDeps['awaitQueuePersistence'];
   getRecoveryContextSnapshot?: (sessionId: string, userClientId: string) => Promise<RecoveryContextSnapshot>;
   providerGroupSwitchCandidate?: AgentInputCoordinatorDeps['providerGroupSwitchCandidate'];
+  inputPublicationFenceEnabled?: AgentInputCoordinatorDeps['inputPublicationFenceEnabled'];
+  beginInputPublicationTransition?: AgentInputCoordinatorDeps['beginInputPublicationTransition'];
 }) {
   let running = false;
   let liveRunningOverride: boolean | null | 'unknown' = null;
@@ -2217,6 +2270,8 @@ function createHarness(opts?: {
   >(async () => []);
   const rewindPersistedUserMessageAfterClear = vi.fn(async (_sessionId: string, _clientId: string) => {});
   const coordinator = new AgentInputCoordinator({
+    inputPublicationFenceEnabled: opts?.inputPublicationFenceEnabled,
+    beginInputPublicationTransition: opts?.beginInputPublicationTransition,
     rewindPersistedUserMessageAfterClear,
     sendToAgent,
     steerToAgent,
@@ -2430,6 +2485,378 @@ function createHarness(opts?: {
     },
   };
 }
+
+// Unit: a provider's real Session event stream and the input coordinator must
+// not publish a terminal or queue mutation while a prior message commit is
+// admitted. The smallest race is one stopped provider and one open transaction.
+describe('personal publication input boundary', () => {
+  function createFencedHarness() {
+    const scope = 'owner:1';
+    const uninstall = installPersonalOutreachPublicationGate(scope, 'owner');
+    const h = createHarness({
+      inputPublicationFenceEnabled: () => true,
+      beginInputPublicationTransition: sessionId => ({
+        ...beginPersonalSessionTransition(scope, sessionId),
+        isCurrent: () => true,
+      }),
+    });
+    return { h, scope, uninstall };
+  }
+
+  it('blocks queued input withdrawal until an already admitted publish settles', async () => {
+    const { h, scope, uninstall } = createFencedHarness();
+    const sessionId = 'queued-input';
+    const commit = deferred<void>();
+    h.setRunning(true);
+    try {
+      await h.coordinator.enqueueFenced(sessionId, makeItem('queued', 'hello'));
+      const publication = withPersonalOutreachPublication(scope, () => commit.promise,
+        { sessionId, scheduleId: 'schedule' });
+      const removal = h.coordinator.removeFenced(sessionId, 'queued');
+      expect(h.coordinator.getQueueControlSnapshot(sessionId).pendingQueue.map(item => item.clientId)).toEqual(['queued']);
+      await expect(withPersonalOutreachPublication(scope, async () => {}, { sessionId, scheduleId: 'schedule' }))
+        .rejects.toThrow('admission is closed');
+      commit.resolve();
+      await publication;
+      await removal;
+      expect(h.coordinator.getQueueControlSnapshot(sessionId).pendingQueue).toEqual([]);
+    } finally {
+      commit.resolve();
+      blockPersonalOutreachPublications();
+      confirmPersonalOutreachOwnerWorkerTerminated();
+      await drainPersonalOutreachPublications();
+      uninstall();
+    }
+  });
+
+  it('does not dispatch an input queued before Stop while publication is in flight', async () => {
+    const { h, scope, uninstall } = createFencedHarness();
+    const sessionId = 'enqueue-stop';
+    const commit = deferred<void>();
+    try {
+      const publication = withPersonalOutreachPublication(scope, () => commit.promise,
+        { sessionId, scheduleId: 'schedule' });
+      const input = h.coordinator.enqueueFenced(sessionId, makeItem('new', 'work'));
+      const rejectedInput = expect(input).rejects.toThrow('TRANSITION_STALE');
+      const stopping = h.coordinator.stopFenced(sessionId);
+      expect(h.abortSession).toHaveBeenCalledOnce();
+      expect(h.sendToAgent).not.toHaveBeenCalled();
+      expect(h.coordinator.getQueueControlSnapshot(sessionId).pendingQueue).toEqual([]);
+      commit.resolve();
+      await publication;
+      await rejectedInput;
+      await stopping;
+      expect(h.sendToAgent).not.toHaveBeenCalled();
+    } finally {
+      commit.resolve();
+      blockPersonalOutreachPublications();
+      confirmPersonalOutreachOwnerWorkerTerminated();
+      await drainPersonalOutreachPublications();
+      uninstall();
+    }
+  });
+
+  it('keeps a paused queue paused until the in-flight publication commits', async () => {
+    const { h, scope, uninstall } = createFencedHarness();
+    const sessionId = 'resume-after-commit';
+    const commit = deferred<void>();
+    h.setRunning(true);
+    try {
+      await h.coordinator.enqueueFenced(sessionId, makeItem('pending', 'work'));
+      await h.coordinator.stopFenced(sessionId, { keepQueue: true, pauseQueue: true });
+      expect(h.coordinator.getProjection(sessionId).queuePaused).toBe(true);
+      const publication = withPersonalOutreachPublication(scope, () => commit.promise,
+        { sessionId, scheduleId: 'schedule' });
+      const resuming = h.coordinator.resumeFenced(sessionId);
+      expect(h.coordinator.getProjection(sessionId).queuePaused).toBe(true);
+      commit.resolve();
+      await publication;
+      await resuming;
+      expect(h.coordinator.getProjection(sessionId).queuePaused).toBe(false);
+    } finally {
+      commit.resolve();
+      blockPersonalOutreachPublications();
+      confirmPersonalOutreachOwnerWorkerTerminated();
+      await drainPersonalOutreachPublications();
+      uninstall();
+    }
+  });
+
+  it('holds clear generation and queued input until the admitted publication commits', async () => {
+    const { h, scope, uninstall } = createFencedHarness();
+    const sessionId = 'clear-after-commit';
+    const commit = deferred<void>();
+    h.setRunning(true);
+    try {
+      await h.coordinator.enqueueFenced(sessionId, makeItem('pending', 'work'));
+      const generation = h.coordinator.getGeneration(sessionId);
+      const inputSignal = h.coordinator.getInputAbortSignal(sessionId);
+      const publication = withPersonalOutreachPublication(scope, () => commit.promise,
+        { sessionId, scheduleId: 'schedule' });
+      const clearing = h.coordinator.clearSessionFenced(sessionId);
+      expect(inputSignal.aborted).toBe(true);
+      expect(h.coordinator.getGeneration(sessionId)).toBe(generation);
+      expect(h.coordinator.getQueueControlSnapshot(sessionId).pendingQueue).toHaveLength(1);
+      commit.resolve();
+      await publication;
+      await clearing;
+      expect(h.coordinator.getGeneration(sessionId)).toBe(generation + 1);
+      expect(h.coordinator.getQueueControlSnapshot(sessionId).pendingQueue).toEqual([]);
+    } finally {
+      commit.resolve();
+      blockPersonalOutreachPublications();
+      confirmPersonalOutreachOwnerWorkerTerminated();
+      await drainPersonalOutreachPublications();
+      uninstall();
+    }
+  });
+
+  it('does not publish execution pause until the previous publication commits', async () => {
+    const { h, scope, uninstall } = createFencedHarness();
+    const sessionId = 'pause-after-commit';
+    const commit = deferred<void>();
+    try {
+      const publication = withPersonalOutreachPublication(scope, () => commit.promise,
+        { sessionId, scheduleId: 'schedule' });
+      const pause = h.coordinator.setExecutionPausedFenced(sessionId, true);
+      expect(h.coordinator.isExecutionPaused(sessionId)).toBe(false);
+      commit.resolve();
+      await publication;
+      await pause;
+      expect(h.coordinator.isExecutionPaused(sessionId)).toBe(true);
+    } finally {
+      commit.resolve();
+      blockPersonalOutreachPublications();
+      confirmPersonalOutreachOwnerWorkerTerminated();
+      await drainPersonalOutreachPublications();
+      uninstall();
+    }
+  });
+
+  it('does not remove a same-client-id replacement after waiting for publication', async () => {
+    const { h, scope, uninstall } = createFencedHarness();
+    const sessionId = 'replacement';
+    const commit = deferred<void>();
+    h.setRunning(true);
+    try {
+      await h.coordinator.enqueueFenced(sessionId, makeItem('same-id', 'original'));
+      const original = h.coordinator.getQueueControlSnapshot(sessionId).pendingQueue[0];
+      const publication = withPersonalOutreachPublication(scope, () => commit.promise,
+        { sessionId, scheduleId: 'schedule' });
+      const removal = h.coordinator.removeFenced(sessionId, 'same-id', () =>
+        h.coordinator.getQueueControlSnapshot(sessionId).pendingQueue[0] === original);
+      h.coordinator.updateText(sessionId, 'same-id', 'replacement');
+      commit.resolve();
+      await publication;
+      await removal;
+      expect(h.coordinator.getQueueControlSnapshot(sessionId).pendingQueue[0]?.text).toBe('replacement');
+    } finally {
+      commit.resolve();
+      blockPersonalOutreachPublications();
+      confirmPersonalOutreachOwnerWorkerTerminated();
+      await drainPersonalOutreachPublications();
+      uninstall();
+    }
+  });
+
+  it('retains provider terminal and status payloads in their original order', async () => {
+    const { h, scope, uninstall } = createFencedHarness();
+    const sessionId = 'event-order';
+    const commit = deferred<void>();
+    const events = [
+      { type: 'status', data: { status: 'idle' } },
+      { type: 'error', data: { message: 'interrupted', isTerminal: true } },
+      { type: 'done', data: { status: 'cancelled' } },
+    ];
+    const delivered: typeof events = [];
+    try {
+      const publication = withPersonalOutreachPublication(scope, () => commit.promise,
+        { sessionId, scheduleId: 'schedule' });
+      const stopping = h.coordinator.stopFenced(sessionId);
+      await expect(withPersonalOutreachPublication(scope, async () => {}, { sessionId, scheduleId: 'schedule' }))
+        .rejects.toThrow('admission is closed');
+      for (const event of events) {
+        expect(h.coordinator.bufferInputTerminalEvent(sessionId, event, () => delivered.push(event))).toBe(true);
+      }
+      expect(delivered).toEqual([]);
+      commit.resolve();
+      await publication;
+      await stopping;
+      await flush();
+      expect(delivered).toEqual(events);
+      expect(delivered[0]).toBe(events[0]);
+      expect(delivered[1]).toBe(events[1]);
+      expect(delivered[2]).toBe(events[2]);
+    } finally {
+      commit.resolve();
+      blockPersonalOutreachPublications();
+      confirmPersonalOutreachOwnerWorkerTerminated();
+      await drainPersonalOutreachPublications();
+      uninstall();
+    }
+  });
+
+  it('rechecks input authorization after the publication drain and before taking queue ownership', async () => {
+    const scope = 'owner:1';
+    const uninstall = installPersonalOutreachPublicationGate(scope, 'owner');
+    let current = true;
+    const h = createHarness({
+      inputPublicationFenceEnabled: () => true,
+      beginInputPublicationTransition: sessionId => ({
+        ...beginPersonalSessionTransition(scope, sessionId), isCurrent: () => current,
+      }),
+    });
+    const commit = deferred<void>();
+    try {
+      const publication = withPersonalOutreachPublication(scope, () => commit.promise,
+        { sessionId: 'owner-change', scheduleId: 'schedule' });
+      const owned = vi.fn();
+      const input = h.coordinator.enqueueFenced('owner-change', makeItem('new', 'work'), { onQueueOwned: owned });
+      current = false;
+      commit.resolve();
+      await publication;
+      await expect(input).rejects.toThrow('TRANSITION_STALE');
+      expect(owned).not.toHaveBeenCalled();
+      expect(h.coordinator.getQueueControlSnapshot('owner-change').pendingQueue).toEqual([]);
+    } finally {
+      commit.resolve();
+      blockPersonalOutreachPublications();
+      confirmPersonalOutreachOwnerWorkerTerminated();
+      await drainPersonalOutreachPublications();
+      uninstall();
+    }
+  });
+
+  it('retains and publishes a queued input if its ownership callback fails', async () => {
+    const { h, uninstall } = createFencedHarness();
+    h.setRunning(true);
+    try {
+      const failure = new Error('receipt failed');
+      await expect(h.coordinator.enqueueFenced('owned', makeItem('owned-id', 'work'), {
+        onQueueOwned: () => { throw failure; },
+      })).rejects.toBe(failure);
+      expect(h.coordinator.getQueueControlSnapshot('owned').pendingQueue.map(item => item.clientId)).toEqual(['owned-id']);
+      expect(h.emitProjection).toHaveBeenCalled();
+    } finally {
+      blockPersonalOutreachPublications();
+      confirmPersonalOutreachOwnerWorkerTerminated();
+      await drainPersonalOutreachPublications();
+      uninstall();
+    }
+  });
+
+  it('does not replay an old owner terminal into a replacement owner after the commit settles', async () => {
+    const scope = 'owner:1';
+    const uninstall = installPersonalOutreachPublicationGate(scope, 'owner');
+    let current = true;
+    const h = createHarness({
+      inputPublicationFenceEnabled: () => true,
+      beginInputPublicationTransition: sessionId => ({
+        ...beginPersonalSessionTransition(scope, sessionId), isCurrent: () => current, isSameOwner: () => current,
+      }),
+    });
+    const commit = deferred<void>();
+    const delivered = vi.fn();
+    try {
+      const publication = withPersonalOutreachPublication(scope, () => commit.promise,
+        { sessionId: 'owner-change-stop', scheduleId: 'schedule' });
+      const stopping = h.coordinator.stopFenced('owner-change-stop');
+      const rejected = expect(stopping).rejects.toThrow('TRANSITION_STALE');
+      expect(h.coordinator.bufferInputTerminalEvent('owner-change-stop', { type: 'done' }, delivered)).toBe(true);
+      current = false;
+      commit.resolve();
+      await publication;
+      await rejected;
+      expect(delivered).not.toHaveBeenCalled();
+      expect(h.coordinator.bufferInputTerminalEvent('owner-change-stop', { type: 'done' }, delivered)).toBe(false);
+    } finally {
+      commit.resolve();
+      blockPersonalOutreachPublications();
+      confirmPersonalOutreachOwnerWorkerTerminated();
+      await drainPersonalOutreachPublications();
+      uninstall();
+    }
+  });
+
+  it.each(['commit', 'lost-response'] as const)(
+    'dispatches provider Stop immediately and retains its terminal through timeout (%s)', async (result) => {
+    vi.useFakeTimers();
+    const { h, scope, uninstall } = createFencedHarness();
+    const sessionId = 'stopped-input';
+    const commit = deferred<void>();
+    const db = new Database(':memory:');
+    db.exec("CREATE TABLE publications (body TEXT); BEGIN IMMEDIATE; INSERT INTO publications VALUES ('committed')");
+    const queue = createAsyncQueue<AgentEvent>();
+    let aborts = 0;
+    const handle = {
+      id: 'provider', agentKind: 'pi', model: 'm',
+      events: () => queue,
+      setInteractionResolver() {},
+      abort: async () => {
+        aborts++;
+        if (aborts === 1) queue.push({ type: 'done', source: 'pi', data: { status: 'cancelled' } });
+      },
+      close: async () => { queue.end(); },
+    } as unknown as AgentSessionHandle;
+    const logger = { trace() {}, debug() {}, info() {}, warn() {}, error() {}, fatal() {},
+      child() { return logger; } };
+    const session = new Session({ id: sessionId, agentKind: 'pi', workDir: '/repo', handle,
+      capabilities: {} as never, logger: logger as Logger, turnStallMs: 0 });
+    const delivered: AgentEvent[] = [];
+    let providerObserved = false;
+    session.onEvent(event => {
+      providerObserved = true;
+      const deliver = () => {
+        delivered.push(event);
+        if (event.type === 'done') h.coordinator.onTurnEvent(sessionId, 'done');
+      };
+      if (!h.coordinator.bufferInputTerminalEvent(sessionId, event, deliver)) deliver();
+    });
+    h.abortSession.mockImplementation(() => session.abort());
+    const publication = withPersonalOutreachPublication(scope, async () => {
+      await commit.promise;
+      db.exec('COMMIT');
+      if (result === 'lost-response') {
+        throw createDbTransportError(DB_TRANSPORT_OUTCOME_UNKNOWN, 'response lost after commit');
+      }
+    }, { sessionId, scheduleId: 'schedule' });
+    const publicationResult = publication.catch(error => error);
+    try {
+      const stopping = h.coordinator.stopFenced(sessionId);
+      expect(aborts).toBe(1);
+      await flush();
+      expect(providerObserved).toBe(true);
+      expect(delivered).toEqual([]);
+      const timedOut = expect(stopping).rejects.toMatchObject({ code: 'PERSONAL_INPUT_PUBLICATION_OUTCOME_UNKNOWN' });
+      await vi.advanceTimersByTimeAsync(5_000);
+      await timedOut;
+      expect(delivered).toEqual([]);
+      commit.resolve();
+      await publicationResult;
+      await flush();
+      if (result === 'lost-response') {
+        expect(delivered).toEqual([]);
+        blockPersonalOutreachPublications();
+        confirmPersonalOutreachOwnerWorkerTerminated();
+        await h.coordinator.stopFenced(sessionId);
+      }
+      await flush();
+      expect(delivered).toHaveLength(1);
+      expect(delivered[0]).toMatchObject({ type: 'done', data: { status: 'cancelled' } });
+      expect(db.prepare('SELECT body FROM publications').all()).toEqual([{ body: 'committed' }]);
+    } finally {
+      commit.resolve();
+      await publicationResult;
+      await session.close();
+      blockPersonalOutreachPublications();
+      confirmPersonalOutreachOwnerWorkerTerminated();
+      await drainPersonalOutreachPublications();
+      uninstall();
+      db.close();
+      vi.useRealTimers();
+    }
+  });
+});
 
 describe('async question input admission', () => {
   it.each(['send', 'steer'] as const)('passes question identity through ordinary %s admission and persistence', async (action) => {

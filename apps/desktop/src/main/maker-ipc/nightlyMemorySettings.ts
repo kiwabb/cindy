@@ -5,7 +5,7 @@ type Worker = ReturnType<typeof createProtectedMemoryWorkerService>;
 type Model = NightlyMemoryStatus['models'][number];
 
 /** Catalog lookup is local-only and must never discover, create or substitute a route. */
-export function createNightlyMemorySettings(worker: Worker, listModels: () => Promise<Model[]>) {
+export function createNightlyMemorySettings(worker: Worker, listModels: () => Promise<Model[]>, independentAuthorization: () => boolean = () => false) {
   async function get(botId: string): Promise<NightlyMemoryStatus> {
     // Read authority first so a provider outage cannot conceal whether revocation is needed.
     const status = await worker.nightlyStatus(botId);
@@ -29,6 +29,10 @@ export function createNightlyMemorySettings(worker: Worker, listModels: () => Pr
       }
       const models = await listModels();
       if (!models.some(model => model.id === configuration.model)) throw Error('NIGHTLY_MODEL_UNAVAILABLE');
+      if (independentAuthorization()) {
+        const status = await worker.nightlySet(botId, revision, revision, configuration, undefined, true);
+        return { ...status, available: true, models };
+      }
       const binding = await worker.bind(botId);
       let selection = await binding.selection();
       if (!selection.active || selection.binding?.ownerEpoch !== binding.ownerEpoch

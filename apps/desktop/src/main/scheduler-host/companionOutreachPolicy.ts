@@ -28,6 +28,13 @@ export type CompanionOutreachEvent = {
   autonomous?: boolean;
 };
 
+/** Exclusive commit deadline, including the next Shanghai quiet-hours boundary. */
+export function companionOutreachPublicationDeadline(event: CompanionOutreachEvent, now: number): number {
+  const shanghaiDayStart = Math.floor((now + 8 * HOUR_MS) / (24 * HOUR_MS)) * 24 * HOUR_MS - 8 * HOUR_MS;
+  const quietStart = shanghaiDayStart + (event.autonomous ? 24 : 22) * HOUR_MS;
+  return Math.min(event.occurredAt + MAX_EVENT_AGE_MS, event.expiresAt ?? Infinity, quietStart);
+}
+
 export type CompanionOutreachDecision = 'allow' | 'disabled' | 'not-home' | 'busy'
   | 'no-fresh-event' | 'duplicate' | 'quiet-hours' | 'daily-limit' | 'minimum-spacing';
 

@@ -66,6 +66,20 @@ function fixture(queue: boolean) {
 }
 
 describe('MCP App message input and dispatch', () => {
+  it('waits for queued admission and propagates a rejected fence', async () => {
+    const f = fixture(true);
+    const entered = Promise.withResolvers<void>();
+    const fence = Promise.withResolvers<void>();
+    f.deps.enqueue.mockImplementationOnce(() => { entered.resolve(); return fence.promise; });
+    let settled = false;
+    const send = f.send().finally(() => { settled = true; });
+    const result = expect(send).rejects.toThrow('admission failed');
+    await entered.promise;
+    expect(settled).toBe(false);
+    fence.reject(new Error('admission failed'));
+    await result;
+  });
+
   // C06: only plugin cards used an opaque server hash as the visible sender.
   // Unit, production sender: one Host-stamped card, direct and queued delivery.
   it.each([false, true])('uses the card plugin name without changing external provenance (queue=%s)', async (queue) => {

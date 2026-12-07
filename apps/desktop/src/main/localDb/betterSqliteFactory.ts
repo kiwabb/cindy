@@ -92,7 +92,7 @@ function runtimeProcessEnv(): EnvLike {
 // createRequire 绑定到本 bundle 文件位置 —— 与主进程静态 `import Database from 'better-sqlite3'`
 // 同一解析上下文,所以这里 resolve 出来的路径在 dev / packaged 都指向真正被加载的那份
 // better-sqlite3 (packaged 下是 app.asar.unpacked/node_modules/better-sqlite3/...)。
-const moduleEntryRequire = createRequire(import.meta.url);
+const moduleEntryRequire = createRequire(typeof __filename === 'string' ? __filename : import.meta.url);
 
 /**
  * 解析 better-sqlite3 入口 JS 的绝对路径,用于跨 worker_threads 传递。

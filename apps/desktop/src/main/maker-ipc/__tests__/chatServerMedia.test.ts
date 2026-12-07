@@ -10,6 +10,7 @@ vi.mock('../../device-link/remoteMediaPersistentCache.js', () => ({
 }));
 vi.mock('../../localDb/client/current.js', () => ({ getDbClient: () => ({ drizzle: {} }) }));
 vi.mock('../../appSessionState.js', () => ({ ownerScopedUserDataPath: () => '/unused-test-owner' }));
+vi.mock('../../companion-cloud/memoryCloudGate.js', () => ({ withMemoryCloudGate: <T>(_botId: string, work: () => Promise<T>) => work() }));
 vi.mock('../botGroupAttachments.js', () => ({ safeAttachmentFileName: (name: string) => name }));
 import { createChatMedia } from '../chatServerMedia.js';
 import type { ChatApi } from '../chatServerMigration.js';

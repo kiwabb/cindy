@@ -44,11 +44,11 @@ export async function teammateStoreMemoryDirs(ownerRoot: string, botId: string):
 }
 
 /** Before a take-over replaces it: the project's memories, skills and rules (its other files stay as they are). */
-export async function backupTeammateProject(ownerRoot: string, botId: string, target: string): Promise<void> {
+export async function backupTeammateProject(ownerRoot: string, botId: string, target: string, excludeMemory = false): Promise<void> {
   if (!await readTeammateProjectMode(botId)) return;
   const workspace = teammateWorkspace(ownerRoot, botId);
   const copies: Array<[string, string]> = [
-    [teammateProjectMemoryDir(workspace), 'project-memories'],
+    ...(!excludeMemory ? [[teammateProjectMemoryDir(workspace), 'project-memories'] as [string, string]] : []),
     [path.join(workspace, '.agents', 'skills'), 'project-skills'],
     [path.join(workspace, RULES_FILE), `project-${RULES_FILE}`],
   ];

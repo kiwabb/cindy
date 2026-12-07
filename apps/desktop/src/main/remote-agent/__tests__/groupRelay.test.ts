@@ -155,7 +155,7 @@ function fakeAgentHost(name: string, started: Started[], options: {
       ...options.modelAccess,
     },
     ...(options.guestRelayCapable === false ? {} : {
-      bindGuestProviderRoute: options.bindGuestProviderRoute ?? (async () => ({ routeToken: 'route', modelIds: ['claude-opus'], release: () => {} })),
+      bindGuestProviderRoute: options.bindGuestProviderRoute ?? (async () => ({ routeToken: 'route', modelIds: ['claude-opus'], release: async () => {} })),
     }),
     ...(options.purge ? { purgeHostedTranscripts: options.purge } : {}),
     ...(options.groupRelay ? { groupRelay: options.groupRelay } : {}),

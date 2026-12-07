@@ -18340,6 +18340,11 @@
       "invalid": "Introduce una fecha y hora válidas",
       "expired": "Vencida"
     },
+    "personalFollowUpNotice": {
+      "title": "Seguimientos personales",
+      "busy": "Otra versión personal tiene los seguimientos o se están transfiriendo de forma segura. Las tareas normales siguen disponibles.",
+      "unavailable": "No se pudo acceder a los seguimientos personales. Las tareas normales siguen disponibles."
+    },
     "webhook": {
       "title": "Activador de Webhook",
       "url": "Dirección de recepción",

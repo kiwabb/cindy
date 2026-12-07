@@ -16,6 +16,7 @@ import {
   parseFilename,
   type MakerMemoryStore,
   type MemoryRecord,
+  type WriteOptions,
 } from '@cindy/maker-core';
 
 import {
@@ -166,6 +167,55 @@ function readExpected(value: unknown): string {
   }
   return value;
 }
+
+interface PreparedRawMemory {
+  filename: string;
+  type: WriteOptions['type'];
+  title: string;
+  description: string;
+  body: string;
+  exact: boolean;
+}
+function prepareRawMemory(rawFilename: unknown, raw: string): PreparedRawMemory {
+  const { filename, type, slug: name } = readRawFilename(rawFilename);
+  const parsed = matter(raw);
+  const data = parsed.data as { title?: unknown; description?: unknown; bodyLength?: unknown };
+  const title = typeof data.title === 'string' && data.title.trim() ? data.title.trim().slice(0, BOT_MEMORY_TITLE_MAX) : name;
+  const exact = Number.isSafeInteger(data.bodyLength) && parsed.content.length === (data.bodyLength as number) + 1 && parsed.content.endsWith('\n');
+  const body = exact ? parsed.content.slice(0, -1) : parsed.content.trim();
+  if (!body) throwIpcError('INVALID_PARAMS', 'Invalid memory content');
+  const description = typeof data.description === 'string' && data.description.trim()
+    ? data.description.trim().slice(0, DESCRIPTION_MAX) : botMemoryDescriptionFromBody(body) || title;
+  return { filename, type, title, description, body, exact };
+}
+
+async function applyRawMemory(store: BotMemoryStore, input: PreparedRawMemory, assertCurrent: () => void): Promise<void> {
+  assertCurrent();
+  const existing = await store.read(input.filename).catch((error: unknown) => {
+    if (error instanceof MemoryError && error.code === 'not-found') return null;
+    throw error;
+  });
+  assertCurrent();
+  await store.write({ type: input.type, name: input.filename, title: input.title, description: input.description, body: input.body,
+    mode: existing ? 'update' : 'create', preserveBody: input.exact }).catch(translateStoreError);
+  assertCurrent();
+}
+
+/** Caller owns the complete bot/owner critical section and schedules any runtime refresh. */
+export async function restoreRawBotMemory(store: BotMemoryStore, filename: string, raw: string, assertCurrent: () => void): Promise<void> {
+  await applyRawMemory(store, prepareRawMemory(filename, raw), assertCurrent);
+}
+
+export async function removeRawBotMemory(store: BotMemoryStore, rawFilename: string, assertCurrent: () => void): Promise<void> {
+  const { filename } = readRawFilename(rawFilename);
+  assertCurrent();
+  await store.delete(filename).catch((error: unknown) => {
+    if (error instanceof MemoryError && error.code === 'not-found') return;
+    translateStoreError(error);
+  });
+  assertCurrent();
+}
+
 
 export function createBotMemoryService(deps: BotMemoryServiceDeps) {
   const locks = new Map<string, Promise<unknown>>();
@@ -344,26 +394,11 @@ export function createBotMemoryService(deps: BotMemoryServiceDeps) {
      * Goes through the store so MEMORY.md, FTS and the runtime refresh stay consistent.
      */
     async restoreRaw(botId: string, rawFilename: unknown, raw: string): Promise<void> {
-      const { filename, type, slug: name } = readRawFilename(rawFilename);
-      const parsed = matter(raw);
-      const data = parsed.data as { title?: unknown; description?: unknown; bodyLength?: unknown };
-      const title = typeof data.title === 'string' && data.title.trim() ? data.title.trim().slice(0, BOT_MEMORY_TITLE_MAX) : name;
-      const exact = Number.isSafeInteger(data.bodyLength) && parsed.content.length === (data.bodyLength as number) + 1 && parsed.content.endsWith('\n');
-      const body = exact ? parsed.content.slice(0, -1) : parsed.content.trim();
-      if (!body) throwIpcError('INVALID_PARAMS', 'Invalid memory content');
-      const description = typeof data.description === 'string' && data.description.trim()
-        ? data.description.trim().slice(0, DESCRIPTION_MAX) : botMemoryDescriptionFromBody(body) || title;
+      const prepared = prepareRawMemory(rawFilename, raw);
+      const { filename } = prepared;
       const { store, owner } = await storeOf(botId);
       await serialized(`${botId}/${filename}`, async () => {
-        owner.assertCurrent?.();
-        const existing = await store.read(filename).catch((error: unknown) => {
-          if (error instanceof MemoryError && error.code === 'not-found') return null;
-          throw error;
-        });
-        // 传完整文件名: 恢复要原样重建旧分片 (可能带 <type>- 前缀), 不能当成新 slug
-        await store.write({ type, name: filename, title, description, body,
-          mode: existing ? 'update' : 'create', preserveBody: exact }).catch(translateStoreError);
-        owner.assertCurrent?.();
+        await applyRawMemory(store, prepared, () => owner.assertCurrent?.());
       });
       scheduleRefresh(owner);
     },
@@ -373,10 +408,7 @@ export function createBotMemoryService(deps: BotMemoryServiceDeps) {
       const { filename } = readRawFilename(rawFilename);
       const { store, owner } = await storeOf(botId);
       await serialized(`${botId}/${filename}`, async () => {
-        await store.delete(filename).catch((error: unknown) => {
-          if (error instanceof MemoryError && error.code === 'not-found') return;
-          translateStoreError(error);
-        });
+        await removeRawBotMemory(store, filename, () => owner.assertCurrent?.());
       });
       scheduleRefresh(owner);
     },

@@ -517,7 +517,7 @@ export interface ContextOverflowRolloverDeps {
       sourceCapabilitySelectionText: string;
     },
   ): Promise<{ accepted: boolean }>;
-  getRecoveryAbortSignal?(sessionId: string): AbortSignal;
+  getRecoveryAbortSignal?(sessionId: string, signal: AbortSignal): AbortSignal | Promise<AbortSignal>;
   /**
    * Read persisted learning for the exact connection/wire-model/route.
    * A live runtime receipt separately confirms whether it actually loaded the fix.
@@ -537,7 +537,7 @@ export interface ContextOverflowRolloverDeps {
   ): Promise<boolean> | boolean;
   /** Synchronous: external dispatch may release its turn marker on this same terminal event. */
   hasExternalRecoveryOwner?(sessionId: string): boolean;
-  onRebuilt?(sessionId: string): void;
+  onRebuilt?(sessionId: string, signal?: AbortSignal): void | Promise<void>;
   withSessionLock?<T>(sessionId: string, fn: () => Promise<T>): Promise<T>;
   withCloseSuppressed<T>(sessionId: string, fn: () => Promise<T>): Promise<T>;
   log: {
@@ -851,7 +851,9 @@ export function createContextOverflowRollover(deps: ContextOverflowRolloverDeps)
           });
           return false;
         }
-        deps.onRebuilt?.(sessionId);
+        const rebuilt = deps.onRebuilt?.(sessionId, signal);
+        if (rebuilt instanceof Promise) await rebuilt;
+        signal?.throwIfAborted();
         continuedInputs.set(sessionId, plan.sourceUserClientId);
         if (turnIdentity?.generation !== undefined) {
           healedCompatTurns.set(sessionId, turnIdentity);
@@ -961,7 +963,9 @@ export function createContextOverflowRollover(deps: ContextOverflowRolloverDeps)
         return false;
       }
       // 重放被接受后再清 recovery：失败时要保留 Retry，不能先 clearError。
-      deps.onRebuilt?.(sessionId);
+      const rebuilt = deps.onRebuilt?.(sessionId, signal);
+      if (rebuilt instanceof Promise) await rebuilt;
+      signal?.throwIfAborted();
       deps.log.info(oversized ? 'codex image history rebuilt and continued' : 'context overflow rollover replayed user message', {
         sessionId,
         sourceUserClientId: plan.sourceUserClientId,
@@ -1126,7 +1130,10 @@ export function createContextOverflowRollover(deps: ContextOverflowRolloverDeps)
       } : {}),
     }, ...(target.signal ? [target.signal] : []));
     deps.setPendingHandoff(sessionId, handoff, handoffGeneration);
-    deps.onRebuilt?.(sessionId);
+    const rebuilt = deps.onRebuilt?.(sessionId, target.signal);
+    if (rebuilt instanceof Promise) await rebuilt;
+    target.signal?.throwIfAborted();
+    target.assertCanCommit?.();
     deps.log.info('model window shrink rebuilt native context before runtime switch', {
       sessionId,
       agentKind: sessionRow.agentKind,
@@ -1257,7 +1264,9 @@ export function createContextOverflowRollover(deps: ContextOverflowRolloverDeps)
     }, signal);
     signal.throwIfAborted();
     deps.setPendingHandoff(sessionId, handoff, handoffGeneration);
-    deps.onRebuilt?.(sessionId);
+    const rebuilt = deps.onRebuilt?.(sessionId, signal);
+    if (rebuilt instanceof Promise) await rebuilt;
+    signal.throwIfAborted();
     deps.log.info('unhealthy native session rebuilt before send; skip compact/resume', {
       sessionId,
       reason: rebuildReason,
@@ -1336,7 +1345,9 @@ export function createContextOverflowRollover(deps: ContextOverflowRolloverDeps)
           if (signal) commitArgs[3] = signal;
           await deps.commitRebuild(...commitArgs);
           deps.setPendingHandoff(sessionId, handoff, generation);
-          deps.onRebuilt?.(sessionId);
+          const rebuilt = deps.onRebuilt?.(sessionId, signal);
+          if (rebuilt instanceof Promise) await rebuilt;
+          assertReady();
         });
       } finally {
         inFlight.delete(sessionId);
@@ -1393,8 +1404,12 @@ export function createContextOverflowRollover(deps: ContextOverflowRolloverDeps)
         const claim = inFlight.get(sessionId) ?? new AbortController();
         inFlight.set(sessionId, claim);
         if (turnIdentity && !claimTurns.has(claim)) claimTurns.set(claim, turnIdentity);
-        const inputSignal = deps.getRecoveryAbortSignal?.(sessionId);
+        signal = claim.signal;
+        const pendingInputSignal = deps.getRecoveryAbortSignal?.(sessionId, claim.signal);
+        const inputSignal = pendingInputSignal instanceof Promise ? await pendingInputSignal : pendingInputSignal;
+        claim.signal.throwIfAborted();
         signal = inputSignal ? AbortSignal.any([claim.signal, inputSignal]) : claim.signal;
+        signal.throwIfAborted();
         if (deps.withSessionLock) {
           return await deps.withSessionLock(sessionId, () =>
             runRecover(sessionId, errorData, signal, turnIdentity, externalOwnerAtFailure),

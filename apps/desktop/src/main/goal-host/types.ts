@@ -198,7 +198,7 @@ export interface GoalControllerDeps {
    * 清除目标时中断由 GoalController 发起的当前 turn。生产环境接到 input coordinator
    * 的 Stop 边界，以便 vendor abort、输入队列和迟到终态事件一起收口。
    */
-  stopActiveGoalTurn(sessionId: string): void;
+  stopActiveGoalTurn(sessionId: string): void | Promise<void>;
   beforeDispatchUserTurn?: (sessionId: string, signal?: AbortSignal) => void | Promise<void>;
   onUndispatchedUserTurn?: (sessionId: string) => void;
   /** 状态变化广播到 renderer(→ GOAL_STATUS_CHANGED);goal=null 表示已清除。 */

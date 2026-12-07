@@ -184,6 +184,7 @@ function setup(random = 0) {
     resetActiveAuthRealmToBuild: vi.fn(),
     isPassiveSharedUserDataInstance: () => false,
     canRestoreAuthSessionForMembership: () => true,
+    memoryBoundary: { hasInFlight: vi.fn(() => false) },
     getActiveAppSession: () => ({ mode: 'signed-out', dataOwnerId: null }),
     withCloudOwnerCommit: async (options: any) => {
       await options.prepareTransition();
@@ -705,4 +706,63 @@ describe('delegated Host owner state', () => {
       .toThrow('explicit client mode');
     expect(h.deps.commitVolatileAppSession).not.toHaveBeenCalled();
   });
+});
+
+it('refuses a delegated owner change while old memory work is in flight', () => {
+  const h = setup();
+  h.hostAuth(async () => ({ isAuthenticated: false, user: null }));
+  h.deps.memoryBoundary.hasInFlight.mockReturnValue(true);
+  expect(() => h.receiveHostAuthState({ isAuthenticated: true, user: { id: 'new-owner' } }))
+    .toThrow('MEMORY_OWNER_FENCE_UNAVAILABLE');
+  expect(h.deps.commitVolatileAppSession).not.toHaveBeenCalled();
+  h.deps.memoryBoundary.hasInFlight.mockReturnValue(false);
+  h.receiveHostAuthState({ isAuthenticated: true, user: { id: 'new-owner' } });
+  expect(h.deps.commitVolatileAppSession).toHaveBeenCalledWith('cloud', 'new-owner');
+});
+
+it('holds a passive owner transition until outgoing memory and scheduler work drains', async () => {
+  const selected: Record<string, true> = { withVolatileMemoryBoundary: true, withAccountFreeOwnerCommit: true };
+  const implementation = ts.transpileModule(source.statements
+    .filter(node => ts.isFunctionDeclaration(node) && !!selected[node.name?.text ?? ''])
+    .map(node => node.getText(source).replace(/^export /, '')).join('\n') +
+    '\nreturn withAccountFreeOwnerCommit;', { compilerOptions: { target: ts.ScriptTarget.ES2022 } }).outputText;
+  const barrier = Promise.withResolvers<void>();
+  let pending = false;
+  const commit = vi.fn(), clear = vi.fn();
+  const deps = {
+    memoryBoundary: { drain: vi.fn(() => barrier.promise) },
+    beginAppSessionBoundary: () => { pending = true; return () => { pending = false; }; },
+    getActiveAppSession: () => ({ mode: 'cloud', dataOwnerId: 'old-owner' }),
+    isPassiveSharedUserDataInstance: () => true,
+    commitVolatileAppSession: commit, clearAuth: clear, notifyRenderer: vi.fn(), notifyAuthListeners: vi.fn(),
+  };
+  const transition = new Function(...Object.keys(deps), implementation)(...Object.values(deps)) as
+    (input: { reason: string; nextMode: 'signed-out' }) => Promise<void>;
+  const switching = transition({ reason: 'logout', nextMode: 'signed-out' });
+  expect(pending).toBe(true);
+  expect(commit).not.toHaveBeenCalled();
+  expect(clear).not.toHaveBeenCalled();
+  barrier.resolve();
+  await switching;
+  expect(commit).toHaveBeenCalledWith('signed-out');
+  expect(pending).toBe(false);
+
+  deps.memoryBoundary.drain.mockRejectedValueOnce(new Error('close unconfirmed'));
+  commit.mockClear();
+  await expect(transition({ reason: 'logout', nextMode: 'signed-out' })).rejects.toThrow('close unconfirmed');
+  expect(commit).not.toHaveBeenCalled();
+  expect(pending).toBe(false);
+
+  const activeDeps = { ...deps, isPassiveSharedUserDataInstance: () => false,
+    LOCAL_DATA_OWNER_ID: 'local', notifyRendererAuthBoundaryPending: vi.fn(), enterOwnerChangeShellPending: vi.fn(),
+    leaveOwnerChangeShellPending: vi.fn(), authSessionTeardown: async () => { throw Error('worker termination unconfirmed'); },
+    withGhostSkillProjectionOwnerCommit: async (options: { prepareTransition(input: { ownerChanged: boolean }): Promise<void> }) =>
+      options.prepareTransition({ ownerChanged: true }), log: { error: vi.fn() } };
+  const activeTransition = new Function(...Object.keys(activeDeps), implementation)(...Object.values(activeDeps)) as
+    (input: { reason: string; nextMode: 'signed-out'; clearOnFailure: boolean }) => Promise<void>;
+  clear.mockClear();
+  await expect(activeTransition({ reason: 'logout', nextMode: 'signed-out', clearOnFailure: true }))
+    .rejects.toThrow('worker termination unconfirmed');
+  expect(clear).toHaveBeenCalledOnce();
+  expect(commit).not.toHaveBeenCalled();
 });

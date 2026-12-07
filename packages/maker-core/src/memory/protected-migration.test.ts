@@ -37,6 +37,69 @@ async function stage() {
 }
 
 describe('protected memory migration', () => {
+  it('fences stage and later legacy captures without holding the owner lock during authority writes', async () => {
+    const ownerPath = path.join(root, 'owner.db');
+    const fenceDb = new Database(ownerPath);
+    const competing = new Database(ownerPath, { timeout: 0 });
+    const otherDir = path.join(root, 'second-legacy');
+    await fs.mkdir(otherDir);
+    const otherDb = new Database(path.join(otherDir, 'fts.db'));
+    fenceDb.exec('CREATE TABLE fixture_owner (value INTEGER)');
+    FactJournal.open(otherDb, JSON.stringify([scope.ownerId, scope.botId]));
+    const entered = Promise.withResolvers<void>(), release = Promise.withResolvers<void>();
+    let captures = 0, held = false, extraSnapshots = 0;
+    const withLegacyCaptureFence = async <T>(work: () => Promise<T>): Promise<T> => {
+      fenceDb.exec('BEGIN IMMEDIATE');
+      held = true;
+      try {
+        captures++;
+        if (captures === 1) { entered.resolve(); await release.promise; }
+        return await work();
+      } finally {
+        held = false;
+        fenceDb.exec('ROLLBACK');
+      }
+    };
+    const backupPath = path.join(root, 'fenced-stage.db');
+    try {
+      const staging = stageProtectedMemoryMigration({ legacyDb, legacyDbRoot: legacyDir,
+        additionalLegacyDbs: [{ root: otherDir, db: otherDb }], backupPath,
+        openDatabase: filename => {
+          if (filename === backupPath) expect(held).toBe(false);
+          else { expect(held).toBe(true); extraSnapshots++; }
+          return new Database(filename);
+        },
+        legacyDirs: [legacyDir, otherDir], authorityId: 'fixture-authority', scope,
+        assertAuthorized() {}, withLegacyCaptureFence });
+      await entered.promise;
+      expect(() => competing.prepare('INSERT INTO fixture_owner VALUES (1)').run()).toThrow();
+      release.resolve();
+      staged = await staging;
+      expect(captures).toBe(1);
+      expect(extraSnapshots).toBe(1);
+      competing.prepare('INSERT INTO fixture_owner VALUES (1)').run();
+      await fs.writeFile(path.join(legacyDir, 'user_preference.md'), shard('changed after capture'));
+      const status = await staged.scanLegacyChanges();
+      expect(captures).toBe(2);
+      expect(extraSnapshots).toBe(3);
+      expect(status.conflicts.some(item => item.filename === 'user_preference.md' &&
+        item.after?.toString().includes('changed after capture'))).toBe(true);
+    } finally {
+      release.resolve();
+      competing.close(); fenceDb.close(); otherDb.close();
+    }
+  });
+
+  it('does not stage or alter legacy files when the capture fence cannot be acquired', async () => {
+    const backupPath = path.join(root, 'blocked-stage.db');
+    await expect(stageProtectedMemoryMigration({ legacyDb, backupPath, openDatabase: filename => new Database(filename),
+      legacyDirs: [legacyDir], authorityId: 'fixture-authority', scope, assertAuthorized() {},
+      withLegacyCaptureFence: async () => { throw Error('OWNER_LOCK_UNAVAILABLE'); } }))
+      .rejects.toThrow('OWNER_LOCK_UNAVAILABLE');
+    await expect(fs.stat(backupPath)).rejects.toMatchObject({ code: 'ENOENT' });
+    expect(await fs.readFile(path.join(legacyDir, 'user_preference.md'), 'utf8')).toContain('earlier');
+  });
+
   it('retains legacy file changes for review and will not confirm an obsolete manifest', async () => {
     const migration = await stage();
     const before = migration.status();

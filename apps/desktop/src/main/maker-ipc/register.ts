@@ -1,11 +1,16 @@
 import { setCompanionDocumentAuthorization } from '../companion-state/knowledgeDocumentIpc.desktop.js';
-import { createCompanionMemoryPreview, installCompanionMemoryPreview } from './companionMemoryPreview.js';
+import { companionMemoryPreview, createCompanionMemoryPreview, installCompanionMemoryPreview } from './companionMemoryPreview.js';
 import { createCompanionSubscriptionPort } from '../maker-host/companion-subscription-port.js';
 import { getDeviceId as getStableCompanionDeviceId } from '../authManager.js';
+import { beginPersonalSessionTransition } from '../scheduler-host/personalOutreachPublicationGate.js';
+import { isCindyPersonalRuntime } from '../cindy-make/versionRuntimeIdentity.js';
 import { bindDesktopCompanionState, localCompanionBindingId, type CompanionStateAssemblyInput } from './companionStateAssembly.js';
 import { CompanionMemoryRuntime } from './companionMemoryRuntime.js';
 import { protectedMemoryWorker } from './protectedMemoryWorker.desktop.js';
 import { createProtectedMemoryRuntimeBinding } from './protectedMemoryRuntimeBinding.js';
+import { isPersonalSharedSchema155 } from '../cindy-make/personalSharedSchema.js';
+import { withMemoryCloudGate } from '../companion-cloud/memoryCloudGate.js';
+import { capturePersonalLegacyMemoryScope, executePersonalLegacyMemory } from '../companion-state/personalLegacyMemoryClient.desktop.js';
 import { createDesktopFactResponsesPort } from '../maker-host/fact-analysis-responses.desktop.js';
 import { setNativeMemorySelectionResolver } from './nativeMemoryTurn.js';
 import { requestBotRuntimeEpochRefresh } from './botRuntimeEpochRefreshSignal.js';
@@ -1363,9 +1368,10 @@ import {
 import {
   getSessionProvider,
   hasSessionProvider,
-  hydrateSessionProvider,
+  hydrateSessionProviderAfterFence,
   normalizeSessionProviderId,
-  setSessionProvider,
+  fenceSessionRouteChange,
+  setSessionProviderAfterFence,
 } from '../maker-host/session-provider-store.js';
 import { getActiveCatalog, setDiscoveredProviderModels } from '../maker-host/active-catalog.js';
 import { createSubscriptionFastPolicy } from '../maker-host/subscription-fast-policy.js';
@@ -4672,12 +4678,11 @@ function shouldPreserveSessionRuntimeFallbackAutoResume(
  *
  * 这里不判断 goal ownership，避免 register 反向依赖 goal-host；调用方必须先完成判定。
  */
-export function stopActiveGoalTurnForClear(sessionId: string): void {
+export function stopActiveGoalTurnForClear(sessionId: string): void | Promise<void> {
   const coordinator = agentInputCoordinatorHolder;
-  if (!coordinator) {
-    throw new Error('Agent input coordinator is not initialized');
-  }
-  coordinator.stop(sessionId, { keepQueue: true, pauseQueue: false });
+  if (!coordinator) throw new Error('Agent input coordinator is not initialized');
+  const stopping = coordinator.stopFenced(sessionId, { keepQueue: true, pauseQueue: false });
+  if (stopping instanceof Promise) return stopping.then(() => {});
 }
 
 const rewindInputSessions = new Set<string>();
@@ -4859,7 +4864,7 @@ export async function withSessionInputStoppedForRewind<T>(
       // Pause /goal before abort so the terminal event cannot auto-resume it.
       await goalStopObserver?.(sessionId);
       const stopping = runTaskActionRewindBoundary(sessionId, undefined, 'stop', () =>
-        coordinator.stop(sessionId, { keepQueue: true, pauseQueue: true }));
+        coordinator.stopFenced(sessionId, { keepQueue: true, pauseQueue: true }));
       if (stopping instanceof Promise) await stopping;
     } else {
       coordinator.pausePendingQueueForRewind(sessionId);
@@ -5104,13 +5109,15 @@ const subscriptionAccountRecoveryDeps = {
     if (!saved || saved.status === 'deleted'
       || (saved.providerId !== fromProviderId && control.effectiveOverride?.providerId !== fromProviderId))
       throw new Error('The task route changed');
+    await fenceSessionRouteChange(id, { providerId });
+    assertCurrent();
     // A temporary source must not overwrite the user's different saved provider.
     if (saved.providerId === fromProviderId) await persistSessionFields(id, { providerId });
     assertCurrent();
     if (remapSessionRuntimeProvider({ sessionId: id, fromProviderId, toProviderId: providerId,
       expectedOwnerEpoch: owner, expectedGeneration: control.generation }) === null)
       throw new Error('The task route changed');
-    setSessionProvider(id, providerId);
+    await setSessionProviderAfterFence(id, providerId);
   },
   log: (message: string, fields: Record<string, unknown>) => log.info(message, fields),
 } satisfies AccountFailoverDeps;
@@ -5309,8 +5316,8 @@ export function isSchedulerPromptTracked(sessionId: string, clientId: string): b
   return schedulerQueueBridgeHolder?.isPromptTracked(sessionId, clientId) ?? true;
 }
 
-export function removeQueuedSchedulerPrompt(sessionId: string, clientId: string): void {
-  schedulerQueueBridgeHolder?.removeQueuedPrompt(sessionId, clientId);
+export async function removeQueuedSchedulerPrompt(sessionId: string, clientId: string): Promise<void> {
+  await schedulerQueueBridgeHolder?.removeQueuedPrompt(sessionId, clientId);
 }
 
 export function releaseQueuedSchedulerPrompt(sessionId: string, clientId: string): void {
@@ -5893,6 +5900,8 @@ const deferredProductTurnFailureGate = createDeferredProductTurnFailureGate();
 /** Desktop adapters for the instance-owned binding and synchronous close lifecycle. */
 const sessionBindings = createSessionBindingLifecycle<WiredSession, WiredSessionCloseContext>({
   log,
+  bufferStatus: (session, status, deliver) =>
+    agentInputCoordinatorHolder?.bufferInputTerminalEvent(session.id, status, deliver) ?? false,
   restoreInteractionListener: installDesktopInteractionListener,
   beforeReplace: (session: WiredSession) => {
     // Invalidate delayed callbacks before publishing the replacement instance.
@@ -6037,28 +6046,44 @@ const companionMemoryRuntime = new CompanionMemoryRuntime({
     const session=getMakerIfReady()?.getSession(id);if(!session)throw Error('COMPANION_SESSION_REQUIRED');
     return createCompanionSubscriptionPort(session,route,current);
   },
-  protectedBinding: async input => {
-    const marker = await protectedMemoryWorker.markerStatus(input.botId);
-    input.assertCurrent();
-    if (!marker.marked) return null;
-    if (marker.state !== 'protected') throw Error('COMPANION_PRIVATE_STORE_NOT_READY');
-    const bound = await protectedMemoryWorker.bind(input.botId);
-    let selected = await bound.selection();
-    const client = getCurrentDbClientSnapshot();
-    input.assertCurrent();
-    if (!client) throw Error('COMPANION_OWNER_UNAVAILABLE');
-    if (!selected.active || selected.binding?.ownerEpoch !== activeOwnerScopeKey()
-      || selected.binding.clientEpoch !== client.clientEpoch || selected.binding.canonicalSessionId !== bound.canonicalSessionId) {
-      selected = await protectedMemoryWorker.setSelection(input.botId, selected.generation, true);
+  protectedBinding: input => {
+    const isolated = isPersonalSharedSchema155();
+    const bind = async () => {
+      const marker = await protectedMemoryWorker.markerStatus(input.botId);
       input.assertCurrent();
-    }
-    return createProtectedMemoryRuntimeBinding({ ...input, worker: protectedMemoryWorker,
-      reportFailure: () => log.warn('Companion memory processing requires review') });
+      if (!marker.marked) return null;
+      if (marker.state !== 'protected') throw Error('COMPANION_PRIVATE_STORE_NOT_READY');
+      const bound = await protectedMemoryWorker.bind(input.botId);
+      let privateSelectionGeneration: string | undefined;
+      if (isolated) {
+        if (!input.authorizationGeneration) throw Error('COMPANION_SELECTION_REQUIRED');
+        const scope = capturePersonalLegacyMemoryScope();
+        const privateSelection = await executePersonalLegacyMemory(scope, input.botId, bound.canonicalSessionId, {
+          op: 'protectedSelectionBind', previewRevision: input.authorizationGeneration, route: input.route,
+        }) as { selectionGeneration: string };
+        privateSelectionGeneration = privateSelection.selectionGeneration;
+        if (!privateSelectionGeneration) throw Error('COMPANION_SELECTION_REQUIRED');
+        input.assertCurrent();
+      }
+      let selected = await bound.selection();
+      const client = getCurrentDbClientSnapshot();
+      input.assertCurrent();
+      if (!client) throw Error('COMPANION_OWNER_UNAVAILABLE');
+      if (isolated || !selected.active || selected.binding?.ownerEpoch !== activeOwnerScopeKey()
+        || selected.binding.clientEpoch !== client.clientEpoch || selected.binding.canonicalSessionId !== bound.canonicalSessionId) {
+        selected = await protectedMemoryWorker.setSelection(input.botId, selected.generation, true, privateSelectionGeneration);
+        input.assertCurrent();
+      }
+      return createProtectedMemoryRuntimeBinding({ ...input, worker: protectedMemoryWorker, privateSelectionGeneration,
+        reportFailure: () => log.warn('Companion memory processing requires review') });
+    };
+    return isolated ? withMemoryCloudGate(input.botId, bind) : bind();
   },
   // Local dialogue only: no fresh owner-bound executor authority is supplied.
   // Explicit state opt-in cannot enable autonomous work; default memory sends skip this branch.
   state: bindCompanionStateForMain,
   refresh: sessionId => requestBotRuntimeEpochRefresh(sessionId, 'resource'),
+  revokeRoute: selection => companionMemoryPreview().revokeRoute(selection),
   reportFailure: () => log.warn('Companion memory processing requires review'),
 });
 const memoryPreview = createCompanionMemoryPreview({
@@ -6107,6 +6132,18 @@ const memoryPreview = createCompanionMemoryPreview({
     return bot?.id ?? null;
   },
   activate: selection => companionMemoryRuntime.activate(selection), ensure: id => companionMemoryRuntime.ensure(id),
+  withSelectionGate: withMemoryCloudGate,
+  generationFenced: isPersonalSharedSchema155,
+  revokeLegacy: async (botId, selection, revision, reason) => {
+    if (!isPersonalSharedSchema155()) return;
+    const marker = await protectedMemoryWorker.markerStatus(botId);
+    if (marker.marked && marker.state !== 'protected') throw Error('COMPANION_PRIVATE_STORE_NOT_READY');
+    const scope = capturePersonalLegacyMemoryScope();
+    if (scope.ownerId !== selection.ownerId || selection.botId !== botId) throw Error('MEMORY_PREVIEW_SCOPE_CHANGED');
+    await executePersonalLegacyMemory(scope, botId, selection.sessionId, marker.marked
+      ? { op: 'protectedSelectionRevoke', previewRevision: revision, route: selection.route, reason }
+      : { op: 'factRevoke', previewRevision: revision, route: selection.route, reason });
+  },
   deactivate: id => companionMemoryRuntime.deactivate(id),
   revokeProtected: async botId => {
     const marker = await protectedMemoryWorker.markerStatus(botId);
@@ -6430,11 +6467,14 @@ export function wireSessionToIpc(session: ReturnType<Maker['getSession']>): void
   });
   registration.disposers.push(
     session.onEvent((event: AgentEvent) => {
-      if (isFencedStaleSessionTerminal(session.id, event)) return;
-      noteTurnDiffEvent(session.id, event, session.remoteHostId !== null);
-      ghostSessionTap.handleEvent(
-        event as { type: string; data?: unknown; source?: string; turnOrigin?: { kind?: string } },
-      );
+      const deliver = () => {
+        if (isFencedStaleSessionTerminal(session.id, event)) return;
+        noteTurnDiffEvent(session.id, event, session.remoteHostId !== null);
+        ghostSessionTap.handleEvent(
+          event as { type: string; data?: unknown; source?: string; turnOrigin?: { kind?: string } },
+        );
+      };
+      if (!agentInputCoordinatorHolder?.bufferInputTerminalEvent(session.id, event, deliver)) deliver();
     }),
   );
 
@@ -6444,11 +6484,14 @@ export function wireSessionToIpc(session: ReturnType<Maker['getSession']>): void
   // listeners never treat it as turn text; Desktop persist/broadcast still
   // consumes the localized notice.
   const emitWiredSessionEvent = (event: AgentEvent) => {
-    if (event.type === 'plan_mode_changed') {
-      persistAgentPlanModeChangeWith({ ownerDb, sessionBindings, persistSessionFields, log }, session, event);
-      return;
-    }
-    handleSessionEvent(ownerEventDependencies, session, event);
+    const deliver = () => {
+      if (event.type === 'plan_mode_changed') {
+        persistAgentPlanModeChangeWith({ ownerDb, sessionBindings, persistSessionFields, log }, session, event);
+        return;
+      }
+      handleSessionEvent(ownerEventDependencies, session, event);
+    };
+    if (!agentInputCoordinatorHolder?.bufferInputTerminalEvent(session.id, event, deliver)) deliver();
   };
   const ownerDb = getCurrentDbClientSnapshot();
   const ownerEventDependencies = Object.create(sessionEventDependencies) as SessionEventDependencies;
@@ -6595,7 +6638,7 @@ export function registerModelVisibilitySyncIpc(): void {
   );
 }
 
-export function registerMakerIpc(maker: Maker, options: RegisterMakerIpcOptions): void {
+export async function registerMakerIpc(maker: Maker, options: RegisterMakerIpcOptions): Promise<void> {
   // Live session for features that serve built-in engines only (Orca, learn capture, turn
   // model attribution). Plugin-engine tasks read as absent there (docs/plans/acp-plugin-bridge.md).
   const builtinLiveSession = (sessionId: string) => {
@@ -8900,6 +8943,9 @@ export function registerMakerIpc(maker: Maker, options: RegisterMakerIpcOptions)
   }
 
   async function persistProviderGroupRoute(sessionId: string, route: ProviderGroupRoute): Promise<void> {
+    const owner = getCurrentDbClientSnapshot();
+    await fenceSessionRouteChange(sessionId, { agentDeviceId: route.agentDeviceId, providerId: route.providerId });
+    if (owner !== getCurrentDbClientSnapshot() || isAppSessionBoundaryPending()) throw Error('OWNER_CHANGED');
     await getDbClient()
       .drizzle.update(sessions)
       .set({ agentDeviceId: route.agentDeviceId, providerId: route.providerId, updatedAt: Date.now() })
@@ -9215,6 +9261,8 @@ export function registerMakerIpc(maker: Maker, options: RegisterMakerIpcOptions)
         sessionId: session.id,
         providerId: runtimeOverride ? undefined : o.providerId,
         updateProviderId: async (targetSessionId, providerId) => {
+          await fenceSessionRouteChange(targetSessionId, { providerId });
+          assertAccess?.();
           await db.update(sessions).set({ providerId }).where(eq(sessions.id, targetSessionId));
         },
         readProviderId: async (targetSessionId) => {
@@ -9225,7 +9273,7 @@ export function registerMakerIpc(maker: Maker, options: RegisterMakerIpcOptions)
             .limit(1);
           return pRow?.providerId;
         },
-        hydrateSessionProvider: (...args) => { assertAccess?.(); hydrateSessionProvider(...args); },
+        hydrateSessionProvider: async (...args) => { assertAccess?.(); await hydrateSessionProviderAfterFence(...args); assertAccess?.(); },
       });
     } catch (err) {
       log.warn('session provider persistence failed; refusing task startup', {
@@ -9345,6 +9393,8 @@ export function registerMakerIpc(maker: Maker, options: RegisterMakerIpcOptions)
             assertLocalAppOwner();
             if (opts.resumeSessionId && session.sdkSessionId !== opts.resumeSessionId)
               throwIpcError('PRECONDITION_FAILED', t('localAgent.executionUnavailable'));
+            await fenceSessionRouteChange(session.id, { providerId: opts.providerId ?? null });
+            assertLocalAppOwner();
             await persistSessionFields(session.id, {
               providerId: opts.providerId ?? null,
               permissionMode: 'ask',
@@ -11289,7 +11339,7 @@ export function registerMakerIpc(maker: Maker, options: RegisterMakerIpcOptions)
     findParkedEngineSession: (sessionId, targetDbKind, fromAgentDeviceId) =>
       findParkedEngineSession(sessionId, targetDbKind, fromAgentDeviceId),
     applyAgentSwitchToDb: createAgentSwitchDbApply(applyAgentSwitchToSessionRow, resolveConfiguredContextWindow),
-    setSessionProvider,
+    setSessionProvider: setSessionProviderAfterFence,
     supersedePendingCredentialSwitch: clearPendingCredentialSwitchForSession,
     insertBoundaryMessage: createAgentSwitchBoundaryInsert(createDbMessage),
     applyResumeFallbackAtomically: applyAgentSwitchResumeFallbackAtomically,
@@ -11679,6 +11729,7 @@ export function registerMakerIpc(maker: Maker, options: RegisterMakerIpcOptions)
       }
       const db = client.drizzle;
       const saved = restoredProfile ?? parseScheduledModelBaseline(expectedBaseline);
+      if (saved) await fenceSessionRouteChange(sessionId, { agentKind: saved.agentKind, model: saved.model, providerId: saved.providerId });
       if (!sessionRuntimeControlOwnerEpochMatches(owner)) throw new Error('Account changed during scheduled model selection');
       const updated = await db.update(sessions)
         .set({
@@ -13146,7 +13197,8 @@ export function registerMakerIpc(maker: Maker, options: RegisterMakerIpcOptions)
       if (params.toolsDisabled) await params.onQueued?.(clientId);
       if (params.toolsDisabled && params.clientId && inputCoordinator.hasPendingQueueItem(params.targetSessionId, params.clientId)
         && inputCoordinator.hasQueuedItemWhere(params.targetSessionId, item => item.clientId === params.clientId && item.toolsDisabled === true)) {
-        inputCoordinator.remove(params.targetSessionId, params.clientId);
+        await inputCoordinator.removeFenced(params.targetSessionId, params.clientId, () =>
+          inputCoordinator.hasQueuedItemWhere(params.targetSessionId, item => item.clientId === params.clientId && item.toolsDisabled === true));
       }
       const queued = await buildSessionControlInputItem({
         targetSessionId: params.targetSessionId,
@@ -13167,16 +13219,15 @@ export function registerMakerIpc(maker: Maker, options: RegisterMakerIpcOptions)
       // Chat-only dispatch allocates a queue id; keep the server execution identity
       // so error recovery can restore the group's full background as well.
       if (params.clientId?.startsWith(BOT_GROUP_CLIENT_ID_PREFIX)) queued.retrySourceClientId = params.clientId;
-      const enqueue = () => {
-        params.assertDispatchCurrent?.();
-        inputCoordinator.enqueue(params.targetSessionId, queued, { resumeRestorePausedQueue: true });
-      };
+      const enqueue = () => inputCoordinator.enqueueFenced(params.targetSessionId, queued, {
+        resumeRestorePausedQueue: true, beforeMutation: () => params.assertDispatchCurrent?.(),
+      });
       if (params.toolsDisabled) {
         if (!await welcomeDispatchReceipts.dispatch(params.targetSessionId, clientId, enqueue, params.invitationWelcome === true)) {
           return { ok: false as const, errorCode: 'AGENT_NOT_READY' as const, message: 'Welcome turn was not accepted by the runtime.' };
         }
       } else {
-        enqueue();
+        await enqueue();
       }
       await params.onAccepted?.();
       return {
@@ -13297,7 +13348,7 @@ export function registerMakerIpc(maker: Maker, options: RegisterMakerIpcOptions)
         scope as ReturnType<typeof captureDataOwnerBroadcastScope>,
       ),
   });
-  botGroupChatServiceHolder?.dispose();
+  await botGroupChatServiceHolder?.dispose();
   // Messages and attachments stay with the group. Workspaces belong to the selected project.
   const botGroupAttachments = createBotGroupAttachmentStore({ ownerRoot: () => ownerScopedUserDataPath(), log });
   const isLegacyGroupFolder = (groupId: string, dir: string) =>
@@ -13351,7 +13402,8 @@ export function registerMakerIpc(maker: Maker, options: RegisterMakerIpcOptions)
         recovery.cancelRecovery(id);
         // Cancel sends/retries before waiting for their serialization lock.
         // Preserve queued user input, paused until the user explicitly resumes it.
-        agentInputCoordinatorHolder?.stop(id, { keepQueue: true, pauseQueue: true, resumeOnUserInput: true });
+        const stopping = agentInputCoordinatorHolder?.stopFenced(id, { keepQueue: true, pauseQueue: true, resumeOnUserInput: true });
+        if (stopping instanceof Promise) return stopping.then(() => {});
       },
       withSessionLock: withSessionRestartLock,
       rebuild: async (id, assertCurrent, signal) => {
@@ -13435,7 +13487,7 @@ export function registerMakerIpc(maker: Maker, options: RegisterMakerIpcOptions)
             if (!isDataOwnerBroadcastScopeCurrent(scope)) throw new Error('OWNER_CHANGED');
           },
           getQueueControlSnapshot: id => inputCoordinator.getQueueControlSnapshot(id),
-          remove: (id, clientId) => inputCoordinator.remove(id, clientId),
+          remove: (id, clientId) => inputCoordinator.removeFenced(id, clientId),
         },
         activeInput: () => inputCoordinator.getAcceptedInputProvenance(sessionId),
         withSessionLock: withSessionRestartLock,
@@ -13634,7 +13686,11 @@ export function registerMakerIpc(maker: Maker, options: RegisterMakerIpcOptions)
     maker,
     restartRuntime: restartBotCanonicalRuntime,
     onBeforeDelete: async (botId) => {
-      companionMemoryRuntime.deleteBot(botId);
+      await withMemoryCloudGate(botId, async () => {
+        await companionMemoryRuntime.deleteBot(botId);
+        if (isPersonalSharedSchema155())
+          await executePersonalLegacyMemory(capturePersonalLegacyMemoryScope(), botId, null, { op: 'factRetireBot' });
+      });
       invalidateBotMemoryAccess(botId);
       // 伙伴自有的 IM 机器人连接先停掉并清凭证: 伙伴没了, 它的 bot 不能继续收消息。
       await removeBotImConnectionsForBot(botId);
@@ -14445,7 +14501,7 @@ export function registerMakerIpc(maker: Maker, options: RegisterMakerIpcOptions)
             assertPlugin(pluginId);
           },
           getQueueControlSnapshot: sessionId => inputCoordinator.getQueueControlSnapshot(sessionId),
-          remove: (sessionId, clientId) => inputCoordinator.remove(sessionId, clientId),
+          remove: (sessionId, clientId) => inputCoordinator.removeFenced(sessionId, clientId),
         }, owns: value => { assertPlugin(pluginId); return inputClientIds.includes(value); }, flush: awaitAgentInputQueueSnapshotPersistence });
         assertCurrent();
         if (!execution) return 'cancelled';
@@ -15055,7 +15111,7 @@ export function registerMakerIpc(maker: Maker, options: RegisterMakerIpcOptions)
         queue: {
           ensureQueueRestored: async id => { await inputCoordinator.ensureQueueRestored(id); guard(); },
           getQueueControlSnapshot: id => inputCoordinator.getQueueControlSnapshot(id),
-          remove: (id, inputId) => inputCoordinator.remove(id, inputId),
+          remove: (id, inputId) => inputCoordinator.removeFenced(id, inputId, () => { guard(); return true; }),
         },
         owns: id => { guard(); return id === clientId; }, flush: awaitAgentInputQueueSnapshotPersistence,
       });
@@ -15367,7 +15423,8 @@ export function registerMakerIpc(maker: Maker, options: RegisterMakerIpcOptions)
     // 失败时 enqueue 照常入队(shouldQueueNewTurn 已守住不会直发)。
     await inputCoordinator.ensureQueueRestored(params.targetSessionId).catch(() => undefined);
     await assertTaskActionCurrent();
-    const enqueue = () => {
+    const enqueue = () => inputCoordinator.enqueueFenced(params.targetSessionId, queued, { beforeMutation: () => {
+      params.authorizationGuard?.assertCurrent();
       params.assertDispatchCurrent?.();
       if (params.onAccepted) {
         orcaInterAgentDispatcher.registerQueuedOrcaInterAgentAcceptedCallback(
@@ -15380,10 +15437,9 @@ export function registerMakerIpc(maker: Maker, options: RegisterMakerIpcOptions)
           params.onAcceptedCommit,
         );
       }
-      inputCoordinator.enqueue(params.targetSessionId, queued);
-    };
+    } });
     if (params.authorizationGuard) await commitBotAuthorizationInput(params.authorizationGuard, enqueue);
-    else enqueue();
+    else await enqueue();
     log.info('send_to_session queued while target busy', {
       targetSessionId: params.targetSessionId,
       clientId: params.clientId,
@@ -15566,15 +15622,14 @@ export function registerMakerIpc(maker: Maker, options: RegisterMakerIpcOptions)
       await inputCoordinator.ensureQueueRestored(sessionId);
       if (!current()) throw new Error('Orca input owner changed');
       if (item.orcaReportDelivery) await inputCoordinator.enqueueDurably(sessionId, item, current, onQueueOwned);
-      else inputCoordinator.enqueue(sessionId, item);
+      else await inputCoordinator.enqueueFenced(sessionId, item, { beforeMutation: () => { if (!current()) throw new Error('Orca input owner changed'); }, onQueueOwned });
     },
     reserveNextQueuedMessage: async (sessionId, item, onReserved, beforeReserve) => {
       await inputCoordinator.ensureQueueRestored(sessionId);
       if (!inputCoordinator.isQueueRestored(sessionId)) {
         throw new Error(`queue restore incomplete for ${sessionId}`);
       }
-      await beforeReserve?.();
-      return inputCoordinator.reserveNextInput(sessionId, item, { onReserved }).reserved;
+      return (await inputCoordinator.reserveNextInputFenced(sessionId, item, { onReserved, beforeMutation: beforeReserve })).reserved;
     },
     sendToSessionInternal,
     // 直投兜底同样走用户 turn 的写入口,与 sendToSessionInternal 的两个直投分支一致。
@@ -16148,8 +16203,11 @@ export function registerMakerIpc(maker: Maker, options: RegisterMakerIpcOptions)
         return false;
       }
       // remove 内部对 steering 条目静默拒绝,以移除后的队列状态为准判定成败。
-      inputCoordinator.remove(sessionId, clientId);
-      return !inputCoordinator.hasQueuedItemWhere(sessionId, (item) => item.clientId === clientId);
+      let matched = false;
+      const removed = inputCoordinator.removeFenced(sessionId, clientId,
+        () => matched = inputCoordinator.hasQueuedItemWhere(sessionId, item => item.clientId === clientId && (!expected || item === expected)));
+      const didRemove = () => matched && !inputCoordinator.hasQueuedItemWhere(sessionId, item => item.clientId === clientId);
+      return removed instanceof Promise ? removed.then(didRemove) : didRemove();
     },
     replaceQueuedMessage: (
       sessionId: string,
@@ -17442,8 +17500,11 @@ export function registerMakerIpc(maker: Maker, options: RegisterMakerIpcOptions)
       if (!inputCoordinator.hasQueuedItemWhere(sessionId, (item) => item.clientId === clientId && (!expected || item === expected))) {
         return false;
       }
-      inputCoordinator.remove(sessionId, clientId);
-      return !inputCoordinator.hasQueuedItemWhere(sessionId, (item) => item.clientId === clientId);
+      let matched = false;
+      const removed = inputCoordinator.removeFenced(sessionId, clientId,
+        () => matched = inputCoordinator.hasQueuedItemWhere(sessionId, item => item.clientId === clientId && (!expected || item === expected)));
+      const didRemove = () => matched && !inputCoordinator.hasQueuedItemWhere(sessionId, item => item.clientId === clientId);
+      return removed instanceof Promise ? removed.then(didRemove) : didRemove();
     },
     steerStoredQueuedMessage: steerStoredControlMessage,
     moveQueuedMessage: moveStoredControlMessage,
@@ -18496,14 +18557,14 @@ export function registerMakerIpc(maker: Maker, options: RegisterMakerIpcOptions)
     setPendingHandoff: (sessionId, handoff, expectedGeneration) =>
       agentHandoffPending.set(sessionId, handoff, expectedGeneration),
     readPendingHandoffGeneration: (sessionId) => agentHandoffPending.readGeneration(sessionId),
-    onRebuilt: sessionId => contextRecoveryRebuilt({
+    onRebuilt: (sessionId, signal) => contextRecoveryRebuilt({
       getCoordinator: () => agentInputCoordinatorHolder,
       resetWireNotes: id => wireNoteMemory.reset(id),
-    }, sessionId),
-    getRecoveryAbortSignal: sessionId => contextRecoveryAbortSignal({
+    }, sessionId, signal),
+    getRecoveryAbortSignal: (sessionId, signal) => contextRecoveryAbortSignal({
       getCoordinator: () => agentInputCoordinatorHolder,
       resetWireNotes: id => wireNoteMemory.reset(id),
-    }, sessionId),
+    }, sessionId, signal),
     // PI provider compat 自愈：上游拒收可选请求字段后，把「该 provider/model 关掉该字段」
     // 学进 models.json compat 的覆盖存储；重建会话时 writeModelsJson 合并它。
     readPiNativeCompatOverride: (providerId, modelId, routeKey) =>
@@ -18729,7 +18790,7 @@ export function registerMakerIpc(maker: Maker, options: RegisterMakerIpcOptions)
     buildCreateOpts: (sessionId, meta) => buildCreateOptsForQueuedSession(sessionId, meta, true),
     createClientId: createId,
     buildQueueItem: buildSessionControlInputItem,
-    enqueue: (sessionId, item) => { inputCoordinator.enqueue(sessionId, item); },
+    enqueue: async (sessionId, item) => { await inputCoordinator.enqueueFenced(sessionId, item); },
     sendToAgentAccepted,
   }), async (sessionId, request, signal) => {
     const session = maker.getSession(sessionId) ?? { id: sessionId, setInteractionListener: () => {} };
@@ -19460,6 +19521,15 @@ export function registerMakerIpc(maker: Maker, options: RegisterMakerIpcOptions)
   }
 
   const inputCoordinator: AgentInputCoordinator = new AgentInputCoordinator({
+    inputPublicationFenceEnabled: () => isPersonalSharedSchema155() || (isCindyPersonalRuntime() && isAppSessionBoundaryPending()),
+    beginInputPublicationTransition: sessionId => {
+      if (isAppSessionBoundaryPending()) throw Error('OWNER_CHANGED');
+      if (!isPersonalSharedSchema155()) return null;
+      const owner = activeOwnerScopeKey();
+      const transition = beginPersonalSessionTransition(owner, sessionId);
+      return { ...transition, isCurrent: () => !isAppSessionBoundaryPending() && activeOwnerScopeKey() === owner,
+        isSameOwner: () => activeOwnerScopeKey() === owner };
+    },
     sendToAgent: async (sessionId, message, createOpts, sendOpts) => {
       try {
         let runtimePreparationStarted = false;
@@ -20064,7 +20134,7 @@ export function registerMakerIpc(maker: Maker, options: RegisterMakerIpcOptions)
       return result.ok;
     },
     isQueued: (sessionId, clientId) => inputCoordinator.hasPendingQueueItem(sessionId, clientId),
-    withdraw: (sessionId, clientId) => { inputCoordinator.remove(sessionId, clientId); },
+    withdraw: async (sessionId, clientId) => { await inputCoordinator.removeFenced(sessionId, clientId); },
     isActive: (sessionId) => isSessionInTurn(sessionId) || hasPendingAgentInteractionForSession(sessionId),
     isSettled: (sessionId) => {
       if (isSessionInTurn(sessionId) || hasPendingAgentInteractionForSession(sessionId)) return false;
@@ -20120,11 +20190,11 @@ export function registerMakerIpc(maker: Maker, options: RegisterMakerIpcOptions)
       if (outcome === 'rejected') throw new Error('Question answer was not accepted');
     }
     assertCurrent();
-    inputCoordinator.enqueue(session.id, item);
+    await inputCoordinator.enqueueFenced(session.id, item, { beforeMutation: assertCurrent });
     // An answer submitted after Stop explicitly resumes; a newer Stop still wins the race.
     // An ACK-uncertain steer keeps its protective pause: only an explicit user decision may re-dispatch it.
     if (pausedBeforeAnswer && inputCoordinator.getProjection(session.id).queuePaused &&
-      !inputCoordinator.isPausedForUncertainDelivery(session.id)) inputCoordinator.resume(session.id);
+      !inputCoordinator.isPausedForUncertainDelivery(session.id)) await inputCoordinator.resumeFenced(session.id);
   };
 
   explicitStopImpl = async (sessionId, options) => {
@@ -20134,7 +20204,7 @@ export function registerMakerIpc(maker: Maker, options: RegisterMakerIpcOptions)
     contextOverflowRolloverHolder?.cancelRecovery(sessionId);
     // 与桌面 Stop 同序: Goal 暂停同步摘掉续跑源后, 中止先发出, 再等落盘(失败此时才抛)。
     const goalPause = pauseGoalBeforeExplicitStop(sessionId);
-    inputCoordinator.stop(sessionId, options?.keepQueue ? { keepQueue: true, pauseQueue: true, resumeOnUserInput: true, discardActiveInput: true } : undefined);
+    await inputCoordinator.stopFenced(sessionId, options?.keepQueue ? { keepQueue: true, pauseQueue: true, resumeOnUserInput: true, discardActiveInput: true } : undefined, options?.stillOwned);
     await Promise.all([goalPause, awaitAgentInputQueueSnapshotPersistence(sessionId)]);
   };
   setSharedTaskQueueReader((sessionId, clientId) => {
@@ -20934,7 +21004,12 @@ export function registerMakerIpc(maker: Maker, options: RegisterMakerIpcOptions)
           assertCurrentInputGeneration();
           if (inputOwner !== getCurrentDbClientSnapshot()) throwIpcError('PRECONDITION_FAILED', 'Account changed before input');
           assertRemoteInputClearNotInFlight(sid, deviceLinkInvoke);
-          return inputCoordinator.enqueue(sid, input, {
+          return inputCoordinator.enqueueFenced(sid, input, {
+            beforeMutation: () => {
+              assertCurrentInputGeneration();
+              if (inputOwner !== getCurrentDbClientSnapshot()) throwIpcError('PRECONDITION_FAILED', 'Account changed before input');
+              assertRemoteInputClearNotInFlight(sid, deviceLinkInvoke);
+            },
             ...(opts && typeof opts === 'object' ? (opts as { sendAtMs?: number }) : undefined),
             // 本机与远控用户显式输入可放行崩溃恢复暂停，避免「继续任务」再次排进暂停队列。
             // 远端 Orca 派活也经此 IPC。来源盖章会剥掉 wire 的 origin，因此从规范化远控载荷
@@ -20945,7 +21020,7 @@ export function registerMakerIpc(maker: Maker, options: RegisterMakerIpcOptions)
             },
           });
         };
-        let projection: ReturnType<typeof enqueueInput> | undefined;
+        let projection: Awaited<ReturnType<typeof enqueueInput>> | undefined;
         if (queued.text === CONTINUE_AFTER_APP_EXIT_PROMPT
           && !(deviceLinkInvoke && isAutomaticInputOriginKind(parsed.origin?.kind))) {
           assertCurrentInputGeneration();
@@ -20973,7 +21048,7 @@ export function registerMakerIpc(maker: Maker, options: RegisterMakerIpcOptions)
               req.onAcceptedRollback,
             );
             try {
-              projection = enqueueInput(continuation);
+              projection = await enqueueInput(continuation);
               // UI Continue may retry an existing queue head without retaining
               // this input. Only a retained item can own the claimed run; throw
               // through the existing preparation rollback before acknowledging.
@@ -21002,7 +21077,7 @@ export function registerMakerIpc(maker: Maker, options: RegisterMakerIpcOptions)
             await Promise.race([enqueued, completion]);
           }
         }
-        projection ??= enqueueInput(queued);
+        projection ??= await enqueueInput(queued);
         if (duplicate) {
           if (attachmentOwnerId) {
             await materialized.cleanupBeforeAcceptance?.();
@@ -21320,7 +21395,7 @@ export function registerMakerIpc(maker: Maker, options: RegisterMakerIpcOptions)
     // pauseGoal 调用同步 detach listener/timer，持久化可以与 vendor abort 并行；真正的
     // turn/interrupt 先启动，IPC 回执再等待 paused 落盘。
     const goalPause = pauseGoalBeforeExplicitStop(sid);
-    inputCoordinator.stop(
+    await inputCoordinator.stopFenced(
       sid,
       opts && typeof opts === 'object'
         ? (opts as {
@@ -21358,7 +21433,7 @@ export function registerMakerIpc(maker: Maker, options: RegisterMakerIpcOptions)
   ipcMain.handle(MAKER_INVOKE.INPUT_RESUME, async (_e, sessionId: unknown, opts?: unknown) => {
     const sid = requireSessionId(sessionId);
     await assertRemoteInputControlBoundary(sid, isDeviceLinkInvoke(), opts);
-    return inputCoordinator.resume(sid);
+    return inputCoordinator.resumeFenced(sid);
   });
 
   ipcMain.handle(MAKER_INVOKE.IMAGES_RETRY, async (event, sessionId: unknown, imageId: unknown) => {
@@ -21394,7 +21469,7 @@ export function registerMakerIpc(maker: Maker, options: RegisterMakerIpcOptions)
   ipcMain.handle(MAKER_INVOKE.INPUT_CLEAR_ERROR, async (_e, sessionId: unknown, opts?: unknown) => {
     const sid = requireSessionId(sessionId);
     await assertRemoteInputControlBoundary(sid, isDeviceLinkInvoke(), opts);
-    return inputCoordinator.clearError(sid);
+    return inputCoordinator.clearErrorFenced(sid);
   });
 
   ipcMain.handle(
@@ -21457,9 +21532,15 @@ export function registerMakerIpc(maker: Maker, options: RegisterMakerIpcOptions)
         // Never insert a tombstone in front of that user row.
         return { ...before, inputDeliveryCancelled: false };
       }
-      // Register the intent and remove synchronously before drain can take a pending item.
-      const cancellation = durable ? saveCancelledInputDelivery(sid, cid) : undefined;
-      const result = inputCoordinator.remove(sid, cid);
+      // Install cancellation after publication drains, immediately before removal.
+      let cancellation: Promise<boolean> | undefined;
+      const result = await inputCoordinator.removeFenced(sid, cid, () => {
+        const current = inputCoordinator.getProjection(sid);
+        if (durable && (current.steeringQueueClientIds.includes(cid) ||
+            (!current.pendingQueue.some(item => item.clientId === cid) && inputCoordinator.hasKnownClientId(sid, cid)))) return false;
+        cancellation = durable ? saveCancelledInputDelivery(sid, cid) : undefined;
+        return true;
+      });
       const inputDeliveryCancelled = await cancellation;
       await awaitAgentInputQueueSnapshotPersistence(sid);
       if (!inputCoordinator.hasPendingQueuedWork(sid)) {
@@ -21727,7 +21808,7 @@ export function registerMakerIpc(maker: Maker, options: RegisterMakerIpcOptions)
           clearedAt: typeof clearedAt === 'string' ? clearedAt : undefined,
           isRemoteInvoke: remoteInvoke,
         });
-        const projection = inputCoordinator.clearSession(sid, clearBoundary);
+        const projection = await inputCoordinator.clearSessionFenced(sid, clearBoundary);
         cindyMakeManager.cancelTasksForSession(sid);
         workingDirectoryRecovery.discard(sid);
         resetAutomaticRecoveryForExplicitStop(sid);
@@ -22129,6 +22210,9 @@ export function registerMakerIpc(maker: Maker, options: RegisterMakerIpcOptions)
       if (internalOptions.source !== 'user') return { deferred: false, superseded: true };
       throwIpcError('PRECONDITION_FAILED', 'the agent is still working; change the model after this turn');
     }
+    await fenceSessionRouteChange(sessionId, { model, providerId: targetProviderId });
+    assertRuntimeOwnerCurrent();
+    assertSharedTaskCurrent.admit();
     // 换到上下文更小的模型：与本机任务同一套保护——占用超过目标窗口的安全线时先把对话交接
     // 成摘要、关掉当前会话，下一次发送按新模型重新开始。Orca 发送前重读目标窗口，
     // 只有本机确认的具体窗口仍匹配时才允许重建，冷恢复也经过同一保护。
@@ -22195,7 +22279,9 @@ export function registerMakerIpc(maker: Maker, options: RegisterMakerIpcOptions)
     // A cold runtime can reach persistence without setModel or a window rebuild.
     assertRuntimeOwnerCurrent();
     assertSharedTaskCurrent.admit();
-    setSessionProvider(sessionId, targetProviderId);
+    await setSessionProviderAfterFence(sessionId, targetProviderId);
+    assertRuntimeOwnerCurrent();
+    assertSharedTaskCurrent.admit();
     if (atomicSelection) {
       setSessionEffort(sessionId, targetEffort);
       setSessionFastMode(sessionId, targetFastMode);

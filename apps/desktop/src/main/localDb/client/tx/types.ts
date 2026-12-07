@@ -44,6 +44,7 @@ export type DbTxName =
   | 'context.rebuild'
   | 'companionVoice.attach'
   | 'message.insert'
+  | 'message.userActivitySnapshot'
   | 'message.updateContent'
   | 'message.leaseMutate'
   | 'message.rewindUserAfterClear'
@@ -427,6 +428,16 @@ export interface CompanionPhotoPublication {
   clearBoundary: number | null;
 }
 
+/** Committed user activity in one shared database, captured by the host before generation. */
+export interface UserActivitySnapshot {
+  sessionId: string;
+  userSendAt: number | null;
+  clearedAt: number | null;
+  userMessageCount: number;
+  latestUserRowid: number | null;
+  latestUserCreatedAt: number | null;
+}
+
 export interface MessageInsertArgs {
   id: string;
   clientId: string;
@@ -444,6 +455,8 @@ export interface MessageInsertArgs {
   /** Host-only publication; stages belong to a connection-local TEMP table. */
   publication?: 'stage' | 'seal' | 'publish' | 'discard' | 'rollback';
   finalAdmission?: boolean;
+  userActivitySnapshot?: UserActivitySnapshot;
+  publicationDeadline?: number;
   companionMedia?: CompanionPhotoPublication;
   sceneWindow?: ScenePublicationWindow;
 }
@@ -1384,6 +1397,7 @@ export type DbTxArgsByName = {
   'context.rebuild': ContextRebuildArgs;
   'companionVoice.attach': CompanionVoiceArgs;
   'message.insert': MessageInsertArgs;
+  'message.userActivitySnapshot': { sessionId: string };
   'message.updateContent': MessageUpdateContentArgs;
   'message.leaseMutate': MessageLeaseMutateArgs;
   'message.rewindUserAfterClear': MessageRewindUserAfterClearArgs;
@@ -1487,6 +1501,7 @@ export type DbTxResultByName = {
   'context.rebuild': undefined;
   'companionVoice.attach': CompanionVoiceResult;
   'message.insert': { changes: number };
+  'message.userActivitySnapshot': UserActivitySnapshot | null;
   'message.updateContent': { changes: number };
   'message.leaseMutate': { changes: number };
   'message.rewindUserAfterClear': { changes: number };

@@ -6,6 +6,7 @@ const bindings = vi.hoisted(() => ({ hidden: vi.fn(() => vi.fn()), facts: vi.fn(
 vi.mock('../nativeMemoryTurn.js', () => ({ bindNativeMemoryTurn: bindings.hidden }));
 vi.mock('../nativeFactMemory.js', () => ({ bindNativeFactMemory: bindings.facts }));
 vi.mock('../privateCompanionStore.js', () => ({ assertPrivateCompanionStore: vi.fn() }));
+vi.mock('../../cindy-make/personalSharedSchema.js', () => ({ isPersonalSharedSchema155: () => false }));
 import { CompanionMemoryRuntime } from '../companionMemoryRuntime.js';
 function fixture(projectMode = true, workDir = path.join(fixtureRoot, 'bots', 'bot-fixture', 'workspace'), canonicalSessionId = 'session-fixture', state?: any) {
   let provider = 'provider-fixture';
@@ -24,7 +25,7 @@ it('disabled sends do no IO; close disposes and explicit selection rebinds a new
   await f.runtime.activate(f.selection); expect(f.queues).toHaveLength(1);
   for (const cb of [...f.statuses]) cb('closed'); expect(f.queues[0].dispose).toHaveBeenCalledOnce();
   f.replace(); await f.runtime.ensure(f.selection.sessionId); expect(f.queues).toHaveLength(2);
-  f.runtime.deleteBot(f.selection.botId); expect(f.queues[1].dispose).toHaveBeenCalledOnce(); expect(f.runtime.hasSelection(f.selection.sessionId)).toBe(false);
+  await f.runtime.deleteBot(f.selection.botId); expect(f.queues[1].dispose).toHaveBeenCalledOnce(); expect(f.runtime.hasSelection(f.selection.sessionId)).toBe(false);
 });
 it('owner replacement while creating queue disposes the unbound queue', async () => {
   const f = fixture(); f.createFactMemory.mockImplementationOnce(async () => { f.changeOwner(); const q = { dispose: vi.fn() }; f.queues.push(q); return q; });
@@ -62,7 +63,7 @@ it('state opt-in composes one root contribution and shares close/rebuild/delete 
  expect((bindings.hidden.mock.calls as any[][]).at(-1)![0].contribute).toBe(states[0].contribute);
  for(const cb of [...f.statuses])cb('closed');expect(states[0].dispose).toHaveBeenCalledOnce();
  f.replace();await f.runtime.ensure(f.selection.sessionId);expect(states).toHaveLength(2);
- f.runtime.deleteBot(f.selection.botId);expect(states[1].dispose).toHaveBeenCalledOnce();
+ await f.runtime.deleteBot(f.selection.botId);expect(states[1].dispose).toHaveBeenCalledOnce();
  const plain=fixture(true,undefined,undefined,state);await plain.runtime.activate(plain.selection);expect(states).toHaveLength(2);plain.runtime.dispose();
 });
 it('blocked state authority cleans the queue and does not leave a hidden binding',async()=>{
@@ -121,7 +122,7 @@ it('documents require the exact active private owner and bot and lose access on 
   expect(f.runtime.captureDocumentAuthorization('other-owner', botId, sessionId)).toBeUndefined();
   const oldGrant = f.runtime.captureDocumentAuthorization(ownerId, botId, sessionId)!;
   expect(() => oldGrant.assertCurrent()).not.toThrow();
-  f.runtime.deactivate(sessionId);
+  await f.runtime.deactivate(sessionId);
   await f.runtime.activate(f.selection);
   expect(() => oldGrant.assertCurrent()).toThrow('STALE');
   const newGrant = f.runtime.captureDocumentAuthorization(ownerId, botId, sessionId)!;
@@ -141,7 +142,7 @@ it('keeps a valid remote Codex private memory binding but denies document access
   const local = f.runtime.captureDocumentAuthorization(ownerId, botId, sessionId)!;
   f.setDevice(device);
   expect(() => local.assertCurrent()).toThrow('STALE');
-  f.runtime.deactivate(sessionId);
+  await f.runtime.deactivate(sessionId);
   await f.runtime.activate({
     ...f.selection,
     route: { ...localRoute, agentDeviceId: device },

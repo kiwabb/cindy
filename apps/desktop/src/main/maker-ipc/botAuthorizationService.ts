@@ -54,15 +54,15 @@ export interface BotAuthorizationInputGuard {
   assertCurrent(): void;
 }
 
-/** Called while the existing session send lock is held. No await may separate
- * the synchronous clear-generation check from enqueue. */
+/** Called while the existing session send lock is held. Enqueue must recheck
+ * the synchronous clear-generation guard after any admission wait. */
 export async function commitBotAuthorizationInput(
   guard: BotAuthorizationInputGuard,
-  enqueue: () => void,
+  enqueue: () => unknown,
 ) {
   await guard.validate();
   guard.assertCurrent();
-  enqueue();
+  await enqueue();
 }
 
 export interface BotAuthorizationAdapter {

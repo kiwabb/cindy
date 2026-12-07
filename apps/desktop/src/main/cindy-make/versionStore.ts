@@ -69,6 +69,7 @@ export interface PersonalVersion {
   executableHash: string;
   applicationHash: string;
   migrationHash: string;
+  personalMigrationHash?: string;
 }
 export function versionError(
   code: 'busy' | 'unavailable' | 'incompatible' | 'launchFailed',
@@ -161,6 +162,7 @@ export function readPersonalVersionRecord(profile: string, id: string): Personal
     typeof item.commit !== 'string' ||
     !/^[0-9a-f]{7,64}$/i.test(item.commit) ||
     (item.tree !== undefined && !/^[0-9a-f]{40,64}$/i.test(item.tree)) ||
+    (item.personalMigrationHash !== undefined && !/^[0-9a-f]{64}$/i.test(item.personalMigrationHash)) ||
     [item.migrationHash, item.executableHash, item.applicationHash].some(
       (hash) => typeof hash !== 'string' || !/^[0-9a-f]{64}$/i.test(hash),
     )
@@ -306,6 +308,10 @@ function personalVersionVerification(profile: string, id: string, original: Orig
   )
     throw versionError('incompatible');
   const resources = path.join(root, item.resources);
+  const personalDrizzle = path.join(resources, 'personal-drizzle');
+  if (item.personalMigrationHash &&
+      (!fs.existsSync(personalDrizzle) || migrationIdentity(personalDrizzle) !== item.personalMigrationHash))
+    throw versionError('unavailable');
   if (
     readVersionJson<{ version: number }>(path.join(resources, 'cindy-version-protocol.json'))
       ?.version !== CINDY_VERSION_PROTOCOL
@@ -494,6 +500,9 @@ export async function retainPersonalVersion(input: {
       executableHash: await fileDigest(executable),
       applicationHash: await fileDigest(path.join(resources, 'app.asar')),
       migrationHash: migrationIdentity(path.join(resources, 'drizzle')),
+      ...(fs.existsSync(path.join(resources, 'personal-drizzle'))
+        ? { personalMigrationHash: migrationIdentity(path.join(resources, 'personal-drizzle')) }
+        : {}),
     };
     writeVersionJson(path.join(directory, 'staged.json'), item);
     return id;

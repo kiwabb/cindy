@@ -17,10 +17,27 @@ import { acceptSessionRuntimeMutation, getPendingSessionRuntimeMutation, clearSe
 import { createPendingAgentSwitchRegistry } from '../sessionAgentSwitchHandler.js';
 import { PendingCredentialSwitchService } from '../pendingCredentialSwitch.js';
 import { withSendToSessionLock } from '../sendToSessionLock.js';
+import { createHandleSetModel } from '../sessionRuntimeSelectionApply.js';
+import type { SessionRuntimeSelectionPorts } from '../sessionRuntimeSelectionApply.js';
+import { getSessionRuntimeControlSnapshot, clearAllSessionRuntimeControlStates } from '../sessionRuntimeControl.js';
+import { getSessionEffort, getSessionFastMode, setSessionEffort, setSessionFastMode } from '../../maker-host/session-effort-store.js';
+import type * as CurrentDbModule from '../../localDb/client/current.js';
+import type { ProviderView } from '@cindy/model-providers';
+
+const selectionDb = vi.hoisted(() => ({ row: {} as Record<string, unknown> }));
+vi.mock('../../localDb/client/current.js', async (importOriginal) => ({
+  ...await importOriginal<typeof CurrentDbModule>(),
+  getDbClient: () => {
+    const query = { from: () => query, where: () => query, limit: async () => [selectionDb.row] };
+    return { drizzle: { select: () => query } };
+  },
+  getCurrentDbClientSnapshot: () => null,
+}));
 
 import {
   clearSessionProvider,
   getSessionProvider,
+  registerSessionProviderChangeFence,
   setSessionProvider,
 } from '../../maker-host/session-provider-store.js';
 import {
@@ -49,6 +66,10 @@ vi.mock('../../maker-host/session-provider-store.js', async (importOriginal) => 
       actual.setSessionProvider(sessionId, providerId);
       sessionProviderWriteObserver.current?.(sessionId, providerId);
     },
+    setSessionProviderAfterFence: async (sessionId: string, providerId: string | null) => {
+      await actual.setSessionProviderAfterFence(sessionId, providerId);
+      sessionProviderWriteObserver.current?.(sessionId, providerId);
+    },
   };
 });
 
@@ -60,6 +81,9 @@ afterEach(() => {
   setCodexAppliedCustomProviderRoutes([]);
   for (const sessionId of touchedSessions) {
     clearSessionProvider(sessionId);
+    setSessionEffort(sessionId, null);
+    setSessionFastMode(sessionId, false);
+    clearSessionRuntimeControlState(sessionId);
   }
   touchedSessions.clear();
 });
@@ -173,7 +197,176 @@ describe('closeRejectedRuntimeAndRestoreControlStores', () => {
   });
 });
 
+// Unit: exercise the real model-selection handler. #3996 needs the cold source
+// route before window lookup; persistence/teardown failures must restore it, and
+// an owner change during retained-runtime recovery must not publish stale axes.
+// The earlier wiring guards could not observe asynchronous fence completion.
+describe('model selection route recovery', () => {
+  function fixture(id: string, options: { persistedProvider?: string; sdkSessionId?: string | null } = {}) {
+    const sessionId = rememberSession(id);
+    const row = {
+      status: 'active', agentKind: 'pi', model: 'old-model',
+      providerId: options.persistedProvider ?? 'source-provider', effort: 'low',
+      fastMode: false, sdkSessionId: options.sdkSessionId ?? null,
+      remoteHostId: null, agentDeviceId: null, orcaRole: null, orcaRemoteLead: null,
+      contextTokens: 0,
+    };
+    selectionDb.row = row;
+    let live: typeof session | undefined;
+    const session = {
+      agentKind: 'pi', model: 'old-model', remoteHostId: null,
+      previewModelSwitch: vi.fn(async () => ({ action: 'hot' })),
+      getUsageSnapshot: () => ({ contextWindow: 10000, contextTokens: 0 }),
+      getEffort: () => 'high',
+      getFastMode: () => true,
+      setModel: vi.fn(async (model: string) => { session.model = model; }),
+    };
+    const maker = {
+      getSession: () => live,
+      getSessionMeta: async () => ({ agentKind: 'pi', model: 'old-model' }),
+      listActiveSessions: () => [],
+      closeSession: vi.fn(async () => { live = undefined; }),
+    };
+    const admit = Object.assign(() => {}, { admit: () => {} });
+    const windows: Array<[string, string | null]> = [];
+    const persistError = new Error('persistence failed');
+    const providers = vi.fn(async () => [] as ProviderView[]);
+    const ports = {
+      maker, agentSwitchPending: { get: () => undefined, clear: vi.fn() },
+      broadcastSessionRuntimeProjection: vi.fn(async () => {}),
+      assertReviewSettingsUnlocked: async () => {},
+      canApplyAutomaticRuntimeSelection: () => true,
+      assertModelRouteUsable: vi.fn(async () => undefined),
+      agentSwitchDeps: {},
+      rehydrateColdPiRuntimeForWindowVerification: vi.fn(async () => { live = session; }),
+      updateScheduledPreference: async () => {},
+      reconcileBotModelRoute: { acceptTaskChoice: async () => {} },
+      log: { debug: vi.fn(), info: vi.fn(), warn: vi.fn() },
+      localModelWindowSwitchErrorCode: (code: string) => code,
+      wakeSessionInputAfterCredentialSwitch: vi.fn(),
+      clearPendingCredentialSwitchForSession: vi.fn(),
+      isSessionInTurn: () => false,
+      getPendingCredentialSwitchTarget: () => undefined,
+      captureSharedTaskSettingGuard: () => admit,
+      getSessionDbAgentKind: () => 'pi',
+      broadcastSessionPatched: vi.fn(),
+      persistSessionFields: vi.fn(async () => { throw persistError; }),
+      getDesktopProviderService: () => ({ listProviders: providers }),
+      resolveConfiguredContextWindow: (_catalog: unknown, _agent: unknown, provider: string | null, model: string) => {
+        windows.push([model, provider]); return 10000;
+      },
+      readStoredSessionContextWindowBudget: async () => null,
+      getCodexProxyAuthInjectionState: () => null,
+      recordSessionContextSnapshot: vi.fn(),
+    } as unknown as SessionRuntimeSelectionPorts;
+    const handle = createHandleSetModel(() => ports);
+    return { sessionId, row, session, maker, ports, windows, providers, handle, persistError,
+      setLive: (value: typeof session | undefined) => { live = value; } };
+  }
+
+  it('hydrates the persisted source before resolving its window despite an explicit target', async () => {
+    const h = fixture('selection-cold-source');
+    const entered = Promise.withResolvers<void>();
+    const release = Promise.withResolvers<void>();
+    const unregister = registerSessionProviderChangeFence(h.sessionId, async ({ providerId }) => {
+      if (providerId === 'source-provider') { entered.resolve(); await release.promise; }
+    });
+    try {
+      const result = h.handle(h.sessionId, 'new-model', 'target-provider', undefined, undefined,
+        { source: 'agent' });
+      await entered.promise;
+      expect(getSessionProvider(h.sessionId)).toBeNull();
+      expect(h.windows).toEqual([]);
+      release.resolve();
+      await expect(result).rejects.toBe(h.persistError);
+      expect(h.windows).toContainEqual(['old-model', 'source-provider']);
+      expect(h.windows).toContainEqual(['new-model', 'target-provider']);
+      expect(h.ports.assertModelRouteUsable).toHaveBeenCalledWith('pi', 'new-model', 'target-provider');
+    } finally { release.resolve(); unregister(); }
+  });
+
+  it('restores the captured Pi source before rehydration and rolls back route and axes if persistence fails', async () => {
+    const h = fixture('selection-pi-rollback', { persistedProvider: 'target-provider', sdkSessionId: 'history' });
+    setSessionProvider(h.sessionId, 'target-provider');
+    setSessionEffort(h.sessionId, 'low');
+    setSessionFastMode(h.sessionId, false);
+    const seen: Array<string | null> = [];
+    h.session.setModel.mockImplementation(async (model) => {
+      h.session.model = model;
+      setSessionEffort(h.sessionId, 'high');
+      setSessionFastMode(h.sessionId, true);
+    });
+    h.ports.rehydrateColdPiRuntimeForWindowVerification = vi.fn(async () => {
+      seen.push(getSessionProvider(h.sessionId));
+      h.setLive(h.session);
+    }) as typeof h.ports.rehydrateColdPiRuntimeForWindowVerification;
+    const unregister = registerSessionProviderChangeFence(h.sessionId, async ({ providerId }) => {
+      if (providerId !== undefined) seen.push(providerId);
+    });
+    try {
+      await expect(h.handle(h.sessionId, 'new-model', 'target-provider', undefined, undefined, {
+        source: 'agent', previousPiRoute: { model: 'old-model', providerId: 'source-provider' },
+      })).rejects.toBe(h.persistError);
+      expect(seen).toEqual(expect.arrayContaining(['source-provider', 'target-provider']));
+      expect(seen.slice(0, 2)).toEqual(['source-provider', 'source-provider']);
+      expect(h.maker.closeSession).toHaveBeenCalledOnce();
+      expect(getSessionProvider(h.sessionId)).toBe('source-provider');
+      expect(getSessionEffort(h.sessionId)).toBe('low');
+      expect(getSessionFastMode(h.sessionId)).toBe(false);
+    } finally { unregister(); }
+  });
+
+  it('does not publish a retained live route after the owner changes during recovery lookup', async () => {
+    const h = fixture('selection-owner-recovery', { sdkSessionId: 'history' });
+    setSessionProvider(h.sessionId, 'source-provider');
+    setSessionEffort(h.sessionId, 'low');
+    setSessionFastMode(h.sessionId, false);
+    const lookup = Promise.withResolvers<ProviderView[]>();
+    const entered = Promise.withResolvers<void>();
+    h.providers.mockImplementationOnce(async () => []).mockImplementationOnce(() => {
+      entered.resolve(); return lookup.promise;
+    });
+    h.maker.closeSession.mockRejectedValue(new Error('close failed'));
+    const result = h.handle(h.sessionId, 'new-model', 'target-provider', undefined, undefined,
+      { source: 'agent' });
+    await entered.promise;
+    clearAllSessionRuntimeControlStates();
+    lookup.resolve([]);
+    await expect(result).rejects.toThrow('runtime selection persistence and session recovery both failed');
+    expect(getSessionProvider(h.sessionId)).toBe('source-provider');
+    expect(getSessionEffort(h.sessionId)).toBe('low');
+    expect(getSessionFastMode(h.sessionId)).toBe(false);
+    expect(getSessionRuntimeControlSnapshot(h.sessionId).effectiveOverride).toBeNull();
+  });
+});
+
 describe('applyRuntimeSetModelChange', () => {
+  it('drains live fact admission before a provider rebuild can close or publish a route', async () => {
+    const sessionId = rememberSession('route-fence-rebuild');
+    setSessionProvider(sessionId, 'old-provider');
+    const gate = Promise.withResolvers<void>();
+    let admission = true;
+    const fence = vi.fn(() => { admission = false; return gate.promise; });
+    const unregister = registerSessionProviderChangeFence(sessionId, fence);
+    const live = { agentKind: 'codex' as const, remoteHostId: null, model: 'old-model',
+      fenceRouteChange: fence, setModel: vi.fn(async () => {}) };
+    const closeSession = vi.fn(async () => {});
+    const maker: RuntimeSetModelMaker = { getSession: () => live,
+      listActiveSessions: () => [{ id: sessionId, agentKind: 'codex', remoteHostId: null, isTurnRunning: () => false }], closeSession };
+    try {
+      const switching = applyRuntimeSetModelChange({ maker, sessionId, model: 'new-model', providerId: 'new-provider',
+        forceSessionRebuild: true });
+      await vi.waitFor(() => expect(fence).toHaveBeenCalled());
+      expect(admission).toBe(false);
+      expect(closeSession).not.toHaveBeenCalled();
+      expect(getSessionProvider(sessionId)).toBe('old-provider');
+      unregister();
+      gate.resolve();
+      await switching;
+      expect(closeSession).toHaveBeenCalledOnce();
+      expect(getSessionProvider(sessionId)).toBe('new-provider');
+    } finally { unregister(); gate.resolve(); }
+  });
   async function applyImageGenerationRouteChange(input: {
     testId: string;
     currentThreadModelProviderId: string;

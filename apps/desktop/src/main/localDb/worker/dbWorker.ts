@@ -6,6 +6,9 @@ import { isSqliteCorruption, createCorruptDbUnavailableError } from '../client/s
 import type { RpcRequest, RpcResponse, WorkerEvent } from '../client/DbTransport.js';
 import { dispatch, serializeWorkerError } from './dispatcher.js';
 import { readLocalWorktreeReferences } from './worktreeReferences.js';
+import { assertPersonalSchemaSnapshot, personalSchemaSnapshotFor } from './opHandlers/personalSchemaVerifier.js';
+import { tx } from './opHandlers/tx.js';
+import { capturePersonalSqlGuard, type PersonalSqlGuard } from './opHandlers/personalSqlGuard.js';
 import {
   createWorkerDatabase,
   type DatabaseConstructor,
@@ -25,6 +28,7 @@ const startupOptions = (workerData ?? {}) as DbWorkerStartupOptions;
 const DatabaseCtor = loadDatabaseConstructor(startupOptions.betterSqliteModulePath);
 
 let db: Database.Database | null = null;
+let personalSqlGuard: PersonalSqlGuard | undefined;
 let corruptionError: unknown = null;
 let initError: { code: string; message: string; stack?: string } | null = null;
 
@@ -62,8 +66,11 @@ function setDatabase(opts: DbWorkerStartupOptions): void {
       postLog: (payload) => postEvent('log', payload),
       postVecStatus: (payload) => postEvent('vec-status', payload),
     });
+    personalSqlGuard = opts.personalSharedSchema155 ? capturePersonalSqlGuard(db) : undefined;
     initError = null;
   } catch (err) {
+    try { db?.close(); } catch { /* Initialization is already failing. */ }
+    personalSqlGuard = undefined;
     initError = serializeWorkerError(err);
     db = null;
     postEvent('log', {
@@ -96,7 +103,42 @@ async function dispatchRequest(req: RpcRequest): Promise<unknown> {
     await new Promise((resolve) => setTimeout(resolve, durationMs));
     return { slept: durationMs };
   }
-  const result = await dispatch(req.op, req.args, readyDb);
+  if (req.op === 'tx') {
+    const request = req.args as { name?: unknown; args?: unknown } | null;
+    const name = request?.name;
+    const special = name === 'personalSchedule.findPublications' || name === 'personalSchedule.findSessions' ||
+      name === 'personalSchedule.touchSession' || name === 'personalSchedule.verify';
+    if (special || (startupOptions.personalSharedSchema155 && (name === 'message.insert' || name === 'message.userActivitySnapshot'))) {
+      if (!startupOptions.personalSharedSchema155 || !startupOptions.dbPath || !startupOptions.drizzleDir || !personalSqlGuard) {
+        throw new Error('Personal schedule database verification unavailable');
+      }
+      return readyDb.transaction(() => {
+        personalSqlGuard!.classify(readyDb, 'SELECT 1', []);
+        assertPersonalSchemaSnapshot(readyDb, personalSchemaSnapshotFor(readyDb, startupOptions.dbPath!, startupOptions.drizzleDir!, 155));
+        if (name === 'message.insert' || name === 'message.userActivitySnapshot') return tx(readyDb, req.args);
+        if (name === 'personalSchedule.verify') return true;
+        const input = request?.args;
+        if (!input || typeof input !== 'object') throw new Error('Invalid personal schedule transaction');
+        if (name === 'personalSchedule.touchSession') {
+          if (!('sessionId' in input) || typeof input.sessionId !== 'string' ||
+              !('finishedAt' in input) || typeof input.finishedAt !== 'number' || !Number.isFinite(input.finishedAt)) {
+            throw new Error('Invalid personal schedule session');
+          }
+          return readyDb.prepare('UPDATE sessions SET updated_at = MAX(updated_at, ?) WHERE id = ?')
+            .run(input.finishedAt, input.sessionId).changes;
+        }
+        if (!('ids' in input) || !Array.isArray(input.ids) || input.ids.length > 500 ||
+            input.ids.some(id => typeof id !== 'string')) throw new Error('Invalid personal schedule lookup');
+        if (!input.ids.length) return [];
+        const placeholders = input.ids.map(() => '?').join(',');
+        const sql = name === 'personalSchedule.findSessions'
+          ? 'SELECT id FROM sessions WHERE id IN (' + placeholders + ')'
+          : 'SELECT session_id AS sessionId, client_id AS clientId, created_at AS createdAt, agent_meta AS agentMeta FROM messages WHERE client_id IN (' + placeholders + ')';
+        return readyDb.prepare(sql).all(...input.ids);
+      }).immediate();
+    }
+  }
+  const result = await dispatch(req.op, req.args, readyDb, startupOptions.personalSharedSchema155 === true, startupOptions.drizzleDir, startupOptions.dbPath, personalSqlGuard);
   if (req.op === 'closeDb') {
     db = null;
   }

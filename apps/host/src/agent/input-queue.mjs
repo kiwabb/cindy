@@ -339,12 +339,11 @@ export function createInputQueue(deps) {
         coordinator: {
           hasPendingQueuedWork: id => coordinator.hasPendingQueuedWork(id),
           getInputAbortSignal: id => coordinator.getInputAbortSignal(id),
-          // As the desktop (contextRecoveryRebuilt): the coordinator's clear, synchronously. A
-          // context overflow's error is not in the queue snapshot, so the clear writes nothing.
-          // Nothing changes once the runtime is closing, the task is closed or the owner changed.
-          clearError(id) {
+          // Clear only while this runtime and the recovery still own the task.
+          clearErrorFenced(id, guard) {
             if (closing || stateFor(id).closed || !isCurrent()) return;
-            coordinator.clearError(id);
+            return coordinator.clearErrorFenced(id, () =>
+              !closing && !stateFor(id).closed && isCurrent() && (!guard || guard()));
           },
         },
       });

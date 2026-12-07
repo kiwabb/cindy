@@ -16,6 +16,102 @@
 
 const bySession = new Map<string, string | null>();
 const hostedBindings = new Map<string, { allowsModel?: (providerId: string, model: string) => boolean }>();
+export type SessionRouteChange = { model?: string; providerId?: string | null; agentKind?: string; agentDeviceId?: string | null };
+const providerFences = new Map<string, (next: SessionRouteChange) => Promise<void>>();
+let providerOwnerEpoch = 0;
+let nextProviderRevision = 0;
+const providerRevisions = new Map<string, number>();
+const bumpProviderRevision = (sessionId: string) => providerRevisions.set(sessionId, ++nextProviderRevision);
+
+/** Captures an exact owner and route incarnation, including same-value ABA writes. */
+export function captureSessionProviderStamp(sessionId: string): () => boolean {
+  const ownerEpoch = providerOwnerEpoch;
+  const revision = providerRevisions.get(sessionId);
+  return () => providerOwnerEpoch === ownerEpoch && providerRevisions.get(sessionId) === revision;
+}
+
+/** Invalidate pre-boundary async publications without changing current provider mappings. */
+export function invalidateSessionProviderOwnerEpoch(): void {
+  providerOwnerEpoch++;
+}
+
+/** Register only while an owner-scoped live memory binding needs route fencing. */
+export function registerSessionProviderChangeFence(
+  sessionId: string, fence: (next: SessionRouteChange) => Promise<void>,
+): () => void {
+  if (providerFences.has(sessionId)) throw new Error('Session provider change fence already registered');
+  providerFences.set(sessionId, fence);
+  return () => { if (providerFences.get(sessionId) === fence) providerFences.delete(sessionId); };
+}
+
+/** For session-id-only route authorities, before mutating the live route or its DB row. */
+export function fenceSessionRouteChange(sessionId: string, next: SessionRouteChange): Promise<void> {
+  return providerFences.get(sessionId)?.(next) ?? Promise.resolve();
+}
+export function hasSessionRouteChangeFence(sessionId: string): boolean {
+  return providerFences.has(sessionId);
+}
+export async function hydrateSessionProviderAfterFence(sessionId: string, providerId: string | null): Promise<void> {
+  if (bySession.has(sessionId)) return;
+  const next = normalizeSessionProviderId(providerId) ?? null;
+  const fence = providerFences.get(sessionId);
+  const ownerEpoch = providerOwnerEpoch;
+  if (fence && next !== null) {
+    await fence({ providerId: next });
+    if (providerOwnerEpoch !== ownerEpoch) throw new Error('Session provider owner changed during memory fence');
+    if (bySession.has(sessionId)) return;
+    if (providerFences.has(sessionId) && providerFences.get(sessionId) !== fence)
+      throw new Error('Session provider changed during memory fence');
+  }
+  if (!bySession.has(sessionId)) { bumpProviderRevision(sessionId); bySession.set(sessionId, next); }
+}
+
+function assertProviderMutationAllowed(sessionId: string, providerId: string | null): void {
+  if (providerFences.has(sessionId) && (bySession.get(sessionId) ?? null) !== providerId)
+    throw new Error('Session provider change requires its memory fence');
+}
+
+async function prepareProviderMutation(sessionId: string, providerId: string | null, clear: boolean): Promise<(commit?: () => void) => void> {
+  const next = normalizeSessionProviderId(providerId) ?? null;
+  const previous = bySession.get(sessionId) ?? null;
+  const fence = providerFences.get(sessionId);
+  const ownerEpoch = providerOwnerEpoch;
+  const revision = providerRevisions.get(sessionId);
+  if (fence && previous !== next) await fence({ providerId: next });
+  let committed = false;
+  return (commit) => {
+    if (committed || providerOwnerEpoch !== ownerEpoch || providerRevisions.get(sessionId) !== revision ||
+        (bySession.get(sessionId) ?? null) !== previous ||
+        (providerFences.has(sessionId) && providerFences.get(sessionId) !== fence))
+      throw new Error('Session provider changed during memory fence');
+    committed = true;
+    commit?.();
+    bumpProviderRevision(sessionId);
+    hostedBindings.delete(sessionId);
+    if (clear) bySession.delete(sessionId); else bySession.set(sessionId, next);
+  };
+}
+
+/** Prepare the fence, then synchronously publish in an existing SQLite commit turn. */
+export function prepareSessionProviderChange(sessionId: string, providerId: string | null): Promise<(commit?: () => void) => void> {
+  return prepareProviderMutation(sessionId, providerId, false);
+}
+
+export function prepareSessionProviderClear(sessionId: string): Promise<(commit?: () => void) => void> {
+  return prepareProviderMutation(sessionId, null, true);
+}
+
+export async function setSessionProviderAfterFence(sessionId: string, providerId: string | null): Promise<void> {
+  if (!providerFences.has(sessionId)) { setSessionProvider(sessionId, providerId); return; }
+  const commit = await prepareSessionProviderChange(sessionId, providerId);
+  commit();
+}
+
+export async function clearSessionProviderAfterFence(sessionId: string): Promise<void> {
+  if (!providerFences.has(sessionId)) { clearSessionProvider(sessionId); return; }
+  const commit = await prepareSessionProviderClear(sessionId);
+  commit();
+}
 
 /** Canonical provider id used by runtime routing and every persistence adapter. */
 export function normalizeSessionProviderId(
@@ -28,6 +124,8 @@ export function normalizeSessionProviderId(
 
 /** 设定某会话的供应商(SET_MODEL 携带 providerId 时调用)。null/'' = 清除显式选择。 */
 export function setSessionProvider(sessionId: string, providerId: string | null): void {
+  assertProviderMutationAllowed(sessionId, normalizeSessionProviderId(providerId) ?? null);
+  bumpProviderRevision(sessionId);
   hostedBindings.delete(sessionId);
   bySession.set(sessionId, normalizeSessionProviderId(providerId) ?? null);
 }
@@ -45,12 +143,16 @@ export function bindHostedSessionProvider(
   setProvider(providerId: string): void;
   release(): void;
 } {
+  assertProviderMutationAllowed(sessionId, normalizeSessionProviderId(providerId) ?? null);
+  bumpProviderRevision(sessionId);
   const binding = { allowsModel };
   hostedBindings.set(sessionId, binding);
   bySession.set(sessionId, normalizeSessionProviderId(providerId) ?? null);
   return {
     setProvider(nextProviderId) {
       if (hostedBindings.get(sessionId) !== binding) return;
+      assertProviderMutationAllowed(sessionId, normalizeSessionProviderId(nextProviderId) ?? null);
+      bumpProviderRevision(sessionId);
       bySession.set(sessionId, normalizeSessionProviderId(nextProviderId) ?? null);
     },
     release() {
@@ -81,8 +183,8 @@ export function hostedSessionModelAllowed(sessionId: string, providerId: string,
 export function freezeSessionProviderAtStart(
   sessionId: string,
   providerId: string | null | undefined,
-): void {
-  if (providerId !== undefined) setSessionProvider(sessionId, providerId);
+): Promise<void> {
+  return providerId !== undefined ? setSessionProviderAfterFence(sessionId, providerId) : Promise.resolve();
 }
 
 /** 读取某会话的供应商;未设置或已清除返回 null(调用方据此走默认路由)。 */
@@ -101,18 +203,25 @@ export function hasSessionProvider(sessionId: string): boolean {
  */
 export function hydrateSessionProvider(sessionId: string, providerId: string | null): void {
   if (!bySession.has(sessionId)) {
+    assertProviderMutationAllowed(sessionId, normalizeSessionProviderId(providerId) ?? null);
+    bumpProviderRevision(sessionId);
     bySession.set(sessionId, normalizeSessionProviderId(providerId) ?? null);
   }
 }
 
 /** 会话关闭/销毁时清理内存条目。 */
 export function clearSessionProvider(sessionId: string): void {
+  assertProviderMutationAllowed(sessionId, null);
+  bumpProviderRevision(sessionId);
   hostedBindings.delete(sessionId);
   bySession.delete(sessionId);
 }
 
 /** 账户 / app-session 边界清理全部 owner-scoped 路由。 */
 export function clearAllSessionProviders(): void {
+  for (const sessionId of providerFences.keys()) assertProviderMutationAllowed(sessionId, null);
+  invalidateSessionProviderOwnerEpoch();
+  providerRevisions.clear();
   hostedBindings.clear();
   bySession.clear();
 }

@@ -5,7 +5,7 @@ type BoundWorker = Awaited<ReturnType<ReturnType<typeof createProtectedMemoryWor
 type Prepared = { token: string; generation: number };
 
 /** Bridges synchronous send reservations to the authority worker without reading a transcript. */
-export function createProtectedFactMemoryQueue(input: { worker: BoundWorker; selectionGeneration: string; route: FactRoute;
+export function createProtectedFactMemoryQueue(input: { worker: Pick<BoundWorker, 'factPrepare' | 'factFinish' | 'factClaim' | 'factComplete' | 'factFail'>; selectionGeneration: string; route: FactRoute;
   analysis: FactAnalysisPort; assertCurrent(): void; onCommitted(): void; reportFailure(): void }) {
   const abort = new AbortController();
   const pending = new Map<FactTurnToken, Promise<Prepared | null>>();

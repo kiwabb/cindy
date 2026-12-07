@@ -3,7 +3,8 @@ import { randomUUID } from 'node:crypto';
 import { and, desc, eq, gte, inArray, isNull, like } from 'drizzle-orm';
 import { COMPANION_FOLLOW_UP_CLIENT_PREFIX } from '../../shared/companionFollowUpMessage.js';
 import { untrustedJsonBlock } from '../../shared/untrustedPrompt.js';
-import { getActiveAppSession, ownerScopedUserDataPath } from '../appSessionState.js';
+import { activeOwnerScopeKey, getActiveAppSession, ownerScopedUserDataPath } from '../appSessionState.js';
+import { isPersonalSharedSchema155 } from '../cindy-make/personalSharedSchema.js';
 import { companionHomes } from '../companion-cloud/homes.js';
 import { mirrorMessageText } from '../companion-cloud/mirror.js';
 import { mirrorColumns, visibleRows } from '../companion-cloud/turnImages.js';
@@ -13,7 +14,7 @@ import {
 import { createLogger } from '../logger.js';
 import { getDbClient } from '../localDb/client/current.js';
 import { readBotSettingsProfile } from '../localDb/ipc/bots.js';
-import { createMessage } from '../localDb/ipc/messages.js';
+import type { UserActivitySnapshot } from '../localDb/client/tx/types.js';
 import { botProfiles, botProfileVersions, botSessionLinks, messages, sessions } from '../localDb/schema.js';
 import { getActiveCatalog } from '../maker-host/active-catalog.js';
 import { readModelDisableOverrides } from '../maker-host/model-disable-store.js';
@@ -32,10 +33,13 @@ import {
   isSchedulerTargetSessionBusy, withSendToSessionLock,
 } from '../maker-ipc/register.js';
 import { requestExplicitUtilityText, type UtilityTextDispatchRoute } from '../utility-model/oneShotCandidates.js';
-import { CompanionOutreachLedger } from './companionOutreachLedger.js';
+import { createCompanionOutreachLedger } from './companionOutreachLedger.desktop.js';
 import { formatCompanionOutreachNote } from './companionOutreachNote.js';
-import { decideCompanionOutreach, MAX_EVENT_AGE_MS } from './companionOutreachPolicy.js';
+import { companionOutreachPublicationDeadline, decideCompanionOutreach, MAX_EVENT_AGE_MS } from './companionOutreachPolicy.js';
 import { runCompanionOutreach } from './companionOutreachRun.js';
+import { isPersonalHomeTransitionPending, requirePersonalOutreachLease } from './personalOutreachPublicationGate.js';
+import { publishCompanionOutreachMessage } from './companionOutreachPublisher.js';
+import { withPersonalFollowUpBinding } from './personalFollowUpBinding.js';
 
 const HOUR = 3_600_000;
 const autonomousClientPrefix = COMPANION_FOLLOW_UP_CLIENT_PREFIX + 'auto-';
@@ -74,6 +78,7 @@ export async function createCompanionFollowUp(
   });
   if (timing !== 'allow') throw new Error('Invalid follow-up time (quiet hours 22:00–08:00 Asia/Shanghai)');
   const scope = captureDataOwnerBroadcastScope();
+  const ownerScope = activeOwnerScopeKey();
   return withBotProfileLocks([botId], async () => {
     const profile = await readBotSettingsProfile(botId);
     if (!isDataOwnerBroadcastScopeCurrent(scope) || !profile.enabled || !isHome(botId)) {
@@ -92,7 +97,8 @@ export async function createCompanionFollowUp(
     }
     if (!isDataOwnerBroadcastScopeCurrent(scope) || !isHome(botId)) throw new Error('Companion home changed');
     const utc = new Date(dueAt);
-    return create({
+    const workingDir = teammateWorkspaceDir(ownerScopedUserDataPath(), botId);
+    return withPersonalFollowUpBinding({ botId, ownerScope, workingDir }, () => create({
       name: 'Chat follow-up',
       prompt: topic.trim(),
       cronExpr: `${utc.getUTCMinutes()} ${utc.getUTCHours()} ${utc.getUTCDate()} ${utc.getUTCMonth() + 1} *`,
@@ -101,12 +107,12 @@ export async function createCompanionFollowUp(
       recurring: false,
       agentKind: harness,
       workspaceKind: 'project',
-      workingDir: teammateWorkspaceDir(ownerScopedUserDataPath(), botId),
+      workingDir,
       useWorktree: false,
       expireAt: dueAt + MAX_EVENT_AGE_MS,
       silentWhenIdle: true,
       notify: { desktop: false, feishu: false },
-    }, dueAt);
+    }, dueAt));
   });
 }
 
@@ -140,25 +146,6 @@ async function recentPublications(botId: string, floor: number) {
     .orderBy(desc(messages.createdAt)).limit(32);
 }
 
-/** Shared native publisher for #41 and explicitly admitted Wish attempts. */
-export function publishCompanionOutreachMessage(input: {
-  sessionId: string; clientId: string; text: string; agentKind: 'pi' | 'codex' | 'cc';
-  createdAt: number; slotId: string; label: string; attemptId: string;
-}, options: Parameters<typeof createMessage>[2]) {
-  return createMessage(input.sessionId, {
-    clientId: input.clientId, role: 'assistant', content: input.text,
-    agentKind: input.agentKind, createdAt: input.createdAt,
-    agentMeta: { origin: { kind: 'scheduler', scheduleId: input.slotId,
-      scheduleName: input.label, runId: input.attemptId } },
-  }, options);
-}
-
-export function publishCompanionWishMessage(
-  input: Parameters<typeof publishCompanionOutreachMessage>[0],
-  options: NonNullable<Parameters<typeof createMessage>[2]> & { beforePublish(): Promise<void> },
-) {
-  return publishCompanionOutreachMessage(input, { ...options, requireNewPublication: true });
-}
 
 export async function readCompanionOutreachNote(sessionId: string) {
   const db = getDbClient().drizzle;
@@ -217,8 +204,12 @@ interface OutreachRequest {
 async function fireCompanionOutreach(botId: string, request: OutreachRequest, ctx: FireContext) {
   const skip = (reason: string) => ({ sessionId: '', skipped: true, resultText: reason });
   const scope = captureDataOwnerBroadcastScope();
+  const ownerScope = activeOwnerScopeKey();
+  const personal155 = isPersonalSharedSchema155();
+  if (personal155) await requirePersonalOutreachLease(ownerScope);
   const ownerRoot = ownerScopedUserDataPath();
-  const db = getDbClient().drizzle;
+  const ownerClient = getDbClient();
+  const db = ownerClient.drizzle;
   const scheduleId = request.key;
   const target = await readTarget(botId);
   if (!target || target.remoteHostId || target.agentDeviceId) return skip('No local main chat');
@@ -229,6 +220,13 @@ async function fireCompanionOutreach(botId: string, request: OutreachRequest, ct
   }
   const route: UtilityTextDispatchRoute = { agentKind: agentKind === 'cc' ? 'claude-code' : agentKind, providerId, model };
   if (!supportsFollowUpRoute(route)) return skip('The main chat route cannot generate a text-only follow-up');
+  const userActivitySnapshot = personal155
+    ? await ownerClient.tx<UserActivitySnapshot | null>('message.userActivitySnapshot', { sessionId: target.id })
+    : undefined;
+  if (personal155 && (!userActivitySnapshot || !isDataOwnerBroadcastScopeCurrent(scope) ||
+      activeOwnerScopeKey() !== ownerScope || getDbClient() !== ownerClient || !isPersonalSharedSchema155())) {
+    throw new Error('Companion publication session or owner changed');
+  }
   const generationKey = JSON.stringify([ownerRoot, botId]);
   const running = generating.get(generationKey);
   if (running?.controller && !request.kind) {
@@ -244,7 +242,7 @@ async function fireCompanionOutreach(botId: string, request: OutreachRequest, ct
   const done = new Promise<void>(resolve => { finish = resolve; });
   generating.set(generationKey, { controller, done, kind: request.kind });
   try {
-    const ledger = new CompanionOutreachLedger(ownerRoot, botId);
+    const ledger = createCompanionOutreachLedger(ownerRoot, botId);
     const clientId = ledger.clientId(scheduleId);
     const readAdmission = async () => {
       const allowed = await request.authorized();
@@ -263,10 +261,13 @@ async function fireCompanionOutreach(botId: string, request: OutreachRequest, ct
       const lastAction = getSessionLastUserActionAt(target.id);
       return {
         enabled: allowed && sameChat && !signal.aborted &&
-          (ctx.canDispatch?.() ?? true) && isDataOwnerBroadcastScopeCurrent(scope),
+          (ctx.canDispatch?.() ?? true) && isDataOwnerBroadcastScopeCurrent(scope) &&
+          (!personal155 || !isPersonalHomeTransitionPending(ownerScope)),
         isHome: isHome(botId),
         busy: !restored || isSchedulerTargetSessionBusy(target.id) ||
-          (lastAction != null && now - lastAction < 60_000),
+          (lastAction != null && now - lastAction < 60_000) ||
+          (personal155 && ((live?.userSendAt != null && now - live.userSendAt < 60_000) ||
+            (userActivitySnapshot?.latestUserCreatedAt != null && now - userActivitySnapshot.latestUserCreatedAt < 60_000))),
         now,
         conversationEpoch: JSON.stringify([live?.id, live?.clearedAt, live?.userSendAt, lastAction]),
         alreadyPublished: publications.has(clientId),
@@ -328,12 +329,20 @@ async function fireCompanionOutreach(botId: string, request: OutreachRequest, ct
         return result.text.trim();
       },
       async publish({ clientId, text, conversationEpoch }) {
+        if (personal155 && (signal.aborted || !isDataOwnerBroadcastScopeCurrent(scope))) {
+          throw new Error('Companion publication was cancelled or its owner changed');
+        }
         const saved = await publishCompanionOutreachMessage({
           sessionId: target.id, clientId, text, agentKind,
           createdAt: Math.max(Date.now(), (target.clearedAt ?? 0) + 1),
           slotId: scheduleId, label: request.label, attemptId: ctx.runId,
         }, {
           broadcastOwnerScope: scope,
+          ...(personal155 ? {
+            finalAdmission: true as const,
+            publicationDeadline: companionOutreachPublicationDeadline(event, Date.now()),
+            userActivitySnapshot: userActivitySnapshot!,
+          } : {}),
           shouldBroadcast: () => !signal.aborted && isDataOwnerBroadcastScopeCurrent(scope) && isHome(botId),
           beforePublish: async () => {
             const admission = await readAdmission();
@@ -342,6 +351,7 @@ async function fireCompanionOutreach(botId: string, request: OutreachRequest, ct
             }) !== 'allow') throw new Error('Companion follow-up lost publication eligibility');
           },
         });
+
         // Native history is the commit authority. The compact receipt keeps
         // quotas intact if the user later removes the chat row.
         await ledger.recordPublication(scheduleId, Date.parse(saved.createdAt)).catch(error => {

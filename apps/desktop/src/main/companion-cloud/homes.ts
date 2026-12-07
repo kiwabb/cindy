@@ -5,6 +5,7 @@ import {
   type CompanionCloudSnapshot,
 } from '../../shared/companionCloud.js';
 import { chatRejection, errorCode, type CompanionApi, type CompanionLog } from './types.js';
+import { beginPersonalHomeTransition } from '../scheduler-host/personalOutreachPublicationGate.js';
 
 export type CompanionHomeListener = (snapshot: CompanionCloudSnapshot) => void;
 
@@ -15,25 +16,59 @@ export function createCompanionHomeRegistry() {
   let persisted: readonly string[] = [];
   let snapshot = EMPTY_COMPANION_CLOUD_SNAPSHOT;
   const listeners = new Set<CompanionHomeListener>();
-  // Owner scoping: reads after an account / data-owner switch never see the previous owner's
-  // homes; the new owner's persisted shadows apply at once, before its Chat Server instance runs.
+  // Mask old-owner reads immediately; the new owner's homes publish only after draining.
   let ownerBinding: { owner: () => string; loadPersisted: () => readonly string[] } | null = null;
   let boundOwner: string | null = null;
+  let ownerPending = false;
+  let resetPending = 0;
+  let tail: Promise<void> = Promise.resolve();
+  let lastOperation = tail;
+  const pending: Array<{ gates: Array<{ drain(): Promise<void>; release(): void }>; commit(): void }> = [];
+  const flush = (): Promise<void> => {
+    const operation = tail.then(async () => {
+      while (pending.length) {
+        const item = pending[0]!;
+        await Promise.all(item.gates.map(gate => gate.drain()));
+        item.commit();
+        for (const gate of item.gates) gate.release();
+        pending.shift();
+      }
+    });
+    lastOperation = operation;
+    tail = operation.then(() => undefined, () => undefined);
+    return operation;
+  };
+  const enqueue = (owners: readonly (string | null)[], commit: () => void): Promise<void> => {
+    const gates = [...new Set(owners.filter((owner): owner is string => owner !== null))]
+      .map(owner => beginPersonalHomeTransition(owner));
+    pending.push({ gates, commit });
+    return flush();
+  };
   const sync = () => {
     if (!ownerBinding) return;
     const owner = ownerBinding.owner();
     if (owner === boundOwner) return;
+    const previous = boundOwner;
+    const binding = ownerBinding;
+    const transition = enqueue([previous, owner], () => {
+      if (ownerBinding !== binding || binding.owner() !== owner) return;
+      live = EMPTY_COMPANION_CLOUD_SNAPSHOT;
+      try { persisted = [...new Set(binding.loadPersisted())].sort(); } catch { persisted = []; }
+      ownerPending = false;
+      emit(true);
+    });
     boundOwner = owner;
-    live = EMPTY_COMPANION_CLOUD_SNAPSHOT;
-    try { persisted = [...new Set(ownerBinding.loadPersisted())].sort(); } catch { persisted = []; }
-    emit();
+    // Do not expose either owner's homes while the old publications drain.
+    ownerPending = true;
+    snapshot = EMPTY_COMPANION_CLOUD_SNAPSHOT;
+    void transition.catch(() => {});
   };
-  const current = () => { sync(); return snapshot; };
+  const current = () => { sync(); return resetPending ? EMPTY_COMPANION_CLOUD_SNAPSHOT : snapshot; };
   const actorOf = (botId: string) => current().actors.find(actor => actor.externalId === botId);
-  const emit = () => {
+  const emit = (force = false) => {
     const demotedBotIds = [...new Set([...live.demotedBotIds, ...persisted])].sort();
-    const next = { ...live, actors: live.actors.map(actor => ({ ...actor })), demotedBotIds };
-    if (JSON.stringify(next) === JSON.stringify(snapshot)) return;
+    const next = ownerPending || resetPending ? EMPTY_COMPANION_CLOUD_SNAPSHOT : { ...live, actors: live.actors.map(actor => ({ ...actor })), demotedBotIds };
+    if (!force && JSON.stringify(next) === JSON.stringify(snapshot)) return;
     snapshot = next;
     for (const listener of listeners) {
       try { listener(snapshot); } catch { /* one listener never blocks the others */ }
@@ -42,15 +77,47 @@ export function createCompanionHomeRegistry() {
   const registry = {
     /** Live state plus persisted shadows (demotedBotIds is their union). */
     snapshot: current,
-    update(next: CompanionCloudSnapshot) { sync(); live = next; emit(); },
+    update(next: CompanionCloudSnapshot, expectedOwner?: string | null, isCurrent?: () => boolean): Promise<void> {
+      sync();
+      const owner = expectedOwner === undefined ? boundOwner : expectedOwner;
+      const copy = { ...next, actors: next.actors.map(actor => ({ ...actor })), demotedBotIds: [...next.demotedBotIds] };
+      return enqueue([owner], () => {
+        if (owner !== boundOwner || (ownerBinding && ownerBinding.owner() !== owner) || (isCurrent && !isCurrent())) return;
+        live = copy; emit();
+      });
+    },
     /** Replace the persisted shadow set (loaded at owner start, rewritten when demotion changes). */
-    setPersistedShadows(ids: readonly string[]) { sync(); persisted = [...new Set(ids)].sort(); emit(); },
-    persistedShadows: () => { sync(); return persisted; },
-    reset() { live = EMPTY_COMPANION_CLOUD_SNAPSHOT; persisted = []; emit(); },
+    setPersistedShadows(ids: readonly string[], expectedOwner?: string | null, isCurrent?: () => boolean): Promise<void> {
+      sync();
+      const owner = expectedOwner === undefined ? boundOwner : expectedOwner;
+      const next = [...new Set(ids)].sort();
+      return enqueue([owner], () => {
+        if (owner !== boundOwner || (ownerBinding && ownerBinding.owner() !== owner) || (isCurrent && !isCurrent())) return;
+        persisted = next; emit();
+      });
+    },
+    persistedShadows: () => { sync(); return ownerPending || resetPending ? [] : persisted; },
+    reset(expectedOwner?: string | null): Promise<void> {
+      sync();
+      const owner = expectedOwner === undefined ? boundOwner : expectedOwner;
+      if (owner !== boundOwner || (ownerBinding && ownerBinding.owner() !== owner)) return Promise.resolve();
+      resetPending += 1;
+      const transition = enqueue([owner], () => {
+        resetPending -= 1;
+        if (owner !== boundOwner || (ownerBinding && ownerBinding.owner() !== owner)) { emit(); return; }
+        live = EMPTY_COMPANION_CLOUD_SNAPSHOT; persisted = []; emit();
+      });
+      emit();
+      return transition;
+    },
+    ownerScope: () => { sync(); return boundOwner; },
+    settled: () => { sync(); return pending.length ? flush() : lastOperation; },
     /** Scope the registry to the active data owner (process-wide instance). */
     bindOwner(owner: () => string, loadPersisted: () => readonly string[]) {
+      const firstBinding = ownerBinding === null;
       ownerBinding = { owner, loadPersisted };
-      boundOwner = owner();
+      if (firstBinding) boundOwner = owner();
+      else sync();
     },
     isEnabled: () => current().enabled,
     /** Home device of a registered companion; undefined when this account has no actor for it. */
@@ -58,13 +125,14 @@ export function createCompanionHomeRegistry() {
     /** True when the feature is off, the companion has no home yet, or this computer is its home. */
     isHomeHere(botId: string): boolean {
       const view = current();
+      if (ownerPending || resetPending) return false;
       if (!view.enabled) return true;
       const home = actorOf(botId)?.homeDeviceId;
       return !home || home === view.selfDeviceId;
     },
     actorIdFor: (botId: string): string | null => actorOf(botId)?.id ?? null,
     /** The local copy of a companion that runs elsewhere (or in another install): hidden, never runs here. */
-    isShadowed: (botId: string): boolean => current().demotedBotIds.includes(botId),
+    isShadowed: (botId: string): boolean => { const view = current(); return ownerPending || resetPending > 0 || view.demotedBotIds.includes(botId); },
     onChange(listener: CompanionHomeListener): () => void {
       listeners.add(listener);
       return () => { listeners.delete(listener); };

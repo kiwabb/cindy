@@ -2,6 +2,7 @@ import { isScenePublicationWindowCurrent } from '../../companion-life-context/pu
 import { runCompanionVoiceTransaction, reconcileCompanionVoiceMutation, invalidateCompanionVoiceOnEdit } from '../worker/opHandlers/companionVoiceTx.js';
 import { COMPANION_MEDIA_CLIENT_PREFIX } from '../../../shared/companionMediaReceipt.js';
 import { applyCompanionPhotoRef } from '../worker/opHandlers/companionMediaRef.js';
+import { readUserActivitySnapshot, assertUserActivitySnapshot } from '../worker/opHandlers/userActivitySnapshot.js';
 import { PROJECT_ARCHIVE_GUARD_SQL } from '../projectArchiveGuard.js';
 import { deleteDeletedSessionViewStates, saveMcpAppViewState, viewStateCardSql, assertViewStateCard } from '../worker/opHandlers/mcpAppViewState.js';
 import { fastModeToStorage } from '@cindy/maker-shared';
@@ -42,6 +43,8 @@ const reconcileCompanionVoiceMutation = ${reconcileCompanionVoiceMutation.toStri
 const invalidateCompanionVoiceOnEdit = ${invalidateCompanionVoiceOnEdit.toString()};
 const COMPANION_MEDIA_CLIENT_PREFIX = ${JSON.stringify(COMPANION_MEDIA_CLIENT_PREFIX)};
 const applyCompanionPhotoRef = ${applyCompanionPhotoRef.toString()};
+const readUserActivitySnapshot = ${readUserActivitySnapshot.toString()};
+const assertUserActivitySnapshot = ${assertUserActivitySnapshot.toString()};
 const isSqliteCorruption = ${isSqliteCorruption.toString()};
 const createCorruptDbUnavailableError = ${createCorruptDbUnavailableError.toString()};
 let corruptionError = null;
@@ -79,6 +82,7 @@ if (!parentPort) throw new Error('db worker must be spawned via worker_threads')
 // 避免 packaged 下裸 require('better-sqlite3') 猜错 node_modules 位置。
 let Database = require((workerData && workerData.betterSqliteModulePath) || 'better-sqlite3');
 let db = null;
+let personalSqlGuard = null;
 let initError = null;
 
 function postEvent(event, payload) {
@@ -197,6 +201,14 @@ function hashMigrationFile(filePath) {
   const raw = fs.readFileSync(filePath, 'utf-8');
   const normalized = raw.replace(/\\r\\n/g, '\\n');
   return crypto.createHash('sha256').update(normalized).digest('hex');
+}
+
+function personalMigrationIdentity(dir) {
+  const migrations = fs.readdirSync(dir).filter(name => /^\\d{4}_.*\\.sql$/.test(name)).sort().map(fileName => {
+    const script = path.join(dir, 'scripts', fileName.replace(/\\.sql$/, '.ts'));
+    return { seq: Number(fileName.slice(0, 4)), fileName, sqlHash: hashMigrationFile(path.join(dir, fileName)), scriptHash: fs.existsSync(script) ? hashMigrationFile(script) : null };
+  });
+  return crypto.createHash('sha256').update(JSON.stringify(migrations)).digest('hex');
 }
 
 function readSchemaVersion(nextDb) {
@@ -342,6 +354,20 @@ function createDatabase(opts) {
     applyPragmas(nextDb);
     registerCjkSeg(nextDb);
     ensureCjkFtsTempTriggersInstalled(nextDb);
+    if (opts.personalSharedSchema155 && opts.personalSchemaVersion !== 155) {
+      throw new Error('Personal shared database verification unavailable');
+    }
+    if (opts.personalSchemaVersion) {
+      if (dbPath === ':memory:' || !opts.drizzleDir || !workerData.protectedMemoryModulePath ||
+          !fs.existsSync(workerData.protectedMemoryModulePath)) {
+        throw new Error('Personal shared database verification unavailable');
+      }
+      if (opts.personalSchemaVersion === 157 &&
+          (!opts.personalMigrationHash || personalMigrationIdentity(opts.drizzleDir) !== opts.personalMigrationHash)) {
+        throw new Error('Personal migration resources do not match the packaged application');
+      }
+      require(workerData.protectedMemoryModulePath).assertPersonalSchema(nextDb, dbPath, opts.drizzleDir, opts.personalSchemaVersion);
+    }
     if (dbPath !== ':memory:') {
       const vec = loadSqliteVec(nextDb, opts.sqliteVecExtPath);
       postLog(vec.loaded ? 'info' : 'warn', 'db-worker', {
@@ -377,8 +403,12 @@ function createDatabase(opts) {
 function setDatabase(opts) {
   try {
     db = createDatabase(opts || {});
+    personalSqlGuard = opts && opts.personalSharedSchema155
+      ? require(workerData.protectedMemoryModulePath).capturePersonalSqlGuard(db) : null;
     initError = null;
   } catch (err) {
+    try { if (db) db.close(); } catch {}
+    personalSqlGuard = null;
     initError = rpcError(err);
     db = null;
     postLog('error', 'db-worker', {
@@ -534,6 +564,8 @@ function dispatchTransaction(readyDb, payload) {
       return runCompanionVoiceTransaction(readyDb, request.args, value => crypto.createHash('sha256').update(value).digest('hex'));
     case 'message.insert':
       return messageInsert(readyDb, request.args);
+    case 'message.userActivitySnapshot':
+      return readUserActivitySnapshot(readyDb, expectString(asRecord(request.args, 'message.userActivitySnapshot args').sessionId, 'sessionId'));
     case 'message.updateContent':
       return messageUpdateContent(readyDb, request.args);
     case 'message.leaseMutate':
@@ -831,7 +863,12 @@ function messageInsert(readyDb, args) {
   const agentKind = nullableString(payload.agentKind);
   const createdAt = expectNumber(payload.createdAt, 'createdAt');
   const sceneWindow = payload.sceneWindow;
-  const sceneWindowJson = sceneWindow === undefined ? null : JSON.stringify(sceneWindow);
+  // Bind the deadline to the existing connection-local staged receipt.
+  const sceneWindowJson = payload.userActivitySnapshot !== undefined
+    ? JSON.stringify({ sceneWindow: sceneWindow ?? null, publicationDeadline: payload.publicationDeadline ?? null, userActivitySnapshot: payload.userActivitySnapshot })
+    : payload.publicationDeadline === undefined
+      ? (sceneWindow === undefined ? null : JSON.stringify(sceneWindow))
+      : JSON.stringify({ sceneWindow: sceneWindow ?? null, publicationDeadline: payload.publicationDeadline });
   const guarded = payload.guarded === true;
   const expected =
     payload.expectedClearBoundaryMs === undefined || payload.expectedClearBoundaryMs === null
@@ -856,14 +893,30 @@ function messageInsert(readyDb, args) {
     if (sceneWindow !== undefined && payload.finalAdmission !== true) {
       throw new Error('Scene window requires final admission');
     }
+    if (payload.userActivitySnapshot !== undefined && payload.finalAdmission !== true) {
+      throw new Error('User activity snapshot requires final admission');
+    }
+    if (payload.publicationDeadline !== undefined &&
+        (payload.finalAdmission !== true || !Number.isSafeInteger(payload.publicationDeadline) ||
+         Number(payload.publicationDeadline) < 0)) {
+      throw new Error('Invalid publication deadline');
+    }
     if (payload.publication === 'seal') {
       if (payload.finalAdmission !== true) throw new Error('Final admission is required to seal');
       changes = readyDb.prepare(
         'UPDATE temp.cindy_pending_message_publications SET sealed = 1 WHERE id = ? AND session_id = ? AND client_id = ? AND sealed = 0',
       ).run(id, sessionId, clientId).changes;
     } else if (payload.publication === 'publish') {
+      if (payload.publicationDeadline !== undefined &&
+          (payload.finalAdmission !== true || !Number.isSafeInteger(payload.publicationDeadline) ||
+           Date.now() >= Number(payload.publicationDeadline))) {
+        throw new Error('COMPANION_PUBLICATION_EXPIRED');
+      }
       if (sceneWindow !== undefined && !isScenePublicationWindowCurrent(sceneWindow, Date.now())) {
         throw new Error('COMPANION_MEDIA_SCENE_EXPIRED');
+      }
+      if (payload.userActivitySnapshot !== undefined) {
+        assertUserActivitySnapshot(readyDb, sessionId, asRecord(payload.userActivitySnapshot, 'userActivitySnapshot'));
       }
       changes = readyDb.prepare(
         'INSERT INTO messages (id, client_id, session_id, role, content, tool_use_id, agent_meta, agent_kind, created_at) SELECT id, client_id, session_id, role, content, tool_use_id, agent_meta, agent_kind, created_at FROM temp.cindy_pending_message_publications WHERE id = ? AND session_id = ? AND client_id = ? AND sealed = ? AND role = ? AND content = ? AND tool_use_id IS ? AND agent_meta IS ? AND agent_kind IS ? AND created_at = ? AND scene_window IS ?',
@@ -911,7 +964,7 @@ function messageInsert(readyDb, args) {
     }
     return { changes };
   });
-  return payload.publication === 'publish' && sceneWindow !== undefined ? transaction.immediate() : transaction();
+  return payload.publication === 'publish' && (sceneWindow !== undefined || payload.userActivitySnapshot !== undefined) ? transaction.immediate() : transaction();
 }
 
 function messageUpdateContent(readyDb, args) {
@@ -2548,39 +2601,108 @@ function invalidArgs(message) {
 
 async function dispatch(op, args) {
   const readyDb = requireReadyDb();
+  const guarded = action => {
+    if (!workerData.personalSharedSchema155) return action();
+    if (!workerData.dbPath || !workerData.drizzleDir || !workerData.protectedMemoryModulePath ||
+        !fs.existsSync(workerData.protectedMemoryModulePath)) throw new Error('Personal database verification unavailable');
+    const verifier = require(workerData.protectedMemoryModulePath);
+    return readyDb.transaction(() => {
+      verifier.assertPersonalSchemaSnapshot(readyDb, verifier.personalSchemaSnapshotFor(readyDb, workerData.dbPath, workerData.drizzleDir, 155));
+      return action();
+    }).immediate();
+  };
+  const raw = action => {
+    if (!workerData.personalSharedSchema155) return action();
+    if (!personalSqlGuard || !workerData.dbPath || !workerData.drizzleDir || !workerData.protectedMemoryModulePath ||
+        !fs.existsSync(workerData.protectedMemoryModulePath)) throw new Error('Personal database verification unavailable');
+    const verifier = require(workerData.protectedMemoryModulePath);
+    const statement = args && args.sql;
+    const params = normalizeParams(args && args.params);
+    const classification = personalSqlGuard.classify(readyDb, statement, params);
+    return readyDb.transaction(() => {
+      if (personalSqlGuard.classify(readyDb, statement, params) !== classification) throw new Error('Personal SQL classification changed');
+      if (classification === 'write') verifier.assertPersonalSchemaSnapshot(readyDb, verifier.personalSchemaSnapshotFor(readyDb, workerData.dbPath, workerData.drizzleDir, 155));
+      const result = action();
+      if (classification === 'read') verifier.assertPersonalSchemaSnapshot(readyDb, verifier.personalSchemaSnapshotFor(readyDb, workerData.dbPath, workerData.drizzleDir, 155));
+      return result;
+    })[classification === 'read' ? 'deferred' : 'immediate']();
+  };
   switch (op) {
     case 'worktreeReferences':
       return readLocalWorktreeReferences();
     case 'query': {
       const { sql, params } = args || {};
-      return readyDb.prepare(sql).all(...normalizeParams(params));
+      return raw(() => readyDb.prepare(sql).all(...normalizeParams(params)));
     }
     case 'queryOne': {
       const { sql, params } = args || {};
-      return readyDb.prepare(sql).get(...normalizeParams(params));
+      return raw(() => readyDb.prepare(sql).get(...normalizeParams(params)));
     }
     case 'exec':
     case 'run': {
       const { sql, params } = args || {};
-      const info = readyDb.prepare(sql).run(...normalizeParams(params));
-      return { changes: info.changes, lastInsertRowid: info.lastInsertRowid };
+      return raw(() => {
+        const info = readyDb.prepare(sql).run(...normalizeParams(params));
+        return { changes: info.changes, lastInsertRowid: info.lastInsertRowid };
+      });
     }
     case 'rawAll': {
       const { sql, params } = args || {};
-      return readyDb.prepare(sql).raw().all(...normalizeParams(params));
+      return raw(() => readyDb.prepare(sql).raw().all(...normalizeParams(params)));
     }
     case 'rawGet': {
       const { sql, params } = args || {};
-      return readyDb.prepare(sql).raw().get(...normalizeParams(params));
+      return raw(() => readyDb.prepare(sql).raw().get(...normalizeParams(params)));
     }
     case 'tx':
+      if (args && (args.name === 'personalSchedule.findPublications' || args.name === 'personalSchedule.findSessions' ||
+          args.name === 'personalSchedule.touchSession' || args.name === 'personalSchedule.verify' ||
+          (workerData.personalSharedSchema155 && (args.name === 'message.insert' || args.name === 'message.userActivitySnapshot')))) {
+        if (!workerData.personalSharedSchema155 || !workerData.dbPath || !workerData.drizzleDir || !personalSqlGuard ||
+            !workerData.protectedMemoryModulePath || !fs.existsSync(workerData.protectedMemoryModulePath))
+          throw new Error('Personal schedule database verification unavailable');
+        const verifier = require(workerData.protectedMemoryModulePath);
+        return readyDb.transaction(() => {
+          personalSqlGuard.classify(readyDb, 'SELECT 1', []);
+          verifier.assertPersonalSchemaSnapshot(readyDb, verifier.personalSchemaSnapshotFor(readyDb, workerData.dbPath, workerData.drizzleDir, 155));
+          if (args.name === 'message.insert' || args.name === 'message.userActivitySnapshot') return dispatchTx(readyDb, args);
+          if (args.name === 'personalSchedule.verify') return true;
+          const input = args.args;
+          if (!input || typeof input !== 'object') throw new Error('Invalid personal schedule transaction');
+          if (args.name === 'personalSchedule.touchSession') {
+            if (typeof input.sessionId !== 'string' || typeof input.finishedAt !== 'number' || !Number.isFinite(input.finishedAt))
+              throw new Error('Invalid personal schedule session');
+            return readyDb.prepare('UPDATE sessions SET updated_at = MAX(updated_at, ?) WHERE id = ?').run(input.finishedAt, input.sessionId).changes;
+          }
+          if (!Array.isArray(input.ids) || input.ids.length > 500 || input.ids.some(id => typeof id !== 'string'))
+            throw new Error('Invalid personal schedule lookup');
+          if (!input.ids.length) return [];
+          const placeholders = input.ids.map(() => '?').join(',');
+          const sql = args.name === 'personalSchedule.findSessions'
+            ? 'SELECT id FROM sessions WHERE id IN (' + placeholders + ')'
+            : 'SELECT session_id AS sessionId, client_id AS clientId, created_at AS createdAt, agent_meta AS agentMeta FROM messages WHERE client_id IN (' + placeholders + ')';
+          return readyDb.prepare(sql).all(...input.ids);
+        }).immediate();
+      }
       if (args && args.name === 'protectedMemory.execute') {
         if (!workerData.protectedMemoryModulePath || !fs.existsSync(workerData.protectedMemoryModulePath))
           throw Object.assign(new Error('protected memory worker module unavailable'), { code: 'PROTECTED_WORKER_UNAVAILABLE' });
         const protectedMemory = require(workerData.protectedMemoryModulePath);
-        return protectedMemory.runProtectedMemoryRpc(readyDb, args.args);
+        if (workerData.personalSharedSchema155) {
+          if (!personalSqlGuard) throw new Error('Personal SQL guard unavailable');
+          personalSqlGuard.classify(readyDb, 'SELECT 1', []);
+        }
+        return protectedMemory.runProtectedMemoryRpc(readyDb, args.args, workerData.personalSharedSchema155 === true, workerData.drizzleDir);
       }
-      return dispatchTx(readyDb, args);
+      return guarded(() => {
+        if (workerData.personalSharedSchema155 && !personalSqlGuard) throw new Error('Personal SQL guard unavailable');
+        if (personalSqlGuard) personalSqlGuard.classify(readyDb, 'SELECT 1', []);
+        const names = args && args.name === 'authorization.readProjection'
+          ? ['cindy_authority_projection_valid_v1', 'cindy_authority_projection_v1']
+          : args && args.name === 'toolResults.compactSession' ? ['tool_result_diagnostics'] : [];
+        return names.length && personalSqlGuard
+          ? personalSqlGuard.runTrustedRegistration(names, () => dispatchTx(readyDb, args)) : dispatchTx(readyDb, args);
+      });
     case 'closeDb': {
       if (db) db.close();
       db = null;
@@ -2677,6 +2799,10 @@ export interface WorkerThreadTransportOptions {
   userId?: string;
   dbPath?: string;
   drizzleDir?: string;
+  /** Set only by the trusted main-process owner verification. */
+  personalSharedSchema155?: boolean;
+  personalSchemaVersion?: 155 | 157;
+  personalMigrationHash?: string;
   sqliteVecExtPath?: string;
   nativeBinding?: string;
   /** better-sqlite3 入口 JS 绝对路径，供 worker 在 packaged 下绕开 bare require 解析差异。 */

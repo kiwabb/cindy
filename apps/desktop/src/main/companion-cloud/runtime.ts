@@ -233,7 +233,7 @@ export function startCompanionCloud(input: {
   /** Explicit actions refresh through their own channel, not passive admission. */
   refreshForeground?: () => Promise<void>;
   /** Publish the registry snapshot after a local home change. */
-  publish?: () => void;
+  publish?: () => void | Promise<void>;
   /** The set of hidden local copies changed (a copy was demoted or taken over): what depends on it re-reads. */
   onShadowChanged?: () => void;
   /** Publish the companions' actor name and avatar now (they sync outside the preferences). */
@@ -302,9 +302,10 @@ export function startCompanionCloud(input: {
     .filter(bot => (!only || only.has(bot.botId)) && installOwner(bot.botId) === 'mine');
   const actorOf = (botId: string) => (input.actors?.() ?? []).find(a => a.kind === 'bot' && !a.disabled && (a.externalId === botId || a.id === botId));
   let shadowKey = '';
-  const publish = () => {
+  const publish = async () => {
     if (!live()) return;
-    input.publish?.();
+    await input.publish?.();
+    if (!live()) return;
     const key = [...state.demotedBotIds(), ...[...installs].flatMap(([botId, value]) => value.owner === 'other' ? [botId] : [])].sort().join('|');
     if (key !== shadowKey) { shadowKey = key; input.onShadowChanged?.(); }
   };
@@ -442,12 +443,12 @@ export function startCompanionCloud(input: {
       for (const actor of from) actor.disabled = true;
       input.log?.info?.('Copies of Cindy merged', { actorId: keepActor.id, merged: summary.merged, messages: summary.messages });
       await refreshForeground?.().catch(() => undefined);
-      publish(); mirrors.kick(keepBotId); uploads.kick(keepBotId);
+      await publish(); mirrors.kick(keepBotId); uploads.kick(keepBotId);
       return { ok: true, ...summary };
     } catch (error) {
       input.log?.warn('Merging copies of Cindy will need another try', { code: errorCode(error) });
       await refreshForeground?.().catch(() => undefined);
-      publish();
+      await publish();
       // A copy that got busy (or could not send) right before retiring: say why, as before the merge.
       const settled = (error as { companionResult?: CompanionCloudActionResult } | null)?.companionResult;
       return (settled ?? actionFailure(error)) as CompanionMergeResult;
@@ -465,14 +466,14 @@ export function startCompanionCloud(input: {
   const profileFailures = new Map<string, { actorId: string; failure: BotProfileSourceFailure }>();
   const repairDrafts = new Map<string, { token: string; actorId: string; home: string | null; version: string }>();
   const repairing = new Set<string>();
-  function recordProfileFailure(actor: CompanionRuntimeActor, actorId: string, error: unknown): boolean {
+  async function recordProfileFailure(actor: CompanionRuntimeActor, actorId: string, error: unknown): Promise<boolean> {
     if (!(error instanceof BotProfileSourceTooLong)) return false;
     if (!live() || actorOf(actor.externalId)?.id !== actorId || actor.homeDeviceId !== input.selfDeviceId || !state.isDemoted(actor.externalId)) return true;
     const previous = profileFailures.get(actor.externalId);
     profileFailures.set(actor.externalId, { actorId, failure: error.failure });
     if (previous?.actorId !== actorId || previous.failure.field !== error.failure.field) {
       input.log?.warn('Companion take-over waiting for corrected profile', { actorId, code: error.code, ...error.failure });
-      publish();
+      await publish();
     }
     return true;
   }
@@ -511,7 +512,7 @@ export function startCompanionCloud(input: {
     await input.host.repairProfileSources(botId, profileRepairFields(row), correction.values, repairFence);
     repairFence.assertCurrent();
     profileFailures.delete(botId);
-    publish(); mirrors.kick(botId); uploads.kick(botId);
+    await publish(); mirrors.kick(botId); uploads.kick(botId);
     return { ok: true } as const;
   }
   let actorRosterFlight: Promise<CompanionRuntimeActor[]> | undefined;
@@ -621,10 +622,10 @@ export function startCompanionCloud(input: {
     if (known && Date.now() - known.checkedAt < INSTALL_RECHECK_MS) return;
     const checking = { owner: known?.owner ?? 'pending' as const, checkedAt: Date.now() };
     installs.set(actor.externalId, checking);
-    void claimInstall(actor, 'check', backgroundIdentityApi).then(owner => {
+    void claimInstall(actor, 'check', backgroundIdentityApi).then(async owner => {
       // Handed here before this computer ever saw the move: take the existing copy over.
       if (owner === 'handed' && input.host.materializer) scheduleAuto(actor);
-      if (owner !== known?.owner) { publish(); uploads.kick(actor.externalId); mirrors.kick(actor.externalId); }
+      if (owner !== known?.owner) { await publish(); uploads.kick(actor.externalId); mirrors.kick(actor.externalId); }
     }, error => {
       const deferred = input.backgroundIdentity?.isDeferred(error) === true;
       if (installs.get(actor.externalId) === checking) {
@@ -635,14 +636,14 @@ export function startCompanionCloud(input: {
       }
       if (deferred) return;
       input.log?.warn('Companion installation check will retry', { actorId: actor.id, code: errorCode(error) });
-    });
+    }).catch(error => input.log?.warn('Companion home publication failed', { code: errorCode(error) }));
   }
 
   /** Hide and stop the local copy now (materialize lifts it once the take-over completes). */
-  function demoteNow(actor: CompanionRuntimeActor) {
+  async function demoteNow(actor: CompanionRuntimeActor) {
     if (state.isDemoted(actor.externalId)) return;
     state.update(actor.externalId, actor.id, entry => { entry.demoted = true; });
-    publish();
+    await publish();
   }
 
   function scheduleAuto(actor: CompanionRuntimeActor) {
@@ -653,10 +654,11 @@ export function startCompanionCloud(input: {
     autoRetryAt.set(botId, Date.now() + AUTO_RETRY_MS);
     // Hidden first, through the home confirmation and the claim: the stale copy must not run or sync
     // meanwhile. The take-over lifts it once complete; a failure keeps it hidden and retries.
-    demoteNow(actor);
+    const demotion = demoteNow(actor);
     // Confirm the home with the server before un-demoting: a stale actor cache must not
     // resurrect a copy whose companion has already moved on.
     void (async () => {
+      await demotion;
       // A different Cindy cannot be fixed by fetching its files or claiming it again. Only
       // recheck the local singleton until it clears; an explicit take-over reads fresh cloud
       // identity, and a replacement actor must never inherit the old actor's blocked state.
@@ -683,14 +685,14 @@ export function startCompanionCloud(input: {
       // Automatic: never take the companion from the other installation on this computer.
       if (await claimInstall(actor, 'handed', backgroundIdentityApi) !== 'mine') throw new Error('INSTALL_CLAIM_LOST');
       return materialize(actor, correction);
-    })().then(result => {
+    })().then(async result => {
       autoRetryAt.delete(botId);
       profileFailures.delete(botId);
       input.log?.info?.('Companion moved to this computer', { actorId: actor.id, created: result.created, inserted: result.inserted, rebuild: result.rebuild });
-      publish(); mirrors.kick(botId); uploads.kick(botId);
-    }, error => {
+      await publish(); mirrors.kick(botId); uploads.kick(botId);
+    }, async error => {
       autoRetryAt.set(botId, Date.now() + AUTO_RETRY_MS);
-      if (recordProfileFailure(actor, actorId, error)) return;
+      if (await recordProfileFailure(actor, actorId, error)) return;
       if (error instanceof CompanionIdentityConflict) {
         const previous = identityConflicts.get(botId);
         identityConflicts.set(botId, { actorId: actor.id, conflictingBotId: error.conflictingBotId });
@@ -703,7 +705,8 @@ export function startCompanionCloud(input: {
       }
       if (chatRejection(error, 409, 'HOME_DEVICE_CONFLICT')) { void input.refresh?.().catch(() => undefined); return; }
       input.log?.warn('Companion take-over will retry', { actorId: actor.id, code: errorCode(error) });
-    }).finally(() => { autoPending.delete(botId); });
+    }).catch(error => input.log?.warn('Companion home publication failed', { code: errorCode(error) }))
+      .finally(() => { autoPending.delete(botId); });
   }
 
   /** Retire only from the installation that may run it: another Cindy on this computer may own it. */
@@ -732,12 +735,12 @@ export function startCompanionCloud(input: {
       actor.homeDeviceId = typeof conflict.homeDeviceId === 'string' ? conflict.homeDeviceId : null;
       state.update(actor.externalId, actor.id, entry => { delete entry.retirePending; });
       void (mode === 'background' ? input.refresh : refreshForeground)?.().catch(() => undefined);
-      publish();
+      await publish();
       return;
     }
     actor.disabled = true;
     state.update(actor.externalId, actor.id, entry => { delete entry.retirePending; });
-    publish();
+    await publish();
   }
 
   async function flush(botId: string, options: { preferencesOnly?: boolean } = {}) {
@@ -872,7 +875,7 @@ export function startCompanionCloud(input: {
     }
     actor.homeDeviceId = targetDeviceId;
     state.update(actor.externalId, actor.id, entry => { entry.demoted = true; });
-    publish();
+    await publish();
     return { ok: true };
   }
 
@@ -937,6 +940,7 @@ export function startCompanionCloud(input: {
           identityConflicts.delete(botId);
           if (local && local.status !== 'deleting' && !entry?.demoted) {
             state.update(botId, actor.id, next => { next.demoted = true; });
+            await publish();
             input.log?.info?.('Companion now runs on another computer; local copy demoted', { actorId: actor.id });
           }
         } else if (actor.homeDeviceId === self && input.host.materializer) {
@@ -1020,7 +1024,7 @@ export function startCompanionCloud(input: {
         assertRepairHome();
         identityConflicts.delete(actor.externalId);
       } catch (error) {
-        recordProfileFailure(actor, actorId, error);
+        await recordProfileFailure(actor, actorId, error);
         return homeActionFailure('takeOver', botId, error);
       }
       // Always compare-and-set, even when the cached home already says "here": the cache may be
@@ -1033,14 +1037,14 @@ export function startCompanionCloud(input: {
         if (!failure.ok && failure.code === 'HOME_CONFLICT') {
           actor.homeDeviceId = failure.homeDeviceId ?? null;
           await refreshForeground?.().catch(() => undefined);
-          publish();
+          await publish();
         }
         return failure;
       }
       actor.homeDeviceId = self;
       try {
         // Taking over from this installation also takes it from another install on the same device.
-        demoteNow(actor);
+        await demoteNow(actor);
         if (await claimInstall(actor, 'takeover', input.api) !== 'mine') return homeActionFailure('takeOver', botId, new Error('INSTALL_CLAIM_LOST'));
         if (correction) {
           const accepted = { homeDeviceId: self, version: correction.version,
@@ -1056,11 +1060,11 @@ export function startCompanionCloud(input: {
         profileFailures.delete(actor.externalId);
         autoRetryAt.delete(actor.externalId);
       } catch (error) {
-        recordProfileFailure(actor, actorId, error);
-        publish();
+        await recordProfileFailure(actor, actorId, error);
+        await publish();
         return homeActionFailure('takeOver', botId, error);
       }
-      publish(); mirrors.kick(actor.externalId); uploads.kick(actor.externalId);
+      await publish(); mirrors.kick(actor.externalId); uploads.kick(actor.externalId);
       return { ok: true };
     },
 
@@ -1135,13 +1139,13 @@ export function startCompanionCloud(input: {
       catch (error) {
         // A lost answer may still have moved it: show where it runs now.
         await refreshForeground?.().catch(() => undefined);
-        publish();
+        await publish();
         return homeActionFailure('switchHome', botId, error, 'OFFLINE');
       }
       // Moved here: re-read homes now so the automatic take-over starts without waiting for the push.
       if (result.ok || result.code === 'HOME_CONFLICT') await refreshForeground?.().catch(() => undefined);
       if (!result.ok) homeActionFailure('switchHome', botId, new Error(result.code));
-      publish();
+      await publish();
       return result;
     },
 
@@ -1155,7 +1159,7 @@ export function startCompanionCloud(input: {
         ...(input.media ? {download:input.media.download} : {})});
       if (inserted > 0) state.update(botId,actor.id,entry => {entry.pendingRebuild=true;});
       transcripts.delete(roomId);
-      publish();
+      await publish();
       return true;
     },
 
@@ -1208,7 +1212,7 @@ export function startCompanionCloud(input: {
       try {
         const result = await link.merge(keep.homeDeviceId, keepBotId, fromBotIds);
         await refreshForeground?.().catch(() => undefined);
-        publish();
+        await publish();
         return result;
       } catch (error) {
         await refreshForeground?.().catch(() => undefined);

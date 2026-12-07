@@ -50,7 +50,8 @@ vi.mock('../../../logger', () => ({
   maskPath: (p: string) => p,
 }));
 vi.mock('../../../maker-host/session-provider-store', () => ({
-  setSessionProvider: vi.fn(),
+  setSessionProviderAfterFence: vi.fn(),
+  fenceSessionRouteChange: vi.fn(async () => {}),
 }));
 vi.mock('../../defaultSessionSettings', () => ({
   getImDefaultEffortFor: vi.fn(() => 'high'),

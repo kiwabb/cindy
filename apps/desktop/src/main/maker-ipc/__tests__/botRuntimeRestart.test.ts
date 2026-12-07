@@ -103,6 +103,26 @@ describe('Bot runtime restart', () => {
     expect(deps.onClosed).toHaveBeenCalledWith('canonical');
   });
 
+  it('waits for input cancellation before rebuilding or reporting completion', async () => {
+    const { promise: stopping, resolve: settle } = Promise.withResolvers<void>();
+    const deps = { ...harness(), stopInput: vi.fn(() => stopping) };
+    const restart = restartBotRuntime('canonical', vi.fn(), deps);
+    expect(deps.stopInput).toHaveBeenCalledWith('canonical');
+    expect(deps.rebuild).not.toHaveBeenCalled();
+    expect(deps.onClosed).not.toHaveBeenCalled();
+    settle();
+    await restart;
+    expect(deps.rebuild).toHaveBeenCalledOnce();
+    expect(deps.onClosed).toHaveBeenCalledWith('canonical');
+  });
+
+  it('does not rebuild when stopping input fails', async () => {
+    const deps = { ...harness(), stopInput: vi.fn(async () => { throw new Error('stop failed'); }) };
+    await expect(restartBotRuntime('canonical', vi.fn(), deps)).rejects.toThrow('stop failed');
+    expect(deps.rebuild).not.toHaveBeenCalled();
+    expect(deps.onClosed).not.toHaveBeenCalled();
+  });
+
   it('returns a bounded failure and prevents a late close from committing a rebuild', async () => {
     vi.useFakeTimers();
     const deps = harness();

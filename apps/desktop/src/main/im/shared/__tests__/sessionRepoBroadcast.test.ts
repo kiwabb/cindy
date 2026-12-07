@@ -14,6 +14,7 @@ const mocks = vi.hoisted(() => {
     // createSession upsert 后回读持久化行;返回空数组时回落 prepared row
     selectLimit: vi.fn<() => Promise<Array<{ title?: string | null }>>>(async () => []),
     updateSet: vi.fn(),
+    fenceRoute: vi.fn(async (_sessionId: string, _route: unknown) => {}),
     updateWhere: vi.fn(() => ({ returning: async () => [{ id: 'slack-bot-user' }] })),
     webContentsSend: vi.fn(),
     tapWindowBroadcast: vi.fn(),
@@ -69,7 +70,8 @@ vi.mock('../../../localDb/client/current', () => ({
 }));
 vi.mock('../../../localDb/schema', () => ({ sessions: {} }));
 vi.mock('../../../maker-host/session-provider-store', () => ({
-  setSessionProvider: vi.fn(),
+  setSessionProviderAfterFence: vi.fn(),
+  fenceSessionRouteChange: mocks.fenceRoute,
 }));
 vi.mock('../../defaultSessionSettings', () => ({
   getImDefaultEffortFor: vi.fn(() => 'high'),
@@ -84,7 +86,7 @@ vi.mock('../../defaultSessionSettings', () => ({
 }));
 
 import { openSession } from '../../../localDb/sessionOpening';
-import { createImSessionRepo, type ImSessionRow } from '../sessionRepo';
+import { createImSessionRepo, resetSessionToDefaults, type ImSessionRow } from '../sessionRepo';
 import type { ImOrchestratorConfig, ImSessionNamespace } from '../types';
 
 const ns: ImSessionNamespace = {
@@ -115,6 +117,21 @@ describe('sessionRepo.createSession broadcast', () => {
     mocks.insertValues.mockClear();
     mocks.insertConflict.mockClear();
   });
+  it('waits for the live route fence before resetting a channel session', async () => {
+    const gate = Promise.withResolvers<void>();
+    mocks.fenceRoute.mockImplementationOnce(async () => gate.promise);
+    mocks.updateSet.mockClear();
+    const reset = resetSessionToDefaults('slack-bot-user', { agentKind: 'claude-code' } as ImOrchestratorConfig, preparedRow);
+    await Promise.resolve();
+    expect(mocks.fenceRoute).toHaveBeenCalledWith('slack-bot-user', expect.objectContaining({
+      agentKind: preparedRow.agentKind, model: preparedRow.model, providerId: preparedRow.providerId,
+    }));
+    expect(mocks.updateSet).not.toHaveBeenCalled();
+    gate.resolve();
+    await reset;
+    expect(mocks.updateSet).toHaveBeenCalledWith(expect.objectContaining({ model: preparedRow.model }));
+  });
+
 
   it('建行后广播 local-db:sessions:created 到本机窗口与 device-link tap', async () => {
     const repo = createImSessionRepo({ agentKind: 'claude-code' } as ImOrchestratorConfig, ns);

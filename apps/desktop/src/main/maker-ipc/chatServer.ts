@@ -72,6 +72,7 @@ import { botGroupRuntimeFailureCode, botGroupRuntimeFailureDetail } from './botG
 import { chatGroupMemberName, chatGroupOwnerName, botGroupExecutionFailureBatches, latestBotGroupMessage } from '@cindy/maker-shared/botGroupPresentation';
 import { createThreadProjection, isShareableThreadReply, threadPreviewAttachments, threadPreviewText } from './chatServerThreads.js';
 import { companionSnapshot, registerCompanionHomes } from '../companion-cloud/homes.js';
+import { beginPersonalHomeTransition } from '../scheduler-host/personalOutreachPublicationGate.js';
 import { startCompanionCloud, type CompanionCloudRuntime } from '../companion-cloud/runtime.js';
 import { DIRECT_ROOM_COMPLETION, deliverDirectRoomMessage, directRoomClientId } from '../companion-cloud/directRoom.js';
 import { createChatHistory, type ChatHistory } from '@cindy/maker-shared/chat-history';
@@ -382,47 +383,97 @@ export function withChatServer(local: BotGroupChatService, deps: BotGroupChatSer
   };
   let baseUrl = endpoint();
   let activeScope = deps.captureOwnerScope?.();
-  let active = createChatServer(local, deps, { baseUrl });
+  let homeOwner = deps.companionCloud?.homes.ownerScope();
+  let resolved: BotGroupChatService | undefined;
+  let closed = false;
+  let generation = 0;
+  let disposal: Promise<void> | undefined;
+  const start = (url: string, epoch: number) => createChatServer(local, deps, { baseUrl: url }).then(value => {
+    if (!closed && generation === epoch) resolved = value;
+    return value;
+  });
+  const stop = (pending: Promise<BotGroupChatService>, value?: BotGroupChatService) => value
+    ? Promise.resolve(value.dispose())
+    : pending.then(instance => instance.dispose(), error => {
+      if (error instanceof Error && (error.message === 'OWNER_CHANGED' || error.message === 'CHAT_SERVER_SUPERSEDED')) return;
+      throw error;
+    });
+  let active = start(baseUrl, generation);
+  void active.catch(() => {});
   const service = () => {
+    if (closed) return Promise.reject(new Error('CHAT_SERVER_DISPOSED'));
     if (baseUrl !== endpoint() || (activeScope && deps.isOwnerScopeCurrent && !deps.isOwnerScopeCurrent(activeScope))) {
-      active.dispose();
+      const old = active;
+      const oldResolved = resolved;
+      const reset = deps.companionCloud?.homes.reset(homeOwner);
+      const stopped = stop(old, oldResolved);
+      const epoch = ++generation;
       baseUrl = endpoint();
       activeScope = deps.captureOwnerScope?.();
-      active = createChatServer(local, deps, { baseUrl });
+      homeOwner = deps.companionCloud?.homes.ownerScope();
+      resolved = undefined;
+      const nextUrl = baseUrl;
+      active = (async () => {
+        await Promise.all([stopped, reset]);
+        if (closed || generation !== epoch) throw new Error('CHAT_SERVER_SUPERSEDED');
+        return start(nextUrl, epoch);
+      })();
+      void active.catch(() => {});
     }
     return active;
   };
+  const chatMethods = ['mask', 'mentions', 'manage', 'ownedBots', 'refreshProfile', 'status', 'thread', 'followThread',
+    'reply', 'shareToMain', 'react', 'readers', 'reactors', 'createInvite', 'revokeInvite', 'previewInvite', 'acceptInvite'] as const;
+  const chatServer = Object.fromEntries(chatMethods.map(name => [name, (...args: unknown[]) =>
+    service().then(value => {
+      const method = value.chatServer?.[name];
+      if (!method) throw new Error('CHAT_SERVER_UNAVAILABLE');
+      return Reflect.apply(method, value.chatServer, args);
+    })])) as unknown as ChatServerApi;
   return {
-    get chatServer() { return service().chatServer; },
-    listGroups: (...args) => service().listGroups(...args),
-    getGroup: (...args) => service().getGroup(...args),
-    createGroup: (...args) => service().createGroup(...args),
-    sendMessage: (...args) => service().sendMessage(...args),
-    updateGroup: (...args) => service().updateGroup(...args),
-    setMembers: (...args) => service().setMembers(...args),
-    deleteGroup: (...args) => service().deleteGroup(...args),
-    continueRound: (...args) => service().continueRound(...args),
-    stopRound: (...args) => service().stopRound(...args),
-    startPlan: (...args) => service().startPlan(...args),
-    dismissPlan: (...args) => service().dismissPlan(...args),
-    continuePlan: (...args) => service().continuePlan(...args),
-    retryPlan: (...args) => service().retryPlan(...args),
-    editPlanStep: (...args) => service().editPlanStep(...args),
-    settleLaneTurn: (...args) => service().settleLaneTurn(...args),
+    get chatServer() { void service().catch(() => {}); return chatServer; },
+    listGroups: (...args) => service().then(value => value.listGroups(...args)),
+    getGroup: (...args) => service().then(value => value.getGroup(...args)),
+    createGroup: (...args) => service().then(value => value.createGroup(...args)),
+    sendMessage: (...args) => service().then(value => value.sendMessage(...args)),
+    updateGroup: (...args) => service().then(value => value.updateGroup(...args)),
+    setMembers: (...args) => service().then(value => value.setMembers(...args)),
+    deleteGroup: (...args) => service().then(value => value.deleteGroup(...args)),
+    continueRound: (...args) => service().then(value => value.continueRound(...args)),
+    stopRound: (...args) => service().then(value => value.stopRound(...args)),
+    startPlan: (...args) => service().then(value => value.startPlan(...args)),
+    dismissPlan: (...args) => service().then(value => value.dismissPlan(...args)),
+    continuePlan: (...args) => service().then(value => value.continuePlan(...args)),
+    retryPlan: (...args) => service().then(value => value.retryPlan(...args)),
+    editPlanStep: (...args) => service().then(value => value.editPlanStep(...args)),
+    settleLaneTurn: (...args) => service().then(value => value.settleLaneTurn(...args)),
     refreshPendingInteraction: local.refreshPendingInteraction,
-    dispose: () => { active.dispose(); local.dispose(); },
+    dispose: () => {
+      if (disposal) return disposal;
+      closed = true;
+      generation++;
+      const reset = deps.companionCloud?.homes.reset(homeOwner);
+      const stopped = stop(active, resolved);
+      disposal = (async () => { await Promise.all([stopped, reset]); await local.dispose(); })();
+      const attempt = disposal;
+      void attempt.catch(() => { if (disposal === attempt) disposal = undefined; });
+      return disposal;
+    },
   };
 }
 
-function createChatServer(local: BotGroupChatService, deps: BotGroupChatServiceDeps, config: { baseUrl: string }): BotGroupChatService {
+async function createChatServer(local: BotGroupChatService, deps: BotGroupChatServiceDeps, config: { baseUrl: string }): Promise<BotGroupChatService> {
   const scope = deps.captureOwnerScope?.();
+  const homeOwner = deps.companionCloud?.homes.ownerScope();
   let disposed = false;
+  let disposal: Promise<void> | undefined;
+  const current = () => !disposed && (!scope || !deps.isOwnerScopeCurrent || deps.isOwnerScopeCurrent(scope));
   // Demotion persisted for this owner applies before the server has answered.
-  if (deps.companionCloud?.shadows) deps.companionCloud.homes.setPersistedShadows(deps.companionCloud.shadows.read());
+  if (deps.companionCloud?.shadows) await deps.companionCloud.homes.setPersistedShadows(deps.companionCloud.shadows.read(), homeOwner, current);
+  if (!current()) throw new Error('OWNER_CHANGED');
   // What is on disk: a failed write is retried on the next publish, not taken as saved.
   let savedShadows = JSON.stringify(deps.companionCloud?.homes.persistedShadows() ?? []);
   let connected = false;
-  const current = () => !disposed && (!scope || !deps.isOwnerScopeCurrent || deps.isOwnerScopeCurrent(scope));
   const displayHistory = chatLocalHistory(config.baseUrl, current);
   const sendJournal = chatSendJournal<SavedChatSend>(config.baseUrl, current);
   const executorId = `desktop:${randomUUID()}`;
@@ -1037,6 +1088,7 @@ function createChatServer(local: BotGroupChatService, deps: BotGroupChatServiceD
   }
   /** Changes to names, avatars or local companions alter every projection, including reused summaries. */
   let registryKey = '';
+  const registrationHomeTransitions: Array<{ drain(): Promise<void>; release(): void }> = [];
   async function register(mode: 'background' | 'foreground'): Promise<void> {
     if (refreshActors) return mode === 'background' ? refreshActors : refreshActors.catch(error => {
       // A user action may share a passive refresh, but an unsent background
@@ -1055,7 +1107,14 @@ function createChatServer(local: BotGroupChatService, deps: BotGroupChatServiceD
       const profileRevision = localProfilesRevision;
       profiles = await getDbClient().drizzle.select().from(botProfiles).where(undefined);
       localProfilesRead = profileRevision;
-      const me = await request<{ actor: Actor; deviceId?: string | null; capabilities?: { messageReaders?: number; groupDiscussionParity?: number; groupSingleSpeaker?: number; independentReplies?: number; companionHome?: boolean; directRoomClaim?: boolean; groupLifecycleVersion?: number; conversationListStateVersion?: number; groupMemberAvatar?: number; groupMentionAudiences?: number; groupMemberInvites?: number; groupNotificationSettings?: number; workAvailabilityVersion?: number; workNotificationsVersion?: number } }>('/me'); selfId = me.actor.id;
+      const me = await request<{ actor: Actor; deviceId?: string | null; capabilities?: { messageReaders?: number; groupDiscussionParity?: number; groupSingleSpeaker?: number; independentReplies?: number; companionHome?: boolean; directRoomClaim?: boolean; groupLifecycleVersion?: number; conversationListStateVersion?: number; groupMemberAvatar?: number; groupMentionAudiences?: number; groupMemberInvites?: number; groupNotificationSettings?: number; workAvailabilityVersion?: number; workNotificationsVersion?: number } }>('/me');
+      // Fence admissions before changing the home/device/actor state; keep the fence until the
+      // new registry snapshot is committed, including any intervening network refreshes.
+      if (!current()) throw new Error('OWNER_CHANGED');
+      if (homeOwner) registrationHomeTransitions.push(beginPersonalHomeTransition(homeOwner));
+      await Promise.all(registrationHomeTransitions.map(transition => transition.drain()));
+      if (!current()) throw new Error('OWNER_CHANGED');
+      selfId = me.actor.id;
       supportsMessageReaders = me.capabilities?.messageReaders === 1;
       supportsExecutor = (me.capabilities as { executionExecutor?: number } | undefined)?.executionExecutor === 1;
       personalMaskTools = (me.capabilities as { personalMaskTools?: number } | undefined)?.personalMaskTools === 1;
@@ -1101,6 +1160,8 @@ function createChatServer(local: BotGroupChatService, deps: BotGroupChatServiceD
       }
       // Homes first: only the home's own copy may publish the companion's name and avatar.
       await syncCompanionHomes(request);
+      if (!current()) throw new Error('OWNER_CHANGED');
+      for (const transition of registrationHomeTransitions.splice(0)) transition.release();
       const failures = new Map<string, unknown>();
       for (const profile of profiles.filter(p => p.status === 'active')) {
         const found = actors.find(a => a.kind === 'bot' && a.externalId === profile.id);
@@ -1141,7 +1202,7 @@ function createChatServer(local: BotGroupChatService, deps: BotGroupChatServiceD
     if (!host || !current()) return;
     if (!companionHome || !selfDeviceId) {
       companion?.dispose(); companion = undefined;
-      host.homes.update(companionSnapshot({ enabled: false, selfDeviceId, humanActorId: selfId || null, actors: [] }));
+      await host.homes.update(companionSnapshot({ enabled: false, selfDeviceId, humanActorId: selfId || null, actors: [] }), homeOwner, current);
       return;
     }
     const self = selfDeviceId;
@@ -1190,20 +1251,23 @@ function createChatServer(local: BotGroupChatService, deps: BotGroupChatServiceD
       botIds: profiles.filter(p => p.status === 'active').map(p => p.id), isDemoted: botId => runtime.state.isDemoted(botId) });
     if (!current()) return;
     await runtime.reconcile(profiles.map(p => ({ id: p.id, status: p.status })));
-    publishHomes();
+    await publishHomes();
   }
-  function publishHomes() {
+  async function publishHomes() {
     const host = deps.companionCloud;
     if (!host || !current() || !companionHome || !companion) return;
     const shadows = companion.shadowIds();
-    // Persist demotion so it holds before the next /me, offline, and with the feature off.
     const key = JSON.stringify(shadows);
+    // Both gates are acquired synchronously, so no publication enters between the two commits.
+    const persisted = key !== JSON.stringify(host.homes.persistedShadows())
+      ? host.homes.setPersistedShadows(shadows, homeOwner, current) : Promise.resolve();
+    const updated = host.homes.update(companionSnapshot({ enabled: true, selfDeviceId, humanActorId: selfId, actors, demotedBotIds: shadows,
+      profileFailure: companion.profileFailure }), homeOwner, current);
+    await Promise.all([persisted, updated]);
+    if (!current()) return;
     if (key !== savedShadows) {
       try { host.shadows?.write(shadows); savedShadows = key; } catch (error) { deps.log?.warn('Companion shadow list not saved', chatErrorDiagnostic(error)); }
     }
-    if (key !== JSON.stringify(host.homes.persistedShadows())) host.homes.setPersistedShadows(shadows);
-    host.homes.update(companionSnapshot({ enabled: true, selfDeviceId, humanActorId: selfId, actors, demotedBotIds: shadows,
-      profileFailure: companion.profileFailure }));
   }
   /** Publish name and avatar now (before handing `botId` over); unlike refreshHomes, its failure surfaces. */
   async function syncActorProfiles(botId: string) {
@@ -4583,6 +4647,8 @@ function createChatServer(local: BotGroupChatService, deps: BotGroupChatServiceD
     continuePlan: input => safe(() => actPlan(input, 'continue')), retryPlan: input => safe(() => actPlan(input, 'retry')),
     editPlanStep: input => safe(() => actPlan(input, 'reassign')),
     dispose: () => {
+      if (disposal) return disposal;
+      const resetHomes = deps.companionCloud?.homes.reset(homeOwner);
       chatNotifications?.dispose();
       for (const post of postedThreads.values()) commitThreadPost(post);
       postedThreads.clear();
@@ -4594,7 +4660,7 @@ function createChatServer(local: BotGroupChatService, deps: BotGroupChatServiceD
       capabilityNoticeRetries.clear();
       threads.dispose(); clearInterval(timer); clearInterval(heartbeat); clearTimeout(reconnect); workPolling.dispose(); socket?.close();
       textProgress.clear();
-      companion?.dispose(); companion = undefined; deps.companionCloud?.homes.reset();
+      companion?.dispose(); companion = undefined;
       for (const refresh of attachmentRefreshes.values()) clearTimeout(refresh);
       attachmentRefreshes.clear();
       for (const pending of pendingChanges.values()) clearTimeout(pending);
@@ -4610,6 +4676,14 @@ function createChatServer(local: BotGroupChatService, deps: BotGroupChatServiceD
       for (const pending of planning.values()) pending.controller.abort();
       planning.clear(); planIntents.clear();
       running.clear();
+      disposal = (async () => {
+        await resetHomes;
+        await Promise.all(registrationHomeTransitions.map(transition => transition.drain()));
+        for (const transition of registrationHomeTransitions.splice(0)) transition.release();
+      })();
+      const attempt = disposal;
+      void attempt.catch(() => { if (disposal === attempt) disposal = undefined; });
+      return disposal;
     },
   };
 }

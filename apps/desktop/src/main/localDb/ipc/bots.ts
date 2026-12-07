@@ -2827,6 +2827,7 @@ export function registerBotIpc(onCreatedTopic?: (id: string, subject: string, in
     ...protectedReview,
     openLegacyFolders,
     stage: botId => withMemoryCloudGate(botId, () => protectedReview.stage(botId)),
+    confirm: (botId, manifest) => withMemoryCloudGate(botId, () => protectedReview.confirm(botId, manifest)),
     restartReview: (botId, manifest, revision) => withMemoryCloudGate(botId, () => protectedReview.restartReview(botId, manifest, revision)),
   }) });
   const disposeNightly = registerNightlyMemoryIpc({ ...localMemoryIpc, getService: () => nightlyMemorySettings });

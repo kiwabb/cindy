@@ -13,7 +13,8 @@ import { randomBytes } from 'node:crypto';
 import { findCatalogModel, type AgentKind, type Catalog } from '@cindy/model-providers';
 
 import { getActiveCatalog } from './active-catalog.js';
-import { clearSessionProvider, getSessionProvider, hasHostedSessionModelAccess, hostedSessionModelAllowed, setSessionProvider } from './session-provider-store.js';
+import { clearSessionProvider, getSessionProvider, hasHostedSessionModelAccess, hostedSessionModelAllowed,
+  captureSessionProviderStamp, prepareSessionProviderChange, prepareSessionProviderClear } from './session-provider-store.js';
 
 // Platform assembly supplies the same live account membership used at remote
 // admission. The base catalog alone can omit every model of a signed-in pool.
@@ -44,6 +45,8 @@ interface Binding extends GuestProviderRoute {
   allowsModel?: (model: string) => boolean | Promise<boolean>;
   modelAccessRestricted?: () => boolean;
   modelDenial?: (model: string) => { code: string; message: string } | null;
+  isCurrent?: () => boolean;
+  providerCurrent: () => boolean;
 }
 
 const byToken = new Map<string, Binding>();
@@ -52,31 +55,52 @@ const bySession = new Map<string, Binding>();
 /**
  * 登记一条受邀者会话。同一任务重新打开时新登记取代旧的；release 只撤销自己这一次登记。
  */
-export function registerGuestProviderRoute(
+export async function registerGuestProviderRoute(
   sessionId: string,
   providerId: string,
   allowsModel?: (model: string) => boolean | Promise<boolean>,
   modelAccessRestricted?: () => boolean,
   modelDenial?: (model: string) => { code: string; message: string } | null,
   recordUsage?: (sample: GuestRequestUsage) => void,
-): { token: string; release(): void } {
+  isCurrent?: () => boolean,
+): Promise<{ token: string; release(): Promise<void> }> {
+  const commit = await prepareSessionProviderChange(sessionId, providerId);
+  if (isCurrent && !isCurrent()) throw new Error('Guest provider route owner changed');
   const token = randomBytes(32).toString('base64url');
-  const binding: Binding = { sessionId, providerId, token, allowsModel, modelAccessRestricted, modelDenial, recordUsage };
-  const previous = bySession.get(sessionId);
-  if (previous) byToken.delete(previous.token);
-  byToken.set(token, binding);
-  bySession.set(sessionId, binding);
-  setSessionProvider(sessionId, providerId);
+  const binding: Binding = { sessionId, providerId, token, allowsModel, modelAccessRestricted, modelDenial,
+    recordUsage, isCurrent, providerCurrent: () => false };
+  commit(() => {
+    if (isCurrent && !isCurrent()) throw new Error('Guest provider route owner changed');
+    const previous = bySession.get(sessionId);
+    if (previous) byToken.delete(previous.token);
+    byToken.set(token, binding);
+    bySession.set(sessionId, binding);
+  });
+  binding.providerCurrent = captureSessionProviderStamp(sessionId);
   let released = false;
   return {
     token,
-    release: () => {
+    release: async () => {
       if (released) return;
-      released = true;
-      byToken.delete(token);
-      if (bySession.get(sessionId) !== binding) return;
-      bySession.delete(sessionId);
-      clearSessionProvider(sessionId);
+      if (bySession.get(sessionId) !== binding || !binding.providerCurrent()) {
+        byToken.delete(token);
+        if (bySession.get(sessionId) === binding) bySession.delete(sessionId);
+        released = true;
+        return;
+      }
+      const clear = await prepareSessionProviderClear(sessionId);
+      if (released) return;
+      if (bySession.get(sessionId) !== binding || !binding.providerCurrent()) {
+        byToken.delete(token);
+        if (bySession.get(sessionId) === binding) bySession.delete(sessionId);
+        released = true;
+        return;
+      }
+      clear(() => {
+        byToken.delete(token);
+        bySession.delete(sessionId);
+        released = true;
+      });
     },
   };
 }
@@ -87,7 +111,7 @@ export function registerGuestProviderRoute(
  */
 export function guestProviderRouteForToken(token: string): GuestProviderRoute | null {
   const binding = byToken.get(token);
-  if (!binding || bySession.get(binding.sessionId) !== binding) return null;
+  if (!binding || bySession.get(binding.sessionId) !== binding || binding.isCurrent?.() === false) return null;
   return getSessionProvider(binding.sessionId) === binding.providerId
     ? { sessionId: binding.sessionId, providerId: binding.providerId }
     : null;
@@ -96,7 +120,8 @@ export function guestProviderRouteForToken(token: string): GuestProviderRoute | 
 /** 按本机侧任务 id 找受邀者会话(Codex / Pi 的请求按会话 id 找到它)。 */
 export function guestProviderRouteForSession(sessionId: string): GuestProviderRoute | null {
   const binding = bySession.get(sessionId);
-  return binding ? { sessionId: binding.sessionId, providerId: binding.providerId } : null;
+  return binding && binding.isCurrent?.() !== false
+    ? { sessionId: binding.sessionId, providerId: binding.providerId } : null;
 }
 
 /** Legacy SDK aliases may differ by the 1M suffix when the catalog has only one profile. */
@@ -144,13 +169,14 @@ function providerOffersModel(providerId: string, agent: AgentKind, wireModel: st
 export async function guestProviderModelAllowed(providerId: string, model: string, sessionId: string | null | undefined): Promise<boolean> {
   if (sessionId) {
     const binding = bySession.get(sessionId);
-    if (binding?.providerId !== providerId) return false;
+    if (binding?.providerId !== providerId || binding.isCurrent?.() === false) return false;
     try {
       const allowed = !binding.allowsModel || await binding.allowsModel(model);
-      return allowed && bySession.get(sessionId) === binding && getSessionProvider(sessionId) === providerId;
+      return allowed && binding.isCurrent?.() !== false && bySession.get(sessionId) === binding && getSessionProvider(sessionId) === providerId;
     } catch { return false; }
   }
-  return ![...bySession.values()].some((binding) => binding.providerId === providerId && binding.modelAccessRestricted?.());
+  return ![...bySession.values()].some((binding) => binding.providerId === providerId
+    && binding.isCurrent?.() !== false && binding.modelAccessRestricted?.());
 }
 
 /**
@@ -166,7 +192,7 @@ export function restrictCodexRoutesToGuestProvider<T extends { providerId: strin
 
 /** 只供单测：清空全部登记。 */
 export function resetGuestProviderRoutesForTest(): void {
-  for (const binding of bySession.values()) clearSessionProvider(binding.sessionId);
+  for (const binding of bySession.values()) if (binding.providerCurrent()) clearSessionProvider(binding.sessionId);
   byToken.clear();
   bySession.clear();
   readProviderModelCatalog = getActiveCatalog;
@@ -176,7 +202,7 @@ export function resetGuestProviderRoutesForTest(): void {
 export function guestProviderModelDenial(sessionId: string | null | undefined, model: string, kind?: AgentKind) {
   if (!sessionId) return null;
   const binding = bySession.get(sessionId);
-  if (!binding || getSessionProvider(sessionId) !== binding.providerId) return null;
+  if (!binding || binding.isCurrent?.() === false || getSessionProvider(sessionId) !== binding.providerId) return null;
   try {
     const provider = readProviderModelCatalog().providers.find(item => item.id === binding.providerId);
     const catalogModel = kind ? findCatalogModel(provider, model, kind)?.id ?? model : model;
@@ -187,10 +213,10 @@ export function guestProviderModelDenial(sessionId: string | null | undefined, m
 /** Request-scoped native usage, including child requests. No response content is retained. */
 export function captureGuestRequestUsage(sessionId: string | null | undefined, model: string) {
   const binding = sessionId ? bySession.get(sessionId) : undefined;
-  if (!binding?.recordUsage || !model) return undefined;
+  if (!binding?.recordUsage || binding.isCurrent?.() === false || !model) return undefined;
   let settled = false;
   return (value: unknown) => {
-    if (settled || bySession.get(binding.sessionId) !== binding || getSessionProvider(binding.sessionId) !== binding.providerId) return;
+    if (settled || binding.isCurrent?.() === false || bySession.get(binding.sessionId) !== binding || getSessionProvider(binding.sessionId) !== binding.providerId) return;
     const record = (v: unknown): Record<string, unknown> | null => v && typeof v === 'object' && !Array.isArray(v) ? v as Record<string, unknown> : null;
     const frame = record(value);
     if (!frame || (typeof frame.type === 'string' && frame.type.startsWith('response.')

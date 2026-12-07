@@ -135,7 +135,8 @@ export { VoiceCallContext, type VoiceCallRecord, type VoiceCallTurn, type VoiceC
 
 export { ASYNC_QUESTION_ANSWER, SUPERSEDE_ASYNC_QUESTIONS, isolatedBotProfile } from './agents/base-agent.js';
 
-export { FactMemoryQueue, validateFactRoute, validateFactSelection, type FactScope, type FactSource, type FactRoute, type FactAnalysisPort, type FactTurnToken } from './memory/fact-memory.js';
+export { FactMemoryQueue, validateFactRoute, validateFactSelection, changesOf, factSourceId, factSourceHash,
+  type FactScope, type FactSource, type FactRoute, type FactAnalysisPort, type FactTurnToken, type FactMutation } from './memory/fact-memory.js';
 
 export * from './agents/shared/host-turn-context.js';
 export * from './memory/turn-context.js';

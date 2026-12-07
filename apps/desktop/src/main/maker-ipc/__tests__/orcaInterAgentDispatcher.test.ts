@@ -1465,7 +1465,11 @@ describe('Orca lead/worker dispatcher', () => {
     const inputCoordinator = {
       ensureQueueRestored: async () => { restored = true; },
       isQueueRestored: () => restored,
-      reserveNextInput: vi.fn((_id, _item, opts) => { opts.onReserved(); return { reserved: true }; }),
+      reserveNextInputFenced: vi.fn(async (_id, _item, opts) => {
+        await opts.beforeMutation?.();
+        opts.onReserved();
+        return { reserved: true };
+      }),
     };
     const source = readFileSync(new URL('../register.ts', import.meta.url), 'utf8');
     const start = source.indexOf('    reserveNextQueuedMessage: async');
@@ -1479,7 +1483,7 @@ describe('Orca lead/worker dispatcher', () => {
     });
     expect(restored).toBe(true);
     expect(result.ok).toBe(!revoked);
-    expect(inputCoordinator.reserveNextInput).toHaveBeenCalledTimes(revoked ? 0 : 1);
+    expect(inputCoordinator.reserveNextInputFenced).toHaveBeenCalledOnce();
     expect(stop).toHaveBeenCalledTimes(revoked ? 0 : 1);
   });
 

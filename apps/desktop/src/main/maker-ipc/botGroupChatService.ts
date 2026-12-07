@@ -2317,6 +2317,7 @@ export function createBotGroupChatService(deps: BotGroupChatServiceDeps) {
   };
 }
 
-export type BotGroupChatService = ReturnType<typeof createBotGroupChatService> & {
+export type BotGroupChatService = Omit<ReturnType<typeof createBotGroupChatService>, 'dispose'> & {
+  dispose(): void | Promise<void>;
   chatServer?: import('../../shared/botGroupChat.js').ChatServerApi;
 };

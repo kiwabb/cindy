@@ -19,17 +19,19 @@ type WorkerOperation = ProtectedMemoryWorkerRequest extends infer Request
 
 /** Scope is resolved by Main; no path, owner or canonical identity comes from the renderer. */
 export function createProtectedMemoryWorkerService(resolve: (botId: string) => Promise<WorkerScope>, resolveOwner: (botId: string) => Promise<OwnerScope>) {
-  async function send<Result>(scope: WorkerScope, botId: string, operation: WorkerOperation): Promise<Result> {
+  async function send<Result>(scope: WorkerScope, botId: string, operation: WorkerOperation, privateSelectionGeneration?: string, nightly?: string | true): Promise<Result> {
     scope.assertCurrent();
     const request = { ...operation, botId, ownerId: scope.ownerId,
-      ownerEpoch: scope.ownerEpoch, clientEpoch: scope.clientEpoch, canonicalSessionId: scope.canonicalSessionId };
+      ownerEpoch: scope.ownerEpoch, clientEpoch: scope.clientEpoch, canonicalSessionId: scope.canonicalSessionId,
+      ...(privateSelectionGeneration ? { privateSelectionGeneration } : {}),
+      ...(nightly ? { nightlyIndependent: true, ...(typeof nightly === 'string' ? { nightlyGeneration: nightly } : {}) } : {}) };
     const result = await scope.tx('protectedMemory.execute', request);
     scope.assertCurrent();
     // The named DbClient worker operation owns the response schema.
     return result as Result;
   }
-  async function call<Result>(botId: string, operation: WorkerOperation): Promise<Result> {
-    return send<Result>(await resolve(botId), botId, operation);
+  async function call<Result>(botId: string, operation: WorkerOperation, privateSelectionGeneration?: string, nightly?: string | true): Promise<Result> {
+    return send<Result>(await resolve(botId), botId, operation, privateSelectionGeneration, nightly);
   }
   async function ownerCall<Result>(botId: string, operation: { op: 'markerStatus' } | { op: 'nightlyStatus' } | { op: 'selectionStatus' } | { op: 'revokeSelection'; expectedGeneration: string } | { op: 'nightlySet'; expectedRevision: string; configuration: null }): Promise<Result> {
     const scope = await resolveOwner(botId);
@@ -58,23 +60,23 @@ export function createProtectedMemoryWorkerService(resolve: (botId: string) => P
     reviewLedger: (botId: string, input: { ledgerId: string; fingerprint: string; decision: 'include' | 'exclude'; expectedManifest: string; expectedRevision: number }) =>
       call<ProtectedMemoryReview>(botId, { op: 'reviewLedger', ...input }),
     selection: (botId: string) => call<ProtectedSelection>(botId, { op: 'selection' }),
-    setSelection: (botId: string, expectedGeneration: string, active: boolean) =>
-      call<ProtectedSelection>(botId, { op: 'setSelection', expectedGeneration, active }),
-    archived: (botId: string, selectionGeneration: string) =>
-      call<ProtectedArchiveSnapshot>(botId, { op: 'archived', selectionGeneration }),
-    restoreArchive: (botId: string, selectionGeneration: string, filename: string, expectedRevision: number, operationId: string) =>
-      call<ProtectedBatchResult>(botId, { op: 'restoreArchive', selectionGeneration, filename, expectedRevision, operationId }),
+    setSelection: (botId: string, expectedGeneration: string, active: boolean, privateSelectionGeneration?: string) =>
+      call<ProtectedSelection>(botId, { op: 'setSelection', expectedGeneration, active }, privateSelectionGeneration),
+    archived: (botId: string, selectionGeneration: string, privateSelectionGeneration?: string) =>
+      call<ProtectedArchiveSnapshot>(botId, { op: 'archived', selectionGeneration }, privateSelectionGeneration),
+    restoreArchive: (botId: string, selectionGeneration: string, filename: string, expectedRevision: number, operationId: string, privateSelectionGeneration?: string) =>
+      call<ProtectedBatchResult>(botId, { op: 'restoreArchive', selectionGeneration, filename, expectedRevision, operationId }, privateSelectionGeneration),
     nightlyStatus: (botId: string) =>
       ownerCall<{ enabled: boolean; revision: string; configuration: NightlyMemoryConfiguration | null; completed: boolean }>(botId, { op: 'nightlyStatus' }),
-    nightlySet: (botId: string, selectionGeneration: string, expectedRevision: string, configuration: NightlyMemoryConfiguration) =>
-      call<{ enabled: boolean; revision: string; configuration: NightlyMemoryConfiguration | null }>(botId, { op: 'nightlySet', selectionGeneration, expectedRevision, configuration }),
+    nightlySet: (botId: string, selectionGeneration: string, expectedRevision: string, configuration: NightlyMemoryConfiguration, privateSelectionGeneration?: string, nightlyIndependent = false) =>
+      call<{ enabled: boolean; revision: string; configuration: NightlyMemoryConfiguration | null }>(botId, { op: 'nightlySet', selectionGeneration, expectedRevision, configuration }, privateSelectionGeneration, nightlyIndependent ? true : undefined),
     nightlyRevoke: (botId: string, expectedRevision: string) =>
       ownerCall<{ enabled: boolean; revision: string; configuration: null }>(botId, { op: 'nightlySet', expectedRevision, configuration: null }),
     /** Pin one owner, DbClient epoch and canonical session across the entire background run. */
-    async bind(botId: string) {
+    async bind(botId: string, privateSelectionGeneration?: string, nightlyGeneration?: string) {
       const scope = await resolve(botId);
       scope.assertCurrent();
-      const run = <Result>(operation: WorkerOperation) => send<Result>(scope, botId, operation);
+      const run = <Result>(operation: WorkerOperation) => send<Result>(scope, botId, operation, privateSelectionGeneration, nightlyGeneration);
       return {
         canonicalSessionId: scope.canonicalSessionId,
         assertCurrent: scope.assertCurrent,

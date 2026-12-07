@@ -538,6 +538,12 @@ import { notifyRuntimeDbCorruption } from './localDb/fatalDetailsClipboard';
 import { createDbClient, createInprocDbClient } from './localDb/client/DbClient';
 import { createLifecycleDbClientManager } from './localDb/client/lifecycleDbClient';
 import { acknowledgeProtectedOwnerClosed, awaitProtectedOwnerClose, protectedOwnerNeedsAcknowledgement } from './companion-state/protectedOwnerFence';
+import { drainMemoryCloudGate, hasMemoryCloudGateInFlight } from './companion-cloud/memoryCloudGate';
+import { quiescePersonalPublications } from './companion-state/personalPublicationBoundary';
+import {
+  blockPersonalOutreachPublications, confirmPersonalOutreachOwnerWorkerTerminated,
+  personalOutreachNeedsWorkerFence, releasePersonalOutreachForSameOwnerRepair,
+} from './scheduler-host/personalOutreachPublicationGate';
 import { deliverPendingAgentAppUpdateResult } from './agent-app-update/index';
 import {
   clearCurrentDbClient,
@@ -1030,6 +1036,7 @@ import {
   writeSessionRuntimeFallbackEnabled,
 } from './maker-host/session-runtime-fallback-store.js';
 import { clearOwnerScopedSessionRuntimeSelection } from './maker-ipc/sessionRuntimeControl.js';
+import { invalidateSessionProviderOwnerEpoch } from './maker-host/session-provider-store.js';
 import {
   resolveOwnerScopedSecretStorageKey,
   getProviderSecretStore,
@@ -1321,6 +1328,7 @@ import { pickNativeAtResource } from './nativeAtResourcePicker.js';
 import {
   startScheduler,
   resetScheduler,
+  hasOpenPersonalScheduleStorage,
   getSchedulerIfInitialized,
   getScheduleStorage,
   getScheduleStorageIfInitialized,
@@ -2229,7 +2237,16 @@ async function withAuthBoundaryTimeout<T>(label: string, task: () => Promise<T>)
   }
 }
 
-async function teardownGhostProjectionBoundary(reason: string): Promise<void> {
+async function teardownGhostProjectionBoundary(reason: string, sameOwnerRepair = false): Promise<void> {
+  if (sameOwnerRepair) invalidateSessionProviderOwnerEpoch();
+  const repairOwnerScope = sameOwnerRepair ? activeOwnerScopeKey() : null;
+  // Repair retains the main DbClient. An unknown publication outcome must
+  // abort the repair rather than replace its owner generation on a guess.
+  await quiescePersonalPublications();
+  await drainMemoryCloudGate();
+  suspendUsageLimitWaits();
+  resetSchedulerReady();
+  await resetScheduler();
   const failures: unknown[] = [];
   const run = async (label: string, task: () => Promise<void>): Promise<void> => {
     try {
@@ -2251,6 +2268,7 @@ async function teardownGhostProjectionBoundary(reason: string): Promise<void> {
   if (failures.length > 0) {
     throw new AggregateError(failures, `Ghost projection teardown on ${reason} was incomplete`);
   }
+  if (repairOwnerScope) releasePersonalOutreachForSameOwnerRepair(repairOwnerScope);
 }
 
 /**
@@ -2323,16 +2341,20 @@ function clearAccountBoundaryAbortMark(): void {
 }
 
 /** A stable owner cannot change while a previously used protected worker may still commit. */
-async function disposeProtectedOwnerBoundary(reason: string): Promise<void> {
+async function disposeProtectedOwnerBoundary(reason: string, forceWorkerFence = false): Promise<void> {
+  let forced = forceWorkerFence;
   await awaitProtectedOwnerClose({
-    needsAck: protectedOwnerNeedsAcknowledgement,
+    needsAck: () => forced || protectedOwnerNeedsAcknowledgement(),
     current: tryGetDbClient,
-    closeStrict: () => lifecycleDbClientManager.disposeProtectedFence(reason),
+    closeStrict: async () => {
+      await lifecycleDbClientManager.disposeProtectedFence(reason);
+      forced = false;
+    },
     closeOrdinary: () => lifecycleDbClientManager.dispose(reason),
     acknowledge: acknowledgeProtectedOwnerClosed,
     // Terminal sign-out must clear credentials immediately; unresolved termination
     // stays fenced and is not reported as a completed protected revocation.
-    wait: closed => reason === 'logout' || reason === 'account-deletion'
+    wait: closed => (reason === 'logout' || reason === 'account-deletion') && protectedOwnerNeedsAcknowledgement()
       ? Promise.reject(new Error('PROTECTED_MEMORY_OWNER_CLOSE_PENDING'))
       : withAuthBoundaryTimeout('protected memory worker termination', () => closed),
   });
@@ -2340,6 +2362,18 @@ async function disposeProtectedOwnerBoundary(reason: string): Promise<void> {
 
 
 async function teardownAuthAccountBoundary(reason: string): Promise<void> {
+  invalidateSessionProviderOwnerEpoch();
+  // Admission must close before the first await, even when other teardown is slow.
+  blockPersonalOutreachPublications();
+  const publicationNeedsWorkerFence = personalOutreachNeedsWorkerFence();
+  let publicationWorkerClosed = false;
+  const memoryDrain = drainMemoryCloudGate();
+  const publications = quiescePersonalPublications(async () => {
+    await memoryDrain;
+    await disposeProtectedOwnerBoundary(reason, true);
+    publicationWorkerClosed = true;
+  });
+  await Promise.all([memoryDrain, publications]);
   remoteDesktopViewerWindows.reset();
   const blockingFailures: unknown[] = [];
   // Goal timers can dispatch through the outgoing Maker while launch-fence
@@ -2526,7 +2560,8 @@ async function teardownAuthAccountBoundary(reason: string): Promise<void> {
     try {
       await resetScheduler();
     } catch (err) {
-      authBoundaryLog.error(`resetScheduler on ${reason} failed (non-fatal):`, err);
+      blockingFailures.push(err);
+      authBoundaryLog.error(`resetScheduler on ${reason} failed`, err);
     }
     // attemptStartScheduler 的 WeakSet 也要给新 scheduler 实例留位置 — 老实例被
     // resetScheduler 置 null 后会被 GC,WeakSet 自动清理;新实例从未 add 过,
@@ -2718,7 +2753,11 @@ async function teardownAuthAccountBoundary(reason: string): Promise<void> {
       await flushPluginTaskLifecycle();
       await flushPluginUsageLifecycle();
       await flushSessionPiTurnUsage();
-      await disposeProtectedOwnerBoundary(reason);
+      await disposeProtectedOwnerBoundary(reason, publicationNeedsWorkerFence && !publicationWorkerClosed);
+      if (publicationNeedsWorkerFence) {
+        confirmPersonalOutreachOwnerWorkerTerminated();
+        await quiescePersonalPublications();
+      }
     } finally {
       releaseEndedSuppression();
     }
@@ -2772,7 +2811,32 @@ authManager.setAccountSwitchTeardown(async () => {
   await teardownAuthAccountBoundary('runtime-replacement-account-switch');
 });
 authManager.setAuthSessionTeardown(teardownAuthAccountBoundary);
-authManager.setProjectionRepairTeardown(teardownGhostProjectionBoundary);
+authManager.setProjectionRepairTeardown(reason => teardownGhostProjectionBoundary(reason, true));
+authManager.setMemoryBoundaryHooks({
+  drain: async () => {
+    invalidateSessionProviderOwnerEpoch();
+    blockPersonalOutreachPublications();
+    const needsWorkerFence = personalOutreachNeedsWorkerFence();
+    let workerClosed = false;
+    const memoryDrain = drainMemoryCloudGate();
+    const publications = quiescePersonalPublications(async () => {
+      await memoryDrain;
+      await disposeProtectedOwnerBoundary('volatile-owner-change', true);
+      workerClosed = true;
+    });
+    await Promise.all([memoryDrain, publications]);
+    if (needsWorkerFence && !workerClosed) {
+      await disposeProtectedOwnerBoundary('volatile-owner-change', true);
+      confirmPersonalOutreachOwnerWorkerTerminated();
+      await quiescePersonalPublications();
+    }
+    suspendUsageLimitWaits();
+    resetSchedulerReady();
+    await resetScheduler();
+  },
+  hasInFlight: () => hasMemoryCloudGateInFlight() || hasOpenPersonalScheduleStorage()
+    || personalOutreachNeedsWorkerFence(),
+});
 
 // A launch fence left by the host we just replaced (or by one that crashed
 // mid-relaunch) would otherwise refuse this instance's Subagent launches for as
@@ -7328,7 +7392,7 @@ const registerIpcHandlers = () => {
         }
         return getMakerCore();
       });
-      registerMakerCoreIpc(ipcMaker, {
+      await registerMakerCoreIpc(ipcMaker, {
         builtinApiKeyDeps,
         onAnySessionTurnKeepaliveChange: (isRunning) => {
           setMainWindowBackgroundThrottlingForActiveTurn(isRunning);
@@ -11488,10 +11552,20 @@ onQuit('git-context', () => disposeGitContext(), 'async');
 // Post-async 阶段: 串行跑, 确保依赖 async 阶段产物的清理 (WAL checkpoint by close)。
 const stopPiUsageRecovery = onUsagePricingChanged(() => { void retryPendingPiUsageReceipts(); });
 onQuit('pi-usage-recovery', stopPiUsageRecovery, 'sync');
+let quitPublicationNeedsWorkerFence = false;
+onQuit('personal-outreach-admission', () => {
+  blockPersonalOutreachPublications();
+  quitPublicationNeedsWorkerFence = personalOutreachNeedsWorkerFence();
+}, 'sync');
 onQuit('db-client', async () => {
   await flushPluginTaskLifecycle();
   await flushPluginUsageLifecycle();
   await flushSessionPiTurnUsage();
+  if (quitPublicationNeedsWorkerFence) {
+    await lifecycleDbClientManager.disposeProtectedFence('quit');
+    confirmPersonalOutreachOwnerWorkerTerminated();
+    await quiescePersonalPublications();
+  }
   await lifecycleDbClientManager.dispose('quit');
 }, 'post-async');
 onQuit('local-db-close', () => localDbCloseDb(), 'post-async');

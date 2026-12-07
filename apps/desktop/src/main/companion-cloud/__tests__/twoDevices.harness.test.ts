@@ -11,7 +11,7 @@ import { randomUUID } from 'node:crypto';
 import { mkdtempSync, rmSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { afterAll, describe, expect, it } from 'vitest';
+import { afterAll, describe, expect, it, vi } from 'vitest';
 import type { DeviceLinkDeviceView } from '../../../shared/deviceLinkIpc.js';
 import { UI_ACTION_TRIGGER_PREFIX } from '../../../shared/interruptedTurn.js';
 import { DIRECT_ROOM_COMPLETION, deliverDirectRoomMessage } from '../directRoom.js';
@@ -21,6 +21,7 @@ import { startCompanionCloud, type CompanionCloudHost, type CompanionCloudRuntim
 import { createCompanionCloudState } from '../state.js';
 import type { CompanionApi } from '../types.js';
 import { COMPANION_MEMORY_PREFIX, COMPANION_PROFILE_KEY, COMPANION_SKILL_PREFIX, type CompanionPreferenceValue } from '../uploader.js';
+vi.mock('../memoryCloudGate.js', () => ({ withMemoryCloudGate: <T>(_botId: string, work: () => Promise<T>) => work() }));
 
 const BASE = process.env.CINDY_CHAT_HARNESS_URL?.replace(/\/$/, '');
 const OWNER = `e2e${Date.now().toString(36)}${randomUUID().slice(0, 6)}`;
@@ -145,9 +146,8 @@ async function createDevice(name: string, peers: () => DeviceLinkDeviceView[], o
   };
   let actors: CompanionRuntimeActor[] = [];
   let runtime: CompanionCloudRuntime;
-  const publish = () => {
+  const publish = () =>
     homes.update(companionSnapshot({ enabled: true, selfDeviceId, humanActorId, actors, demotedBotIds: runtime.shadowIds() }));
-  };
   /** The companion part of chatServer.register(), forced. */
   const refresh = async () => {
     const me = await api<{ actor: { id: string }; deviceId: string; capabilities?: { companionHome?: boolean } }>('/me');
@@ -160,8 +160,8 @@ async function createDevice(name: string, peers: () => DeviceLinkDeviceView[], o
     }
     await registerCompanionHomes({ api, selfDeviceId, actors, isDemoted: botId => runtime.state.isDemoted(botId),
       botIds: [...profiles].filter(([, profile]) => profile.status === 'active').map(([id]) => id) });
-    runtime.reconcile([...profiles].map(([id, profile]) => ({ id, status: profile.status })));
-    publish();
+    await runtime.reconcile([...profiles].map(([id, profile]) => ({ id, status: profile.status })));
+    await publish();
   };
   const start = () => {
     alive = true;

@@ -80,7 +80,7 @@ export interface HostRecoveryRuntimePorts {
   drainHistories(): Promise<void>;
   resetWireNotes(sessionId: string): void;
   readAutoReviewHistory: ReplayContextRecoveryPorts['readAutoReviewHistory'];
-  /** The Host coordinator; its clear is the coordinator's, synchronous, as on the desktop (input-queue.mjs). */
+  /** The Host coordinator clears recovery errors under its current-owner guard. */
   coordinator: NonNullable<ReturnType<RecoveryCallbackPorts['getCoordinator']>>;
   /** The replay was accepted: a shutdown no longer waits for this recovery (context-recovery.ts). */
   noteRebuilt(sessionId: string): void;
@@ -136,11 +136,12 @@ export function createHostContextRecoveryRollover(host: HostRecoveryPorts, runti
     setPendingHandoff: (sessionId, handoff, expectedGeneration) =>
       host.pendingHandoff.set(sessionId, handoff, expectedGeneration),
     readPendingHandoffGeneration: sessionId => host.pendingHandoff.readGeneration(sessionId),
-    onRebuilt: sessionId => {
-      contextRecoveryRebuilt(callbacks, sessionId);
+    onRebuilt: async (sessionId, signal) => {
+      await contextRecoveryRebuilt(callbacks, sessionId, signal);
+      signal?.throwIfAborted();
       runtime.noteRebuilt(sessionId);
     },
-    getRecoveryAbortSignal: sessionId => contextRecoveryAbortSignal(callbacks, sessionId),
+    getRecoveryAbortSignal: (sessionId, signal) => contextRecoveryAbortSignal(callbacks, sessionId, signal),
     ...(host.piCompat ? {
       readPiNativeCompatOverride: host.piCompat.read,
       recordPiNativeCompatOverride: host.piCompat.record,

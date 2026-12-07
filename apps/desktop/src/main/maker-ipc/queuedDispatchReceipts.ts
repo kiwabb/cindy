@@ -21,7 +21,7 @@ export function createQueuedDispatchReceipts() {
       const promise = new Promise<boolean>((done) => { resolve = done; });
       pending.set(key, { promise, resolve, welcome });
       try {
-        enqueue();
+        await enqueue();
         return await promise;
       } catch (error) {
         settle(sessionId, clientId, false);

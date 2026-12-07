@@ -34,7 +34,7 @@ describe('prompt prediction explicit Stop ledger', () => {
       'notePromptPredictionSessionStopped(sid);',
       stopHandlerAt,
     );
-    const abortAt = REGISTER_SOURCE.indexOf('inputCoordinator.stop(', stopHandlerAt);
+    const abortAt = REGISTER_SOURCE.indexOf('inputCoordinator.stopFenced(', stopHandlerAt);
     const clearAt = PREPARATION_SOURCE.indexOf('clearPromptPredictionSessionStopped(session.id);');
     const turnStartAt = PREPARATION_SOURCE.indexOf('markSessionTurnStarted(session.id);', clearAt);
 

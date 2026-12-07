@@ -29,9 +29,9 @@ async function bind() {
   store = new MakerMemoryStore({ storageDir: path.join(dir, 'memory'), absWorkdir: buildBotMemoryScopeKey(scope.botId), db, logger, scopeCheck: assertCurrentScope });
   queue = await store.createFactMemory({ scope, selectedRoute: route, port: { route, analyze }, assertCurrentScope });
 }
-function complete(s = source) { queue.finish(queue.prepare(s), 'completed', s.generation); }
+async function complete(s = source) { await queue.finish(await queue.prepare(s), 'completed', s.generation); }
 function laterSource(): FactSource { return { ...source, logicalTurnId: 'next-turn', userMessageId: 'next-message', generation: 2 }; }
-async function added() { complete(); await queue.drain(); return (await store.list()).find(record => record.frontmatter.type === 'user')!; }
+async function added() { await complete(); await queue.drain(); return (await store.list()).find(record => record.frontmatter.type === 'user')!; }
 beforeEach(async () => {
   dir = await fs.mkdtemp(path.join(os.tmpdir(), 'cindy-fact-memory-'));
   db = new Database(path.join(dir, 'fts.db'));
@@ -43,20 +43,20 @@ afterEach(async () => { queue.dispose(); db.close(); await fs.rm(dir, { recursiv
 
 describe('opt-in fact memory, fixture analysis only', () => {
   it('ignores failed/cancelled outcomes, rejects stale/foreign tokens and deduplicates logical retries', async () => {
-    for (const outcome of ['failed', 'cancelled'] as const) queue.finish(queue.prepare(source), outcome, 1);
-    expect(queue.inspect()).toEqual([]);
-    const token = queue.prepare(source);
-    expect(() => queue.finish(token, 'completed', 2)).toThrow('stale');
-    expect(() => queue.finish({ generation: 1 }, 'completed', 1)).toThrow('Unknown');
-    queue.finish(token, 'completed', 1);
-    complete({ ...source, generation: 2 });
+    for (const outcome of ['failed', 'cancelled'] as const) await queue.finish(await queue.prepare(source), outcome, 1);
+    expect(await queue.inspect()).toEqual([]);
+    const token = await queue.prepare(source);
+    await expect(queue.finish(token, 'completed', 2)).rejects.toThrow('stale');
+    await expect(queue.finish({ generation: 1 }, 'completed', 1)).rejects.toThrow('Unknown');
+    await queue.finish(token, 'completed', 1);
+    await complete({ ...source, generation: 2 });
     await queue.drain();
     expect(analyze).toHaveBeenCalledTimes(1);
     const records = (await store.list()).filter(record => record.frontmatter.type === 'user');
     expect(records).toHaveLength(1);
     expect(records[0]!.body).toContain('"messageId":"fixture-message"');
     expect((await store.search('青柠')).some(hit => hit.filename === 'digest_fact_summary.md')).toBe(true);
-    expect(() => queue.prepare({ ...source, userText: 'tampered' })).toThrow('Logical source changed');
+    await expect(queue.prepare({ ...source, userText: 'tampered' })).rejects.toThrow('Logical source changed');
   });
 
   it.each([
@@ -64,9 +64,9 @@ describe('opt-in fact memory, fixture analysis only', () => {
     [{ action: 'DELETE', filename: 'user_manual.md', subject: 'user', quote: '我喜欢青柠' }],
   ])('rejects ungrounded or unmanaged model changes: %j', async (change) => {
     analyze.mockResolvedValue({ route, changes: [change] });
-    complete(); await queue.drain();
+    await complete(); await queue.drain();
     expect(await store.list()).toEqual([]);
-    expect(queue.inspect()[0]!.status).toBe('review');
+    expect((await queue.inspect())[0]!.status).toBe('review');
   });
 
   it('uses ordinary editor correction to invalidate pending analysis and old logical retries', async () => {
@@ -75,25 +75,25 @@ describe('opt-in fact memory, fixture analysis only', () => {
     let entered!: () => void;
     const started = new Promise<void>(r => { entered = r; });
     analyze.mockImplementation(() => { entered(); return new Promise(r => { resolve = r; }); });
-    complete(laterSource()); const drain = queue.drain(); await started;
+    await complete(laterSource()); const drain = queue.drain(); await started;
     await store.update(record.filename, record.frontmatter.updatedAt, { title: '主人纠正', description: '喜欢梨', body: '用户喜欢梨。' });
     const { name: _, ...update } = add;
     resolve({ route, changes: [{ ...update, action: 'UPDATE', filename: record.filename }] });
     await drain;
     expect((await store.read(record.filename)).body).toBe('用户喜欢梨。');
-    expect(queue.inspect().at(-1)?.status).toBe('conflict');
+    expect((await queue.inspect()).at(-1)?.status).toBe('conflict');
     const before = analyze.mock.calls.length;
-    complete({ ...laterSource(), generation: 3 }); await queue.drain();
+    await complete({ ...laterSource(), generation: 3 }); await queue.drain();
     expect(analyze).toHaveBeenCalledTimes(before);
   });
 
   it('forgets attributable summaries through the existing API but retains manual digest and blocks old sources', async () => {
     const record = await added();
     await store.write({ type: 'digest', name: 'old', title: '旧摘要', description: '青柠', body: '用户喜欢青柠。' });
-    const token = queue.prepare(laterSource());
+    const token = await queue.prepare(laterSource());
     await store.delete(record.filename, record.frontmatter.updatedAt);
-    queue.finish(token, 'completed', 2);
-    complete({ ...source, generation: 3 }); await queue.drain();
+    await queue.finish(token, 'completed', 2);
+    await complete({ ...source, generation: 3 }); await queue.drain();
     expect((await store.list()).map(record => record.filename)).toEqual(['digest_old.md']);
     expect((await store.search('青柠')).map(hit => hit.filename)).toEqual(['digest_old.md']);
     expect(await store.getIndex()).not.toContain('水果偏好');
@@ -105,9 +105,9 @@ describe('opt-in fact memory, fixture analysis only', () => {
     const summary = await store.read('digest_fact_summary.md');
     await store.delete(summary.filename, summary.frontmatter.updatedAt);
     queue.dispose(); await bind();
-    complete(laterSource()); await queue.drain();
+    await complete(laterSource()); await queue.drain();
     const records = await store.list();
-    expect(queue.inspect().at(-1)?.status).toBe('done');
+    expect((await queue.inspect()).at(-1)?.status).toBe('done');
     expect(records.filter(record => record.frontmatter.type === 'user')).toHaveLength(2);
     expect(records.some(record => record.filename === summary.filename)).toBe(false);
   });
@@ -116,31 +116,31 @@ describe('opt-in fact memory, fixture analysis only', () => {
     const first = await added();
     const { name: _, ...update } = add;
     analyze.mockResolvedValue({ route, changes: [{ ...update, action: 'UPDATE', filename: first.filename, body: '用户现在偏爱青柠。' }] });
-    complete(laterSource()); await queue.drain();
+    await complete(laterSource()); await queue.drain();
     expect((await store.read(first.filename)).body).toContain('"turnId":"next-turn"');
     analyze.mockResolvedValue({ route, changes: [{ action: 'DELETE', filename: first.filename, quote: '我喜欢青柠', subject: 'user' }] });
-    complete({ ...source, logicalTurnId: 'forget-turn', userMessageId: 'forget-message', generation: 3 }); await queue.drain();
+    await complete({ ...source, logicalTurnId: 'forget-turn', userMessageId: 'forget-message', generation: 3 }); await queue.drain();
     expect(await store.list()).toEqual([]);
     expect(db.prepare('SELECT payload FROM memory_fact_jobs WHERE payload IS NOT NULL').all()).toEqual([]);
   });
 
   it('reopens pending jobs but never replays ambiguous analyzing/applying jobs', async () => {
-    complete(); queue.dispose();
+    await complete(); queue.dispose();
     await bind(); await queue.drain();
     expect(analyze).toHaveBeenCalledTimes(1);
-    complete(laterSource());
+    await complete(laterSource());
     db.prepare("UPDATE memory_fact_jobs SET status='analyzing' WHERE status='pending'").run();
     queue.dispose(); await bind(); await queue.drain();
     expect(analyze).toHaveBeenCalledTimes(1);
-    expect(queue.inspect().at(-1)).toMatchObject({ status: 'review', detail: 'interrupted' });
+    expect((await queue.inspect()).at(-1)).toMatchObject({ status: 'review', detail: 'interrupted' });
     expect(() => FactJournal.open(db, JSON.stringify(['other-owner', scope.botId]))).toThrow('scope mismatch');
   });
 
   it('NOOP keeps other queued completed turns eligible and creates no facts', async () => {
     analyze.mockResolvedValue({ route, changes: [{ action: 'NOOP' }] });
-    complete(); complete(laterSource()); await queue.drain();
+    await complete(); await complete(laterSource()); await queue.drain();
     expect(analyze).toHaveBeenCalledTimes(2);
-    expect(queue.inspect().map(j => j.status)).toEqual(['done', 'done']);
+    expect((await queue.inspect()).map(j => j.status)).toEqual(['done', 'done']);
     expect(await store.list()).toEqual([]);
   });
 
@@ -149,7 +149,7 @@ describe('opt-in fact memory, fixture analysis only', () => {
     let entered!: () => void;
     const started = new Promise<void>(r => { entered = r; });
     analyze.mockImplementation(() => { entered(); return new Promise(r => { release = r; }); });
-    complete(); const drain = queue.drain(); await started;
+    await complete(); const drain = queue.drain(); await started;
     const signal = analyze.mock.calls[0]![0].signal as AbortSignal;
     queue.dispose(); expect(signal.aborted).toBe(true);
     release({ route, changes: [add] }); await drain;
@@ -157,13 +157,13 @@ describe('opt-in fact memory, fixture analysis only', () => {
   });
 
   it('does not silently reroute persisted jobs after the selected model changes', async () => {
-    complete(); queue.dispose();
+    await complete(); queue.dispose();
     const nextRoute = { ...route, model: 'fixture-new-selection' };
     store = new MakerMemoryStore({ storageDir: path.join(dir, 'memory'), absWorkdir: buildBotMemoryScopeKey(scope.botId), db, logger, scopeCheck: assertCurrentScope });
     queue = await store.createFactMemory({ scope, selectedRoute: nextRoute, port: { route: nextRoute, analyze }, assertCurrentScope });
     await queue.drain();
     expect(analyze).not.toHaveBeenCalled();
-    expect(queue.inspect()[0]!.status).toBe('conflict');
+    expect((await queue.inspect())[0]!.status).toBe('conflict');
   });
 
   it('rejects a late result after a replacement store has recovered an ambiguous job', async () => {
@@ -171,7 +171,7 @@ describe('opt-in fact memory, fixture analysis only', () => {
     let entered!: () => void;
     const started = new Promise<void>(r => { entered = r; });
     analyze.mockImplementation(() => { entered(); return new Promise(r => { release = r; }); });
-    complete(); const oldQueue = queue; const drain = queue.drain(); await started;
+    await complete(); const oldQueue = queue; const drain = queue.drain(); await started;
     await bind();
     release({ route, changes: [add] }); await drain; oldQueue.dispose();
     expect(await store.list()).toEqual([]);
@@ -224,14 +224,43 @@ describe('opt-in fact memory, fixture analysis only', () => {
 
   it('rejects actual-route mismatch and owner changes without writing facts', async () => {
     analyze.mockResolvedValue({ route: { ...route, model: 'wrong-model' }, changes: [add] });
-    complete(); await queue.drain();
+    await complete(); await queue.drain();
     expect(await store.list()).toEqual([]);
     analyze.mockImplementation(async () => { current = false; return { route, changes: [add] }; });
-    complete(laterSource());
+    await complete(laterSource());
     await expect(queue.drain()).rejects.toThrow('owner switched');
     current = true;
     expect(await store.list()).toEqual([]);
   });
+});
+
+it('rechecks protection after model analysis without holding the memory lease during the request', async () => {
+  queue.dispose();
+  let allowed = true, held = false;
+  const withAccess = async <T>(work: () => Promise<T>): Promise<T> => {
+    if (!allowed) throw Error('MARKED');
+    if (held) throw Error('UNEXPECTED_NESTED_LEASE');
+    held = true;
+    try { return await work(); } finally { held = false; }
+  };
+  const started = Promise.withResolvers<void>();
+  const response = Promise.withResolvers<unknown>();
+  analyze.mockImplementation(() => {
+    expect(held).toBe(false);
+    started.resolve();
+    return response.promise;
+  });
+  store = new MakerMemoryStore({ storageDir: path.join(dir, 'memory'), absWorkdir: buildBotMemoryScopeKey(scope.botId),
+    db, logger, scopeCheck: assertCurrentScope, withAccess });
+  queue = await store.createFactMemory({ scope, selectedRoute: route, port: { route, analyze }, assertCurrentScope });
+  await complete();
+  const draining = queue.drain();
+  await started.promise;
+  allowed = false;
+  response.resolve({ route, changes: [add] });
+  await expect(draining).rejects.toThrow('MARKED');
+  allowed = true;
+  expect(await store.list()).toEqual([]);
 });
 
 it('retains legacy manual shard editing after fact preview has been disabled and reopened', async () => {

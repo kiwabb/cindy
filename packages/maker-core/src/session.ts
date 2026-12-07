@@ -475,6 +475,14 @@ function createSendReservation(generation: number): SendReservation {
   };
 }
 
+/** A missing/undefined field retains the current route; null explicitly clears a provider or device. */
+export type SessionRouteChange = {
+  model?: string;
+  providerId?: string | null;
+  agentKind?: string;
+  agentDeviceId?: string | null;
+};
+
 export class Session {
   /** Caller preferences before generated context; memory-only recovery input. */
   readonly hostStartupPreferences?: SessionStartupPreferences;
@@ -526,6 +534,12 @@ export class Session {
    */
   private steerAcceptedGeneration: number | null = null;
   private status: SessionStatus = 'active';
+  private statusQuiesceHook: (() => Promise<void>) | null = null;
+  /** Retained across unregister and teardown retries; a rejected drain fails closed. */
+  private statusQuiescePromise: Promise<void> | null = null;
+  private routeChangeHook: ((next: SessionRouteChange) => Promise<void>) | null = null;
+  private routeChangePromise: Promise<void> | null = null;
+  private quiescedAborts = 0;
   /**
    * 同一 Session 的并发 close 共享一次底层关闭过程。renderer 与 main 生命周期钩子可能
    * 同时请求关闭；所有调用方都必须等到 transport / 子进程真正释放后才能继续回收 worktree。
@@ -1378,6 +1392,9 @@ export class Session {
   async abort(): Promise<void> {
     if (this.status === 'closed') return;
     if (this.status === 'error') return;
+    const hasQuiesce = this.statusQuiesceHook !== null || this.statusQuiescePromise !== null || this.routeChangePromise !== null;
+    if (hasQuiesce) this.quiescedAborts++;
+    const quiescing = this.beginStatusQuiesce();
     // Stop ends execution, not unanswered questions.
     // The provider's terminal must not wait for a host hold: the manual-abort
     // recovery grace is shorter than EVENT_STREAM_HOLD_MS.
@@ -1396,7 +1413,12 @@ export class Session {
     // 永不 settle,理由同 onTurnStallTimeout)。宽限比看门狗那条长得多:手动 Stop 背后
     // 没有别的兜底,而健康的 interrupt 往返远不需要这么久,宁可多等也不误关正常会话。
     this.scheduleAbortRecoveryCheck(MANUAL_ABORT_RECOVERY_GRACE_MS, 'manual-abort');
-    this.setStatus('aborting');
+    const publishing = quiescing?.then(() => {
+      if (this.status === 'active' && !this.terminationStarted) this.setStatus('aborting');
+    });
+    // The provider may never acknowledge abort; observe a drain failure immediately.
+    if (publishing) void publishing.catch(() => {});
+    else this.setStatus('aborting');
     try {
       const aborting = this.handle.abort();
       // Stop revokes Host continuation immediately. The RPC may never settle;
@@ -1404,11 +1426,19 @@ export class Session {
       this.settleHostTurnContinuation(abortGeneration);
       await aborting;
     } finally {
-      this.releaseSendReservationIfObserved();
-      if (this.status === 'aborting') {
-        this.setStatus('active');
+      if (quiescing) this.quiescedAborts--;
+      let drained = !publishing;
+      try {
+        if (publishing) await publishing;
+        drained = true;
+      } finally {
+        this.releaseSendReservationIfObserved();
+        if (drained && this.status === 'aborting' && (!quiescing || (!this.terminationStarted && this.quiescedAborts === 0))) {
+          if (quiescing) this.statusQuiescePromise = null;
+          this.setStatus('active');
+        }
+        this.settleHostTurnContinuation(abortGeneration);
       }
-      this.settleHostTurnContinuation(abortGeneration);
     }
   }
 
@@ -1655,20 +1685,26 @@ export class Session {
     if (this.status === 'closed') return Promise.resolve();
 
     this.terminationStarted = true;
+    let closing: Promise<void> | undefined;
+    let resolve!: () => void;
+    let reject!: (error: unknown) => void;
+    let quiescing: Promise<void> | null = null;
+    if (this.statusQuiesceHook || this.statusQuiescePromise || this.routeChangePromise) {
+      ({ promise: closing, resolve, reject } = Promise.withResolvers<void>());
+      this.closePromise = closing;
+      quiescing = this.beginStatusQuiesce();
+    }
     this.asyncUserQuestions.expire('session_closed');
     this.releaseEventStreamHold();
     // 拆除开始即作废进行中的工具循环复核,迟到结论不得再中断。
     this.turnControlState?.toolLoopMonitor?.dispose();
     // Reserve before synchronous terminal listeners run, but begin transport
     // shutdown now: a pending send must see its cancellation in this tick.
-    let resolve!: () => void;
-    let reject!: (error: unknown) => void;
-    const closing = new Promise<void>((onResolve, onReject) => {
-      resolve = onResolve;
-      reject = onReject;
-    });
-    this.closePromise = closing;
-    void this.performClose(opts ?? { reason: 'navigation' }).then(resolve, reject);
+    if (!closing) {
+      ({ promise: closing, resolve, reject } = Promise.withResolvers<void>());
+      this.closePromise = closing;
+    }
+    void this.performClose(opts ?? { reason: 'navigation' }, quiescing).then(resolve, reject);
     return closing;
   }
 
@@ -1758,7 +1794,7 @@ export class Session {
     return true;
   }
 
-  private async performClose(teardown: AgentSessionTeardownOptions): Promise<void> {
+  private async performClose(teardown: AgentSessionTeardownOptions, quiescing: Promise<void> | null): Promise<void> {
     let closeSucceeded = false;
     try {
       // close() fences late provider events before entering here. Settle the
@@ -1783,6 +1819,7 @@ export class Session {
       }
       throw error;
     } finally {
+      if (quiescing) await quiescing;
       this.sendReservation = null;
       this.unacceptedSendGeneration = null;
       this.currentTurnOrigin = null;
@@ -1838,7 +1875,20 @@ export class Session {
    * boundary, so an unlabelled logout can never leave detached work running
    * against the next owner's credentials.
    */
-  async detach(opts?: AgentSessionTeardownOptions): Promise<void> {
+  detach(opts?: AgentSessionTeardownOptions): Promise<void> {
+    if (!this.statusQuiesceHook && !this.statusQuiescePromise && !this.routeChangePromise) return this.performDetach(opts, null);
+    if (this.closePromise) return this.closePromise;
+    if (this.status === 'closed') return Promise.resolve();
+    const { promise: closing, resolve, reject } = Promise.withResolvers<void>();
+    this.closePromise = closing;
+    if (opts?.reason === 'app-quit') this.prepareForHostShutdown();
+    this.terminationStarted = true;
+    const quiescing = this.beginStatusQuiesce();
+    void this.performDetach(opts, quiescing).then(resolve, reject);
+    return closing;
+  }
+
+  private async performDetach(opts: AgentSessionTeardownOptions | undefined, quiescing: Promise<void> | null): Promise<void> {
     const teardown: AgentSessionTeardownOptions = opts ?? { reason: 'account-boundary' };
     if (this.status === 'closed') return;
     if (teardown.reason === 'app-quit') this.prepareForHostShutdown();
@@ -1870,6 +1920,7 @@ export class Session {
       }
       detachSucceeded = true;
     } finally {
+      if (quiescing) await quiescing;
       this.sendReservation = null;
       this.unacceptedSendGeneration = null;
       this.currentTurnOrigin = null;
@@ -1886,6 +1937,7 @@ export class Session {
       } else {
         // Shutdown must retain Maker's status listener and active-session owner
         // until a later detach/close attempt confirms the process is gone.
+        if (quiescing) this.closePromise = null;
         this.setStatus('error');
       }
     }
@@ -2117,6 +2169,10 @@ export class Session {
     }
     if (!this.handle.setModel) {
       throw new NotSupportedError('switchModel', { supported: false, reason: 'not-implemented' });
+    }
+    if (this.routeChangeHook || this.routeChangePromise) {
+      await this.fenceRouteChange({ model, ...(opts?.providerId !== undefined ? { providerId: opts.providerId } : {}) });
+      if (this.terminationStarted || this.status !== 'active') throw new Error('Session closed during model route change');
     }
     await this.handle.setModel(model, opts);
   }
@@ -2547,6 +2603,84 @@ export class Session {
   onStatusChange(listener: SessionStatusListener): () => void {
     this.statusListeners.add(listener);
     return () => this.statusListeners.delete(listener);
+  }
+  /** The hook synchronously closes admission before it returns its durable drain/revoke promise. */
+  registerRouteChangeFence(hook: (next: SessionRouteChange) => Promise<void>): () => void {
+    if (this.status !== 'active' || this.terminationStarted || this.statusQuiescePromise || this.routeChangeHook || this.routeChangePromise) {
+      throw new Error('Session route change fence cannot be registered now');
+    }
+    this.routeChangeHook = hook;
+    return () => { if (this.routeChangeHook === hook) this.routeChangeHook = null; };
+  }
+  hasRouteChangeFence(): boolean {
+    return this.routeChangeHook !== null || this.routeChangePromise !== null;
+  }
+
+
+  fenceRouteChange(next: SessionRouteChange): Promise<void> {
+    const prior = this.routeChangePromise;
+    const hook = this.routeChangeHook;
+    if (!hook) return prior ?? Promise.resolve();
+    if (this.status !== 'active' || this.terminationStarted || this.statusQuiescePromise)
+      return Promise.reject(new Error('Session route change is unavailable during teardown'));
+    const { promise: work, resolve, reject } = Promise.withResolvers<void>();
+    const combined = prior ? Promise.allSettled([prior, work]).then(results => {
+      const failed = results.find((result): result is PromiseRejectedResult => result.status === 'rejected');
+      if (failed) throw failed.reason;
+    }) : work;
+    this.routeChangePromise = combined;
+    void combined.then(() => {
+      if (this.routeChangePromise === combined) this.routeChangePromise = null;
+    }, () => {});
+    // Invoke even when another route is pending: a previous no-op fence must
+    // not delay synchronous admission closure for this different route.
+    try { Promise.resolve(hook(next)).then(resolve, reject); }
+    catch (error) { reject(error); }
+    return combined;
+  }
+
+
+  /**
+   * Host-owned admission fence. The hook must synchronously stop new operations
+   * before returning a promise that drains operations already admitted.
+   * Unregistering never cancels a drain in progress.
+   * The hook must not await Session lifecycle operations, which themselves wait
+   * for this drain. A rejected drain remains fenced, even after unregister.
+   */
+  registerStatusQuiesce(hook: () => Promise<void>): () => void {
+    if (this.status !== 'active' || this.terminationStarted || this.statusQuiesceHook || this.statusQuiescePromise) {
+      throw new Error('Session status quiesce cannot be registered now');
+    }
+    this.statusQuiesceHook = hook;
+    return () => {
+      if (this.statusQuiesceHook === hook) this.statusQuiesceHook = null;
+    };
+  }
+
+  private beginStatusQuiesce(): Promise<void> | null {
+    if (this.statusQuiescePromise) return this.statusQuiescePromise;
+    const hook = this.statusQuiesceHook;
+    const route = this.routeChangePromise;
+    if (!hook && !route) return null;
+    const { promise: draining, resolve, reject } = Promise.withResolvers<void>();
+    // Reserve before invoking host code: it can synchronously re-enter Session.
+    this.statusQuiescePromise = draining;
+    void draining.catch(() => {});
+    const operations: Promise<void>[] = route ? [route] : [];
+    try {
+      if (hook) {
+        const result = hook();
+        if (result === this.closePromise) throw new Error('Status quiesce cannot await its own teardown');
+        operations.push(Promise.resolve(result));
+      }
+    } catch (error) {
+      operations.push(Promise.reject(error));
+    }
+    void Promise.allSettled(operations).then(results => {
+      const failed = results.find((result): result is PromiseRejectedResult => result.status === 'rejected');
+      if (failed) reject(failed.reason); else resolve();
+    });
+    return draining;
   }
 
   /** Host-owned permissions share the same waiting lifecycle as provider interactions. */
@@ -3857,7 +3991,18 @@ export class Session {
     this.logger.debug('event loop ended (handle dead), auto-closing session', { unfinishedTurn });
     this.runtimeInitiatedClose = true;
     this.terminationStarted = true;
-    this.closePromise = Promise.resolve();
+    let resolveClose: (() => void) | undefined;
+    let rejectClose: ((error: unknown) => void) | undefined;
+    if (this.statusQuiesceHook || this.statusQuiescePromise || this.routeChangePromise) {
+      const { promise, resolve, reject } = Promise.withResolvers<void>();
+      this.closePromise = promise;
+      resolveClose = resolve;
+      rejectClose = reject;
+      void promise.catch(() => {});
+    } else {
+      this.closePromise = Promise.resolve();
+    }
+    const quiescing = this.beginStatusQuiesce();
     this.settleUnfinishedTurn('Session event loop stopped unexpectedly without a terminal event');
     this.clearTurnStallWatchdog();
     this.cancelSendReservation(this.sendReservation);
@@ -3867,11 +4012,21 @@ export class Session {
     this.currentTurnAttemptToken = null;
     this.turnControlState?.toolLoopMonitor?.dispose();
     this.turnControlState = null;
+    if (quiescing) {
+      try {
+        await quiescing;
+      } catch (error) {
+        rejectClose?.(error);
+        this.logger.error('status quiesce failed', { error: String(error) });
+        return;
+      }
+    }
     this.setStatus('closed');
     this.eventListeners.clear();
     this.runtimeRecoveryListeners.clear();
     this.statusListeners.clear();
     this.interactionListener = null;
+    resolveClose?.();
   }
 
   private isHandleTurnRunning(): boolean {

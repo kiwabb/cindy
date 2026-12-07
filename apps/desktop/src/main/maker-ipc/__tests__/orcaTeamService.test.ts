@@ -3745,6 +3745,22 @@ describe('OrcaTeamService superseded worker failure notices', () => {
     expect(deps.removeQueuedMessage).toHaveBeenCalledWith('lead-1', 'own-failure', expect.objectContaining({ clientId: 'own-failure' }));
   });
 
+  it('waits for a failed queue withdrawal before reporting the archive receipt', async () => {
+    const queue = leadQueue([leadQueueItem('own-failure', 'worker-session-1', failureText)]);
+    const { promise: removal, resolve: settle } = Promise.withResolvers<boolean>();
+    const removeQueuedMessage = vi.fn(() => removal);
+    const { service, setWorker } = createDeps({ ...queue, removeQueuedMessage });
+    setWorker(createWorker({ status: 'error' }));
+    let completed = false;
+    const archive = service.archiveWorker({ callerLeadSessionId: 'lead-1', workerId: 'worker-1' })
+      .then(result => { completed = true; return result; });
+    await vi.waitFor(() => expect(removeQueuedMessage).toHaveBeenCalledOnce());
+    expect(completed).toBe(false);
+    settle(false);
+    await expect(archive).resolves.toEqual({ ok: true, workerId: 'worker-1' });
+    expect(queue.ids()).toEqual(['own-failure']);
+  });
+
   it('still archives when the lead queue cannot be read', async () => {
     const { service, setWorker, getWorker } = createDeps({
       getSessionQueueSnapshot: vi.fn(async () => { throw new Error('queue unavailable'); }),

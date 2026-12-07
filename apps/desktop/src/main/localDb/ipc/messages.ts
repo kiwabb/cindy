@@ -8,7 +8,7 @@ import { parseAgentMetaRecord, patchMessageAgentMetaWithResultRow, findVisibleTo
   writeMessageContentRow, rollbackAssistantMessageRow, readVisiblePiUserEntry } from '../messageMutations.js';
 import type { MessageAgentMetaPatchResult, VisibleToolUseMessageLink } from '../messageMutations.js';
 export type { MessageAgentMetaPatchResult, VisibleToolUseMessageLink } from '../messageMutations.js';
-import type { CompanionPhotoPublication } from '../client/tx/types.js';
+import type { CompanionPhotoPublication, UserActivitySnapshot } from '../client/tx/types.js';
 import { writeMessageRow } from '../messageWrite.js';
 import { scheduleNativeHistoryBackupCleanup } from '../../remote-agent/controller/nativeHistoryBackup.js';
 /**
@@ -1422,9 +1422,14 @@ export async function createMessage(
      * final "is this still current?" check is actually meaningful.
      */
     shouldBroadcast?: () => boolean;
-    /** Host-only admission guard, checked before and after the publication transaction.
-     * Must be repeatable. A failed final check rolls back this exact row before delivery hooks. */
+    /** Host-only repeatable admission guard. Legacy publications recheck after
+     * commit and compensate on failure; final admission rechecks before publish. */
     beforePublish?: () => Promise<void>;
+    /** Host-only staged final admission; visibility occurs in the publish transaction. */
+    finalAdmission?: true;
+    userActivitySnapshot?: UserActivitySnapshot;
+    /** Exclusive deadline enforced inside that transaction. */
+    publicationDeadline?: number;
     /** Host-only fresh publication proof. An idempotency readback is not a
      * result of this attempt. Requires the guarded publication transaction. */
     requireNewPublication?: true;

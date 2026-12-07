@@ -369,6 +369,29 @@ describe('one original version type for Dev and installed Cindy', () => {
       expect(h.spawn).not.toHaveBeenCalled();
     },
   );
+  it('waits for owner database preflight and refuses an incompatible original before spawning', async () => {
+    saveOriginal();
+    const personal = await savePersonalVersion();
+    h.packaged = true;
+    Object.defineProperty(process, 'execPath', {
+      value: personal.executable,
+      configurable: true,
+      writable: true,
+    });
+    startup.prepareCindyVersionStartup();
+    const preflight = await import('../personalOriginalPreflight');
+    let rejectPreflight!: (error: Error) => void;
+    const gate = new Promise<void>((_resolve, reject) => { rejectPreflight = reject; });
+    const check = vi.spyOn(preflight, 'assertOriginalCanReadOwnerDatabases').mockReturnValue(gate);
+    const handoff = startup.startVersionHandoff('original');
+    await waitForIo(() => expect(check).toHaveBeenCalledOnce());
+    expect(h.spawn).not.toHaveBeenCalled();
+    expect(h.quit).not.toHaveBeenCalled();
+    rejectPreflight(new Error('incompatible'));
+    await expect(handoff).rejects.toMatchObject({ code: 'incompatible' });
+    expect(h.spawn).not.toHaveBeenCalled();
+    expect(h.quit).not.toHaveBeenCalled();
+  });
   it('refuses a conflicting switch when activity appears while the helper starts', async () => {
     saveOriginal();
     h.spawn.mockImplementation((_command, args: string[]) => {

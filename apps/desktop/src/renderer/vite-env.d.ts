@@ -1224,6 +1224,9 @@ type ElectronLocalDbSessionListUsageOptions = Omit<
 
 interface ElectronAPI {
   hostConnection?: import('@cindy/maker-shared/host-event-stream').HostConnectionApi;
+  personalFollowUpLease?: {
+    observe(callback: (state: import('../shared/personalFollowUpLeaseNotice').PersonalFollowUpLeaseNoticeState) => void): () => void;
+  };
   performanceTrace: import('../shared/performanceTrace').PerformanceTraceAPI;
   localAgent: import('../shared/localAgent').LocalAgentSettingsApi;
   botMarket: import('../shared/botMarket').BotMarketApi;

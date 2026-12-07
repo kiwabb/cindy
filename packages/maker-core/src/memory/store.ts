@@ -58,6 +58,8 @@ export interface MakerMemoryStoreDeps {
    * 则抛 memory:not-ready。缺席 = 静态宿主, 不守卫。
    */
   scopeCheck?: () => void;
+  /** Host-owned, owner/bot-scoped security boundary for complete asynchronous operations. */
+  withAccess?: <T>(work: () => Promise<T>) => Promise<T>;
 }
 
 export interface ConsolidateOptions {
@@ -78,6 +80,12 @@ export interface ConsolidateResult {
   /** 软警告数值明细, 与 warning 同生同灭 */
   warningDetail?: WriteResult['warningDetail'];
 }
+
+const gatedMethods: Record<string, true> = {
+  init: true, createFactMemory: true, captureDerivation: true, writeDerivedMemory: true,
+  list: true, read: true, getIndex: true, getIndexSize: true, write: true, update: true,
+  delete: true, resetType: true, search: true, consolidate: true, resetAll: true, commitLegacyFactMutations: true,
+};
 
 export class MakerMemoryStore {
   private readonly storage: MemoryStorage;
@@ -101,6 +109,18 @@ export class MakerMemoryStore {
     );
     this.fts = new MemoryFts(deps.db);
     this.logger = deps.logger;
+    if (deps.withAccess) {
+      const wrappers = new Map<PropertyKey, unknown>();
+      return new Proxy(this, {
+        get(target, key, receiver) {
+          const value = Reflect.get(target, key, receiver);
+          if (!Object.hasOwn(gatedMethods, key) || typeof value !== 'function') return value;
+          if (!wrappers.has(key)) wrappers.set(key, (...args: unknown[]) =>
+            deps.withAccess!(() => Reflect.apply(value, target, args) as Promise<unknown>));
+          return wrappers.get(key);
+        },
+      });
+    }
   }
 
   /**
@@ -159,7 +179,7 @@ export class MakerMemoryStore {
   }
 
   /** Explicit host binding only. No default model and no automatic activation from persisted jobs. */
-  async createFactMemory(options: Pick<FactMemoryDeps, 'scope' | 'selectedRoute' | 'port' | 'assertCurrentScope' | 'onCommitted'>): Promise<FactMemoryQueue> {
+  async createFactMemory(options: Pick<FactMemoryDeps, 'scope' | 'selectedRoute' | 'port' | 'assertCurrentScope' | 'onCommitted' | 'reportFailure' | 'selectionGeneration'>): Promise<FactMemoryQueue> {
     this.assertScopeOk();
     validateFactSelection(options.selectedRoute, options.port.route);
     options.assertCurrentScope(options.scope);
@@ -170,19 +190,29 @@ export class MakerMemoryStore {
     await this.init();
     options.assertCurrentScope(options.scope);
     this.assertScopeOk();
-    this.factJournal = FactJournal.open(this.deps.db, JSON.stringify([options.scope.ownerId, options.scope.botId]));
-    this.factQueue = new FactMemoryQueue({ ...options, journal: this.factJournal,
+    const journal = this.bindLegacyFactJournal(options.scope);
+    this.factQueue = new FactMemoryQueue({ ...options, journal, withAccess: this.deps.withAccess,
       list: () => this.list(),
-      apply: async (revision, mutations) => {
-        const assertCurrent = () => options.assertCurrentScope(options.scope);
-        await this.applyFacts(revision, mutations, assertCurrent);
-        if (mutations.length) {
-          assertCurrent();
-          await this.summarizeFacts();
-        }
-      },
+      apply: (revision, mutations) => this.commitLegacyFactMutations(revision, mutations, () => options.assertCurrentScope(options.scope)),
     });
     return this.factQueue;
+  }
+
+  /** Called only by a host that already holds the owner/bot storage fence. */
+  bindLegacyFactJournal(scope: { ownerId: string; botId: string }): FactJournal {
+    this.assertScopeOk();
+    if (!scope.ownerId || this.deps.absWorkdir !== buildBotMemoryScopeKey(scope.botId))
+      throw new MemoryError('not-ready', 'Fact memory requires an owner-bound bot store');
+    return this.factJournal = FactJournal.open(this.deps.db, JSON.stringify([scope.ownerId, scope.botId]));
+  }
+
+  /** Commit model results only after the host has revalidated the original authorization. */
+  async commitLegacyFactMutations(revision: number, mutations: FactMutation[], assertCurrent: () => void): Promise<void> {
+    await this.applyFacts(revision, mutations, assertCurrent);
+    if (mutations.length) {
+      assertCurrent();
+      await this.summarizeFacts();
+    }
   }
 
   private async applyFacts(revision: number, mutations: FactMutation[], assertCurrent: () => void): Promise<void> {

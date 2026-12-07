@@ -54,8 +54,9 @@ const mocks = vi.hoisted(() => ({
 
 vi.mock('../../maker-host/session-provider-store.js', () => ({
   getSessionProvider: mocks.getSessionProvider,
-  setSessionProvider: mocks.setSessionProvider,
-  hydrateSessionProvider: mocks.hydrateSessionProvider,
+  setSessionProviderAfterFence: mocks.setSessionProvider,
+  hydrateSessionProviderAfterFence: mocks.hydrateSessionProvider,
+  fenceSessionRouteChange: vi.fn(async () => {}),
 }));
 
 vi.mock('../../maker-host/session-effort-store.js', () => ({

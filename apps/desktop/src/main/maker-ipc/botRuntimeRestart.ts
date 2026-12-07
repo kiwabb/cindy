@@ -3,7 +3,7 @@ export async function restartBotRuntime(
   sessionId: string,
   assertOwnerCurrent: () => void,
   deps: {
-    stopInput(sessionId: string): void;
+    stopInput(sessionId: string): void | Promise<void>;
     withSessionLock<T>(sessionId: string, run: () => Promise<T>): Promise<T>;
     rebuild(sessionId: string, assertCurrent: () => void, signal: AbortSignal): Promise<void>;
     onClosed(sessionId: string): void;
@@ -15,7 +15,7 @@ export async function restartBotRuntime(
     controller.signal.throwIfAborted();
   };
   assertCurrent();
-  deps.stopInput(sessionId);
+  const stopping = deps.stopInput(sessionId);
   let timer: ReturnType<typeof setTimeout> | undefined;
   const timeout = new Promise<never>((_resolve, reject) => {
     timer = setTimeout(() => {
@@ -25,13 +25,14 @@ export async function restartBotRuntime(
     }, 30_000);
   });
   const operation = deps.withSessionLock(sessionId, async () => {
+    if (stopping instanceof Promise) await stopping;
     assertCurrent();
     await deps.rebuild(sessionId, assertCurrent, controller.signal);
     assertCurrent();
     deps.onClosed(sessionId);
   });
   try {
-    await Promise.race([operation, timeout]);
+    await Promise.race([Promise.all([operation, stopping]), timeout]);
   } finally {
     clearTimeout(timer);
     // If the deadline wins, withSessionRestartLock keeps the session fenced

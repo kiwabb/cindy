@@ -14,7 +14,9 @@
  *   - snake↔camel 全部走 `localDb/mapper.ts`，本文件不写字段转换代码。
  */
 
-import { eq, gte, desc, and, isNull, isNotNull, inArray, notInArray, or, sql } from 'drizzle-orm';
+import { eq, gte, desc, and, isNull, isNotNull, inArray, notInArray, or, sql, getTableColumns } from 'drizzle-orm';
+import { SQLiteSyncDialect } from 'drizzle-orm/sqlite-core';
+import { getCurrentDbClientSnapshot } from '../localDb/client/current.js';
 import { runAsBackgroundDbRpc } from '../localDb/client/rpcAdmission.js';
 import type { BetterSQLite3Database } from 'drizzle-orm/better-sqlite3';
 import type { broadcastSessionPatched as BroadcastSessionPatched } from '../localDb/ipc/sessions.js';
@@ -382,11 +384,20 @@ function publicScheduleRunWhere() {
   return sql`${scheduleRuns.scheduleId} NOT IN (SELECT id FROM schedules WHERE source = 'bot')`;
 }
 
+const scheduleColumns = getTableColumns(schedules);
+const sqliteDialect = new SQLiteSyncDialect();
+const legacyScheduleColumns = { ...scheduleColumns, companionFollowUpAt: sql<null>`null` };
+
 export class DrizzleScheduleStorage implements ScheduleStorage {
   constructor(
     private readonly getDb: () => SchedulerDrizzleDb,
     private readonly broadcastSessionPatched: typeof BroadcastSessionPatched,
+    private readonly isLegacySchema: () => boolean = () => false,
   ) {}
+
+  private scheduleSelection() {
+    return this.isLegacySchema() ? legacyScheduleColumns : scheduleColumns;
+  }
 
   private sidebarIndexGeneration = 0;
   private sidebarIndexCache: {
@@ -442,7 +453,7 @@ export class DrizzleScheduleStorage implements ScheduleStorage {
 
   async list(filter?: ListFilter): Promise<Schedule[]> {
     const db = this.getDb();
-    const query = db.select().from(schedules);
+    const query = db.select(this.scheduleSelection()).from(schedules);
     const rows = filter?.status
       ? await query.where(eq(schedules.status, filter.status))
       : await query;
@@ -451,19 +462,34 @@ export class DrizzleScheduleStorage implements ScheduleStorage {
 
   async listActive(): Promise<Schedule[]> {
     const db = this.getDb();
-    const rows = await db.select().from(schedules).where(eq(schedules.status, 'active'));
+    const rows = await db.select(this.scheduleSelection()).from(schedules).where(eq(schedules.status, 'active'));
     return rows.map(scheduleToCamel);
   }
 
   async get(id: string): Promise<Schedule | null> {
     const db = this.getDb();
-    const [row] = await db.select().from(schedules).where(eq(schedules.id, id)).limit(1);
+    const [row] = await db.select(this.scheduleSelection()).from(schedules).where(eq(schedules.id, id)).limit(1);
     return row ? scheduleToCamel(row) : null;
   }
 
   async insert(s: Schedule): Promise<Schedule> {
     const db = this.getDb();
-    await db.insert(schedules).values(scheduleCreateToRow(s));
+    const row = scheduleCreateToRow(s);
+    if (this.isLegacySchema()) {
+      if (s.companionFollowUpAt !== undefined) throw new Error('Personal follow-up requires private storage');
+      const values = Object.entries(row).filter(([key, value]) => key !== 'companionFollowUpAt' && value !== undefined);
+      const statement = sql`INSERT INTO ${schedules} (${sql.join(values.map(([key]) => sql.identifier(scheduleColumns[key as keyof typeof scheduleColumns].name)), sql`, `)})
+        VALUES (${sql.join(values.map(([key, value]) => sql.param(value, scheduleColumns[key as keyof typeof scheduleColumns])), sql`, `)})`;
+      const snapshot = getCurrentDbClientSnapshot();
+      if (snapshot?.client.drizzle === db) {
+        const query = sqliteDialect.sqlToQuery(statement);
+        await snapshot.client.exec(query.sql, query.params);
+      } else {
+        await db.run(statement);
+      }
+    } else {
+      await db.insert(schedules).values(row);
+    }
     // 返回 round-tripped 版本（确保 timezone/booleans/默认值都按 DB 实际形态回流）
     const inserted = await this.get(s.id);
     if (!inserted) {
@@ -499,10 +525,10 @@ export class DrizzleScheduleStorage implements ScheduleStorage {
       ) : undefined,
     );
     if (Object.keys(setObj).length === 0) {
-      const [current] = await db.select().from(schedules).where(where).limit(1);
+      const [current] = await db.select(this.scheduleSelection()).from(schedules).where(where).limit(1);
       return current ? scheduleToCamel(current) : null;
     }
-    const [updated] = await db.update(schedules).set(setObj).where(where).returning();
+    const [updated] = await db.update(schedules).set(setObj).where(where).returning(this.scheduleSelection());
     if (!updated) return null;
     this.bumpSidebarIndexCache();
     return scheduleToCamel(updated);
@@ -685,7 +711,7 @@ export class DrizzleScheduleStorage implements ScheduleStorage {
     const db = this.getDb();
     const cap = typeof limit === 'number' && limit > 0 ? Math.floor(limit) : 50;
     const [scheduleRow] = await db
-      .select()
+      .select(this.scheduleSelection())
       .from(schedules)
       .where(eq(schedules.id, scheduleId))
       .limit(1);
@@ -712,6 +738,11 @@ export class DrizzleScheduleStorage implements ScheduleStorage {
       legacyAliases,
     );
     return [...runs, ...legacyRuns].sort((a, b) => b.firedAt - a.firedAt).slice(0, cap);
+  }
+
+  /** Reconcile private runs against the shared message ledger without copying costs between databases. */
+  async hydratePrivateRunCosts(runs: ScheduleRun[]): Promise<ScheduleRun[]> {
+    return this.hydrateRunCostsFromMessages(this.getDb(), runs);
   }
 
   /**
@@ -991,9 +1022,9 @@ export class DrizzleScheduleStorage implements ScheduleStorage {
    * messages.agent_meta.turnCostUsd；绑定到已有会话时不把整条 session 的历史 cost 算进来。
    * 老数据没有 origin 标记，继续按 legacy schedule session 的总 cost 兜底。
    */
-  async listCostSummaries(): Promise<ScheduleCostSummary[]> {
+  async listCostSummaries(privateRuns: readonly ScheduleRun[] = []): Promise<ScheduleCostSummary[]> {
     const db = this.getDb();
-    const runCostRows = (await db.select().from(scheduleRuns)).map(scheduleRunToCamel);
+    const runCostRows = [...(await db.select().from(scheduleRuns)).map(scheduleRunToCamel), ...privateRuns];
 
     const bySchedule = new Map<string, ScheduleTurnCostState>();
     const linkedSessionIds = new Set<string>();

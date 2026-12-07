@@ -159,7 +159,7 @@ export interface SessionControlServiceDeps {
   replaceQueuedMessage(sessionId: string, clientId: string, next: AgentInputQueuedMessage, expected?: AgentInputQueuedMessage): boolean;
   updateQueuedMessageText?(sessionId: string, expected: AgentInputQueuedMessage, text: string,
     finalize: (updated: AgentInputQueuedMessage) => AgentInputQueuedMessage): boolean;
-  removeQueuedMessage(sessionId: string, clientId: string, expected?: AgentInputQueuedMessage): boolean;
+  removeQueuedMessage(sessionId: string, clientId: string, expected?: AgentInputQueuedMessage): boolean | Promise<boolean>;
   steerStoredQueuedMessage(sessionId: string, clientId: string): Promise<QueuedSteerOutcome>;
   moveQueuedMessage(sessionId: string, clientId: string, position: number): number | null | 'locked';
   createId(): string;

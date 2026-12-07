@@ -25,7 +25,7 @@ import { getDbClient } from '../localDb/client/current';
 import { and, desc, eq, isNull, inArray } from 'drizzle-orm';
 import { messages as messagesTable, sessions as sessionsTable } from '../localDb/schema';
 import { PluginEngineUnsupportedError } from '../maker-host/engineKind.js';
-import { getSessionProvider, setSessionProvider } from '../maker-host/session-provider-store.js';
+import { getSessionProvider, setSessionProviderAfterFence } from '../maker-host/session-provider-store.js';
 import {
   resolveLenientSessionRoute,
   resolveNewTaskDefaultModelRoute,
@@ -153,7 +153,7 @@ export function startLearnHost(deps: StartLearnHostDeps): LearnController {
       if (!routeModel) {
         throw new Error('learn session has no enabled chat model (all models disabled in settings)');
       }
-      if (route.providerId) setSessionProvider(opts.id, route.providerId);
+      if (route.providerId) await setSessionProviderAfterFence(opts.id, route.providerId);
       // 换了模型时 effort 用 reconcile 结果(继承档可能超出兜底模型支持集);未换则
       // 保持继承档。route.effort 缺席 = 条目无 effort 概念,不携带交给 agent 默认。
       const routeEffort =

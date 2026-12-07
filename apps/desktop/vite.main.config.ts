@@ -44,6 +44,7 @@ export default defineConfig(({ mode }) => {
           : [],
     },
     define: {
+      'process.env.XDT_PERSONAL_MIGRATION_HASH': JSON.stringify(process.env.XDT_PERSONAL_MIGRATION_HASH ?? ''),
       'import.meta.env.VITE_CINDY_AUTH_REGION': JSON.stringify(
         readViteEnv('VITE_CINDY_AUTH_REGION'),
       ),

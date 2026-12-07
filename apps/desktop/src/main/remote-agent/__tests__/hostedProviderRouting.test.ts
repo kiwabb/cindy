@@ -105,7 +105,7 @@ function setup(hooks: {
     bindOwnerProviderRoute: bindHostedSessionProvider,
     ownerModelAllowed: (sessionId, providerId, kind, model) => hasHostedSessionModelAccess(sessionId)
       && hostedProviderOffersModel(sessionId, providerId, kind, model),
-    bindGuestProviderRoute: async () => ({ routeToken: 'test-guest-route', modelIds: [MODEL], release() {} }),
+    bindGuestProviderRoute: async () => ({ routeToken: 'test-guest-route', modelIds: [MODEL], async release() {} }),
     startHosted: async (input) => {
       starts.push(input);
       shadowRoots.add(path.dirname(input.mirrorRoot));

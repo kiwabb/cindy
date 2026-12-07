@@ -30,7 +30,7 @@ function makeHost(extra: Partial<RemoteAgentHostDeps> = {}, onStarted = () => {}
     isControllerAuthorized: () => true,
     controllerTrust: c => isProviderSharePeer(c) ? 'guest' : 'owner',
     providerAccess: { resolve: async () => 'provider', isAllowed: () => true },
-    bindGuestProviderRoute: async () => ({ routeToken: 'test', modelIds: ['m'], release() {} }),
+    bindGuestProviderRoute: async () => ({ routeToken: 'test', modelIds: ['m'], async release() {} }),
     startHosted: async input => {
       const handle: AgentSessionHandle = {
         id: input.hostSessionId, agentKind: input.kind, model: input.options.model,

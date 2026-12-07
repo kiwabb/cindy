@@ -161,7 +161,7 @@ function setup(opts?: {
     replaceQueuedMessage: vi.fn((_sessionId: string, _clientId: string, _next: AgentInputQueuedMessage, _expected?: AgentInputQueuedMessage) => true),
     updateQueuedMessageText: vi.fn((_sessionId: string, _expected: AgentInputQueuedMessage, _text: string,
       _finalize: (updated: AgentInputQueuedMessage) => AgentInputQueuedMessage) => true),
-    removeQueuedMessage: vi.fn(() => true),
+    removeQueuedMessage: vi.fn<SessionControlServiceDeps['removeQueuedMessage']>(() => true),
     steerStoredQueuedMessage: vi.fn(async () => ({ kind: 'steered' as const })),
     moveQueuedMessage: vi.fn(() => 0),
     createId: vi.fn(() => 'steer-1'),
@@ -170,6 +170,29 @@ function setup(opts?: {
 }
 
 describe('session control domain service', () => {
+  it.each([true, false])('waits for queued cancellation and reports its actual result (removed=%s)', async removed => {
+    const { deps, service } = setup();
+    const entered = deferred<void>();
+    const release = deferred<boolean>();
+    deps.removeQueuedMessage.mockImplementationOnce(() => {
+      entered.resolve();
+      return release.promise;
+    });
+    if (!removed) {
+      deps.getQueueSnapshot.mockResolvedValueOnce({ pendingQueue: [item({ kind: 'session', senderSessionId: 'caller', displayText: 'before' })], consumingClientIds: [] })
+        .mockResolvedValueOnce({ pendingQueue: [], consumingClientIds: ['queued-1'] });
+    }
+    let settled = false;
+    const cancellation = service.cancelQueuedMessage({ callerSessionId: 'caller', targetSessionId: 'target', queuedMessageId: 'queued-1' })
+      .then(result => { settled = true; return result; });
+    await entered.promise;
+    expect(settled).toBe(false);
+    release.resolve(removed);
+    await expect(cancellation).resolves.toMatchObject(removed
+      ? { ok: true, queuedMessageId: 'queued-1' }
+      : { ok: false, errorCode: 'MESSAGE_CONSUMING' });
+  });
+
   // Unit / #11043: a queued retry/compact callback can outlive the action scope.
   // Existing revocation tests stayed inside admission.run; retain the actual grant.
   it('retains control admission authority after the action scope has ended', async () => {

@@ -17,8 +17,8 @@ export async function buildDbWorkerBundle(outDir: string): Promise<string> {
     root: process.cwd(),
     configFile: false,
     logLevel: 'silent',
-    // Same rewrite the Forge Vite plugin patch applies to every CommonJS target in a real build.
-    define: { 'import.meta.url': 'globalThis.process.getBuiltinModule("node:url").pathToFileURL(__filename).href' },
+    // An identifier works in both Vite 6's esbuild define and Vite 8's Rolldown.
+    define: { 'import.meta.url': '__cindy_import_meta_url__' },
     build: {
       copyPublicDir: false,
       emptyOutDir: true,
@@ -36,6 +36,7 @@ export async function buildDbWorkerBundle(outDir: string): Promise<string> {
         ],
         input: 'src/main/localDb/worker/dbWorker.ts',
         output: {
+          banner: 'const __cindy_import_meta_url__ = globalThis.process.getBuiltinModule("node:url").pathToFileURL(__filename).href;',
           assetFileNames: '[name].[ext]',
           chunkFileNames: '[name].js',
           entryFileNames: 'dbWorker.js',

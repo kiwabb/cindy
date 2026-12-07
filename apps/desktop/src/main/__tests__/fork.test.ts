@@ -1487,7 +1487,7 @@ describe('forkSessionAtMessage', () => {
       controllerTrust: () => 'guest', isControllerAuthorized: () => true,
       providerAccess: { resolve: async (_kind, _model, _provider, _controller, task) => authorizedTasks.has(task!) ? 'provider' : null,
         isAllowed: (_provider, _controller, _model, task) => authorizedTasks.has(task!) },
-      bindGuestProviderRoute: async () => ({ providerId: 'provider', routeToken: 'fixture', modelIds: ['claude-sonnet-4-6'], release() {} }),
+      bindGuestProviderRoute: async () => ({ providerId: 'provider', routeToken: 'fixture', modelIds: ['claude-sonnet-4-6'], async release() {} }),
       captureOwner: () => 'owner', isOwnerCurrent: () => true,
       runsRoot: path.join(fixtureRoot, name),
     });

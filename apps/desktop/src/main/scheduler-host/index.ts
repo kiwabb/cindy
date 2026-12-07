@@ -54,6 +54,8 @@ export interface SchedulerHostRuntime<Deps extends SchedulerHostStartDeps> {
   /** Wraps the runner, e.g. to skip a teammate project's automations on a computer it was handed away from. */
   wrapRunner?(runner: ScheduleRunner, storage: DrizzleScheduleStorage): ScheduleRunner;
   captureFireContext?: () => () => void;
+  capturePublicationTransition?: () => ((scheduleId: string) => { drain(): Promise<void>; release(): void }) | undefined;
+  captureCompanionScheduleId?: () => (() => string) | undefined;
   /** Existing teammate projects sync directly; deleted ones cannot be recreated by late writes. */
   getTeammateProjectState?(workingDir: string): Promise<TeammateProjectState | null>;
   beforeReset(): Promise<void>;
@@ -136,6 +138,8 @@ export function createSchedulerHost<Deps extends SchedulerHostStartDeps>(runtime
       storage,
       runner,
       captureFireContext: runtime.captureFireContext,
+      beginPublicationTransition: runtime.capturePublicationTransition?.(),
+      generateCompanionScheduleId: runtime.captureCompanionScheduleId?.(),
       logger: deps.logger,
       passive,
       instanceId: `${process.pid}:${randomUUID()}`,

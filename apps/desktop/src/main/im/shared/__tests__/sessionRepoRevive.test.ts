@@ -115,7 +115,8 @@ vi.mock('../../../localDb/ipc/piSubagentDeletion', () => ({
   retireDeletedPiSubagentState: mocks.retireDeletedPiSubagentState,
 }));
 vi.mock('../../../maker-host/session-provider-store', () => ({
-  setSessionProvider: vi.fn(),
+  setSessionProviderAfterFence: vi.fn(),
+  fenceSessionRouteChange: vi.fn(async () => {}),
 }));
 vi.mock('../../defaultSessionSettings', () => ({
   getImDefaultEffortFor: vi.fn(() => 'high'),

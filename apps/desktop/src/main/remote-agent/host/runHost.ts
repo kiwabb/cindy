@@ -205,7 +205,7 @@ export interface GuestProviderRouteBinding {
   routeToken: string;
   modelIds: string[];
   allowsModel?(model: string): Promise<boolean>;
-  release(): void;
+  release(): Promise<void>;
 }
 
 /** 同账号托管任务的来源登记；仅当前运行能更新或撤销它。 */
@@ -1735,7 +1735,7 @@ export function createRemoteAgentHost(deps: RemoteAgentHostDeps) {
         }
         run.guestRoute = binding;
         if (run.closing) {
-          binding.release();
+          await binding.release();
           return;
         }
         guestProvider = { providerId: run.providerId, modelIds: [...binding.modelIds], routeToken: binding.routeToken };
@@ -1878,7 +1878,7 @@ export function createRemoteAgentHost(deps: RemoteAgentHostDeps) {
     });
     run.groupLoad?.release();
     run.groupLoad = undefined;
-    run.guestRoute?.release();
+    await run.guestRoute?.release();
     run.guestRoute = undefined;
     run.ownerRoute?.release();
     run.ownerRoute = undefined;
@@ -2748,7 +2748,7 @@ export function createRemoteAgentHost(deps: RemoteAgentHostDeps) {
     }
     run.groupLoad?.release();
     // Agent 已关：撤销受邀者的出站登记，之后这条任务的请求一律被本机 proxy 拒绝。
-    run.guestRoute?.release();
+    await run.guestRoute?.release();
     run.guestRoute = undefined;
     run.ownerRoute?.release();
     run.ownerRoute = undefined;

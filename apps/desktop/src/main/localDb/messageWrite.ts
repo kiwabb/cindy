@@ -1,7 +1,7 @@
 import { COMPANION_MEDIA_CLIENT_PREFIX } from '../../shared/companionMediaReceipt.js';
 import { createId } from '@paralleldrive/cuid2';
 import { and, eq } from 'drizzle-orm';
-import type { CompanionPhotoPublication } from './client/tx/types.js';
+import type { CompanionPhotoPublication, UserActivitySnapshot } from './client/tx/types.js';
 import type { ScenePublicationWindow } from '../companion-life-context/publicationWindow.js';
 import { isDbTransportOutcomeUnknown } from './client/DbTransport.js';
 import type { DbClient } from './client/DbClient.js';
@@ -22,6 +22,11 @@ export interface MessageWriteBody {
 export interface MessageWriteOptions {
   expectedClearBoundaryMs?: number | null;
   beforePublish?: () => Promise<void>;
+  /** Host-only final admission for staged publications. */
+  finalAdmission?: true;
+  userActivitySnapshot?: UserActivitySnapshot;
+  /** Exclusive publication deadline, checked in the insert transaction. */
+  publicationDeadline?: number;
   companionMedia?: CompanionPhotoPublication;
   sceneWindow?: ScenePublicationWindow;
   requireNoUserMessage?: boolean;
@@ -38,9 +43,15 @@ export async function writeMessageRow(
 ): Promise<{ row: MessageRow; created: boolean }> {
   const db = dbClient.drizzle;
   // Host media jobs stage and seal only TEMP state. Readers see them after final admission.
-  const finalAdmission = body.clientId.startsWith(COMPANION_MEDIA_CLIENT_PREFIX) || opts?.companionMedia !== undefined;
+  const finalAdmission = opts?.finalAdmission === true ||
+    body.clientId.startsWith(COMPANION_MEDIA_CLIENT_PREFIX) || opts?.companionMedia !== undefined;
   if (finalAdmission && !opts?.beforePublish) throw new Error('Final admission requires guarded publication');
+  if (opts?.userActivitySnapshot && !finalAdmission) throw new Error('User activity snapshot requires final admission');
   if (opts?.sceneWindow && !finalAdmission) throw new Error('Scene window requires final admission');
+  if (opts?.publicationDeadline !== undefined && (!finalAdmission ||
+      !Number.isSafeInteger(opts.publicationDeadline) || opts.publicationDeadline < 0)) {
+    throw new Error('Invalid publication deadline');
+  }
   const guarded =
     opts !== undefined && Object.prototype.hasOwnProperty.call(opts, 'expectedClearBoundaryMs');
   const expected = guarded ? opts?.expectedClearBoundaryMs : undefined;
@@ -88,6 +99,8 @@ export async function writeMessageRow(
     guarded,
     expectedClearBoundaryMs: guarded ? (expected ?? null) : undefined,
     ...(finalAdmission ? { finalAdmission: true } : {}),
+    ...(opts?.userActivitySnapshot ? { userActivitySnapshot: opts.userActivitySnapshot } : {}),
+    ...(opts?.publicationDeadline !== undefined ? { publicationDeadline: opts.publicationDeadline } : {}),
     ...(opts?.companionMedia ? { companionMedia: opts.companionMedia } : {}),
     ...(opts?.sceneWindow ? { sceneWindow: opts.sceneWindow } : {}),
     ...(opts?.requireNoUserMessage ? { requireNoUserMessage: true } : {}),

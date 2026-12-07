@@ -7,6 +7,8 @@ import path from 'node:path';
 
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { PluginUsageTransaction, PluginUsageHandle } from '../../../../shared/pluginUsage';
+import { setCindyPersonalRuntime } from '../../../cindy-make/versionRuntimeIdentity.js';
+import { createInprocDbClient, createInprocDbClientAfterReady } from '../DbClient.js';
 
 vi.mock('electron', () => ({
   app: {
@@ -92,6 +94,15 @@ describe('DbClient in-proc fallback', () => {
     const userDataDir = process.env.XDT_INPROC_TEST_USER_DATA;
     delete process.env.XDT_INPROC_TEST_USER_DATA;
     if (userDataDir) fs.rmSync(userDataDir, { recursive: true, force: true });
+  });
+  it('rejects the in-process fallback for an unverified personal owner', async () => {
+    setCindyPersonalRuntime(true);
+    try {
+      expect(() => createInprocDbClientAfterReady()).toThrow('requires a verified worker');
+      await expect(createInprocDbClient()).rejects.toMatchObject({ code: 'PERSONAL_SHARED_REQUIRES_WORKER' });
+    } finally {
+      setCindyPersonalRuntime(false);
+    }
   });
 
   it('routes query/queryOne/exec/tx through the legacy localDb handle', async () => {

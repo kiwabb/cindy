@@ -34,12 +34,18 @@ export interface FactAnalysisPort {
 export interface FactMemoryDeps {
   scope: FactScope;
   selectedRoute: FactRoute;
+  /** Host-verified, owner-scoped selection revision, if durable selection is supported. */
+  selectionGeneration?: string;
   port: FactAnalysisPort;
   journal: FactJournal;
   assertCurrentScope(scope: FactScope): void;
   onCommitted?(): void;
+  /** Host reports asynchronous extraction failures without failing the visible turn. */
+  reportFailure?(): void;
   list(): Promise<MemoryRecord[]>;
   apply(revision: number, mutations: FactMutation[]): Promise<void>;
+  /** Host-owned owner/bot critical section; model requests never run inside it. */
+  withAccess?<T>(work: () => Promise<T>): Promise<T>;
 }
 interface Payload { source: FactSource; revision: number; route: FactRoute; assistantReply?: string }
 const sourceId = (scope: FactScope, s: FactSource) => hash([scope.ownerId, scope.botId, s.sessionId, s.logicalTurnId, s.userMessageId]);
@@ -112,46 +118,69 @@ export class FactMemoryQueue {
     if (this.deps.journal.scope() !== JSON.stringify([this.scope.ownerId, this.scope.botId])) throw new MemoryError('not-ready', 'Fact memory scope mismatch');
     if (routeKey(this.route) !== routeKey(this.deps.port.route)) throw new MemoryError('not-ready', 'Fact analysis route changed');
   }
-  prepare(source: FactSource): FactTurnToken {
-    this.assertReady();
-    if (source.origin !== 'user' || !source.sessionId || !source.logicalTurnId || !source.userMessageId || !Number.isSafeInteger(source.generation) || source.generation < 1 || !source.userText.trim() || Buffer.byteLength(source.userText) > 32_768) throw new Error('Invalid fact source');
-    const token = Object.freeze({ generation: source.generation });
-    this.tokens.set(token, { source: { ...source }, route: this.route, revision: this.deps.journal.sourceRevision(sourceId(this.scope, source), sourceHash(source)) });
-    return token;
+  async prepare(source: FactSource): Promise<FactTurnToken> {
+    return this.withAccess(async () => {
+      this.assertReady();
+      if (source.origin !== 'user' || !source.sessionId || !source.logicalTurnId || !source.userMessageId || !Number.isSafeInteger(source.generation) || source.generation < 1 || !source.userText.trim() || Buffer.byteLength(source.userText) > 32_768) throw new Error('Invalid fact source');
+      const token = Object.freeze({ generation: source.generation });
+      this.tokens.set(token, { source: { ...source }, route: this.route, revision: this.deps.journal.sourceRevision(sourceId(this.scope, source), sourceHash(source)) });
+      return token;
+    });
+  }
+  private withAccess<T>(work: () => Promise<T>): Promise<T> {
+    return this.deps.withAccess ? this.deps.withAccess(work) : work();
   }
   /** Host must call only at the final product-turn outcome, not each SDK done. */
-  finish(token: FactTurnToken, outcome: 'completed' | 'failed' | 'cancelled', generation: number, assistantReply?: string): void {
-    this.assertReady();
-    const payload = this.tokens.get(token);
-    if (!payload || token.generation !== generation) throw new Error('Unknown or stale fact turn');
-    this.tokens.delete(token);
-    if (outcome !== 'completed' || payload.revision !== this.deps.journal.revision()) return;
-    const s = payload.source;
-    const id = sourceId(this.scope, s);
-    // Generation is an attempt identifier, not the completed logical source identity.
-    this.deps.journal.enqueue(id, sourceHash(s), { ...payload, assistantReply: assistantReply?.slice(0, 4096) });
+  async finish(token: FactTurnToken, outcome: 'completed' | 'failed' | 'cancelled', generation: number, assistantReply?: string): Promise<void> {
+    await this.withAccess(async () => {
+      this.assertReady();
+      const payload = this.tokens.get(token);
+      if (!payload || token.generation !== generation) throw new Error('Unknown or stale fact turn');
+      this.tokens.delete(token);
+      if (outcome !== 'completed' || payload.revision !== this.deps.journal.revision()) return;
+      const s = payload.source;
+      const id = sourceId(this.scope, s);
+      this.deps.journal.enqueue(id, sourceHash(s), { ...payload, assistantReply: assistantReply?.slice(0, 4096) });
+    });
   }
   /** Asynchronous single drain; a persisted pending job can be resumed without scanning history. */
   drain(): Promise<void> {
-    if (!this.running) this.running = this.run().finally(() => { this.running = undefined; });
+    if (this.running) return this.running.then(() => this.drain());
+    this.running = this.run().finally(() => { this.running = undefined; });
     return this.running;
   }
   private async run(): Promise<void> {
-    this.assertReady();
-    for (let job = this.deps.journal.next(); job; job = this.deps.journal.next()) {
-      this.assertReady();
-      const payload = JSON.parse(job.payload) as Payload;
-      if (payload.revision !== this.deps.journal.revision() || routeKey(payload.route) !== routeKey(this.route)) {
-        this.deps.journal.state(job.id, 'conflict', 'memory-changed'); continue;
-      }
-      try {
-        const records = await this.deps.list();
+    for (;;) {
+      const item = await this.withAccess(async () => {
         this.assertReady();
-        if (payload.revision !== this.deps.journal.revision()) throw new MemoryError('version-conflict', 'Memory changed');
-        this.deps.journal.transition(job.id, 'preparing', 'analyzing');
+        const job = this.deps.journal.next();
+        if (!job) return null;
+        const payload = JSON.parse(job.payload) as Payload;
+        if (payload.revision !== this.deps.journal.revision() || routeKey(payload.route) !== routeKey(this.route)) {
+          this.deps.journal.state(job.id, 'conflict', 'memory-changed');
+          return { retry: true as const };
+        }
+        try {
+          const records = await this.deps.list();
+          this.assertReady();
+          if (payload.revision !== this.deps.journal.revision()) {
+            this.deps.journal.state(job.id, 'conflict', 'memory-changed');
+            return { retry: true as const };
+          }
+          this.deps.journal.transition(job.id, 'preparing', 'analyzing');
+          return { retry: false as const, job, payload, records };
+        } catch (error) {
+          this.deps.assertCurrentScope(this.scope);
+          this.deps.journal.state(job.id, error instanceof MemoryError && error.code === 'version-conflict' ? 'conflict' : 'review', 'not-applied-or-partial');
+          return this.abort.signal.aborted ? null : { retry: true as const };
+        }
+      });
+      if (!item) return;
+      if (item.retry) continue;
+      const { job, payload, records } = item;
+      try {
         const result = await this.deps.port.analyze({ route: this.route, userText: payload.source.userText,
           assistantReply: payload.assistantReply, facts: records.filter(r => r.frontmatter.type === 'user'), signal: this.abort.signal });
-        this.assertReady();
         if (routeKey(result.route) !== routeKey(this.route)) throw new Error('Unexpected fact analysis route');
         const changes = changesOf(result.changes, payload.source, records);
         const mutations: FactMutation[] = [];
@@ -164,21 +193,31 @@ export class FactMemoryQueue {
           mutations.push({ write: { type: 'user', name, title: change.title, description: change.description,
             body: `${change.body}\n\nSource: ${provenance}`, mode: change.action === 'ADD' ? 'create' : 'update' } });
         }
-        this.deps.journal.transition(job.id, 'analyzing', 'applying');
-        await this.deps.apply(payload.revision, mutations);
-        this.assertReady();
-        this.deps.journal.state(job.id, 'done');
-        if (mutations.length) this.deps.onCommitted?.();
+        await this.withAccess(async () => {
+          this.assertReady();
+          if (payload.revision !== this.deps.journal.revision()) throw new MemoryError('version-conflict', 'Memory changed');
+          this.deps.journal.transition(job.id, 'analyzing', 'applying');
+          await this.deps.apply(payload.revision, mutations);
+          this.assertReady();
+          this.deps.journal.state(job.id, 'done');
+          if (mutations.length) this.deps.onCommitted?.();
+        });
       } catch (error) {
-        this.deps.assertCurrentScope(this.scope);
-        // No response/error text is retained: it may contain user content or credentials.
-        this.deps.journal.state(job.id, error instanceof MemoryError && error.code === 'version-conflict' ? 'conflict' : 'review', 'not-applied-or-partial');
+        await this.withAccess(async () => {
+          this.deps.assertCurrentScope(this.scope);
+          this.deps.journal.state(job.id, error instanceof MemoryError && error.code === 'version-conflict' ? 'conflict' : 'review', 'not-applied-or-partial');
+        });
+        if (this.abort.signal.aborted) return;
       }
     }
   }
   /** Existing UI can use this boundary before user correction/deletion; in-flight results lose CAS. */
-  invalidatePending(): void { this.assertReady(); this.deps.journal.bump(); this.deps.journal.cancelPending(); }
-  inspect() { this.assertReady(); return this.deps.journal.inspect(); }
+  async invalidatePending(): Promise<void> {
+    await this.withAccess(async () => { this.assertReady(); this.deps.journal.bump(); this.deps.journal.cancelPending(); });
+  }
+  inspect() {
+    return this.withAccess(async () => { this.assertReady(); return this.deps.journal.inspect(); });
+  }
   get isDisposed(): boolean { return this.abort.signal.aborted; }
   dispose(): void { this.abort.abort(); }
 }

@@ -20,7 +20,10 @@ export function createCompanionMemoryPreview(deps: {
   botForSession(sessionId: string): Promise<string | null>;
   activate(selection: CompanionMemorySelection): Promise<void>;
   ensure(sessionId: string): Promise<void>;
-  deactivate(sessionId: string): void;
+  deactivate(sessionId: string): void | Promise<void>;
+  withSelectionGate<T>(botId: string, work: () => Promise<T>): Promise<T>;
+  revokeLegacy?(botId: string, selection: CompanionMemorySelection, revision: string, reason: 'route' | 'selection'): Promise<void>;
+  generationFenced?(): boolean;
   revokeProtected?(botId: string): Promise<void>;
   reportFailure?(sessionId: string, error: unknown): void;
 }) {
@@ -68,9 +71,9 @@ export function createCompanionMemoryPreview(deps: {
       throw error;
     }
   }
-  function stop(sessionId: string) {
+  async function stop(sessionId: string): Promise<void> {
+    await deps.deactivate(sessionId);
     active.delete(sessionId);
-    deps.deactivate(sessionId);
   }
   function matchesSelection(saved: CompanionMemorySelection | undefined, target: CompanionMemorySelection | undefined) {
     if (!saved || !target || saved.ownerId !== target.ownerId || saved.botId !== target.botId || saved.companionState) return false;
@@ -101,6 +104,21 @@ export function createCompanionMemoryPreview(deps: {
       reason: !target ? 'route-unavailable' : !matches ? 'route-changed' : null,
     };
   }
+
+  /** Revoke the current binding without changing the user's persisted opt-in or chosen route. */
+  async function revokeRoute(selection: CompanionMemorySelection): Promise<void> {
+    const captured = context(selection.botId);
+    await deps.withSelectionGate(selection.botId, async () => {
+      captured.owner.assertCurrent();
+      const config = read(captured.file);
+      if (!config.enabled || config.revision !== selection.authorizationGeneration ||
+          config.selection?.sessionId !== selection.sessionId || !matchesSelection(config.selection, selection))
+        throw Error('MEMORY_PREVIEW_CHANGED');
+      await deps.revokeLegacy?.(selection.botId, config.selection, config.revision, 'route');
+      await deps.revokeProtected?.(selection.botId);
+      captured.owner.assertCurrent();
+    });
+  }
   async function set(
     botId: string,
     enabled: boolean,
@@ -112,7 +130,7 @@ export function createCompanionMemoryPreview(deps: {
     const previous = serial.get(captured.file) ?? Promise.resolve();
     const work = previous
       .catch(() => {})
-      .then(async () => {
+      .then(() => deps.withSelectionGate(botId, async () => {
         captured.owner.assertCurrent();
         const old = read(captured.file);
         if (old.revision !== expectedRevision) throw Error('MEMORY_PREVIEW_CHANGED');
@@ -127,7 +145,12 @@ export function createCompanionMemoryPreview(deps: {
             selection.companionState)
         )
           throw Error('MEMORY_PREVIEW_SCOPE_CHANGED');
-        if (!enabled) { await deps.revokeProtected?.(botId); captured.owner.assertCurrent(); }
+        if (old.selection) await stop(old.selection.sessionId);
+        if (selection && selection.sessionId !== old.selection?.sessionId) await stop(selection.sessionId);
+        for (const [id, binding] of active) if (binding.botId === botId) await stop(id);
+        if (old.enabled && saved) await deps.revokeLegacy?.(botId, saved, old.revision, 'selection');
+        captured.owner.assertCurrent();
+        if (!enabled || (old.enabled && deps.generationFenced?.())) { await deps.revokeProtected?.(botId); captured.owner.assertCurrent(); }
         // Flush the preference before changing the live binding. No model call on toggle.
         atomicWriteFileSync(
           captured.file,
@@ -138,11 +161,8 @@ export function createCompanionMemoryPreview(deps: {
             ...(selection ? { selection } : {}),
           }),
         );
-        if (old.selection) stop(old.selection.sessionId);
-        if (selection && selection.sessionId !== old.selection?.sessionId) stop(selection.sessionId);
-        for (const [id, binding] of active) if (binding.botId === botId) stop(id);
         return status(botId);
-      });
+      }));
     serial.set(captured.file, work);
     try {
       return await work;
@@ -159,7 +179,7 @@ export function createCompanionMemoryPreview(deps: {
     const botId = await deps.botForSession(sessionId);
     assertEpoch();
     if (!botId) {
-      if (active.has(sessionId)) stop(sessionId);
+      if (active.has(sessionId)) await stop(sessionId);
       return;
     }
     // A disabled optional feature must not require a materialized/canonical bot directory.
@@ -169,14 +189,13 @@ export function createCompanionMemoryPreview(deps: {
       const file = path.join(owner.root, 'bots', botId, 'companion-memory-preview.json');
       const config = read(file);
       if (!config.enabled) {
-        if (active.has(sessionId)) stop(sessionId);
+        if (active.has(sessionId)) await stop(sessionId);
         return;
       }
       context(botId);
       const assertConfig = () => {
         assertEpoch();
         if (read(file).revision !== config.revision || !read(file).enabled) {
-          stop(sessionId);
           throw Error('MEMORY_PREVIEW_CHANGED');
         }
       };
@@ -185,27 +204,33 @@ export function createCompanionMemoryPreview(deps: {
       catch {
         assertConfig();
         // Preserve the explicit selection, but detach recall/extraction while its source is unavailable.
-        stop(sessionId);
+        await stop(sessionId);
         return;
       }
       assertConfig();
+      if (deps.generationFenced?.() && target.sessionId === sessionId && config.selection?.sessionId !== sessionId &&
+          matchesSelection(config.selection, target)) {
+        await set(botId, true, config.revision);
+        assertEpoch();
+        return ensureCurrent(sessionId, capturedEpoch);
+      }
       if (
         target.sessionId !== sessionId ||
         target.ownerId !== owner.id ||
         !matchesSelection(config.selection, target)
       ) {
-        stop(sessionId);
+        await stop(sessionId);
         return;
       }
       const key = `${owner.root}:${config.revision}`;
-      for (const [id, binding] of active) if (id !== sessionId && binding.botId === botId) stop(id);
+      for (const [id, binding] of active) if (id !== sessionId && binding.botId === botId) await stop(id);
       if (active.get(sessionId)?.key !== key) {
-        stop(sessionId);
-        await deps.activate(target);
+        await stop(sessionId);
+        await deps.activate({ ...target, authorizationGeneration: config.revision });
         try {
           assertConfig();
         } catch (error) {
-          stop(sessionId);
+          await stop(sessionId);
           throw error;
         }
         active.set(sessionId, { botId, key });
@@ -213,7 +238,7 @@ export function createCompanionMemoryPreview(deps: {
       await deps.ensure(sessionId);
       assertConfig();
     } catch (error) {
-      stop(sessionId);
+      await stop(sessionId);
       // Memory failures detach recall/extraction; never relax the account/disposal fence.
       assertEpoch();
       deps.reportFailure?.(sessionId, error);
@@ -235,9 +260,10 @@ export function createCompanionMemoryPreview(deps: {
     status,
     set,
     ensure,
+    revokeRoute,
     dispose() {
       epoch++;
-      for (const id of [...active.keys()]) stop(id);
+      for (const id of [...active.keys()]) void stop(id).catch(error => deps.reportFailure?.(id, error));
     },
   };
 }

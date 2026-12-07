@@ -1107,6 +1107,33 @@ describe('DrizzleScheduleStorage (in-memory)', () => {
     }
   });
 
+  it('keeps ordinary 0155 schedules usable through the database worker', async () => {
+    const client = await createDbClient({ useInlineWorker: true });
+    setCurrentDbClient(client, 'legacy-test-owner');
+    const due = 1_700_000_060_000;
+    try {
+      for (const statement of SCHEDULER_DDL) {
+        await client.exec(statement.replace(',\n      companion_follow_up_at INTEGER', ''));
+      }
+      const storage = new DrizzleScheduleStorage(() => client.drizzle as SchedulerDrizzleDb, () => true);
+      await storage.insert(baseSchedule({ id: 'legacy', nextFireAt: due }));
+      expect((await storage.listActive()).map(schedule => schedule.id)).toEqual(['legacy']);
+      await client.exec('UPDATE schedules SET name = ? WHERE id = ?', ['original edit', 'legacy']);
+      expect((await storage.get('legacy'))?.name).toBe('original edit');
+      expect((await storage.update('legacy', { prompt: 'updated' }))?.prompt).toBe('updated');
+      expect(await storage.claimDueFire('legacy', due + 1)).toBeNull();
+      expect((await storage.claimDueFire('legacy', due))?.nextFireAt).toBeUndefined();
+      expect(await storage.claimDueFire('legacy', due)).toBeNull();
+      await expect(storage.insert(baseSchedule({ id: 'private', companionFollowUpAt: due })))
+        .rejects.toThrow('Personal follow-up requires private storage');
+      await storage.delete('legacy');
+      expect(await storage.list()).toEqual([]);
+    } finally {
+      clearCurrentDbClient(client);
+      await client.dispose();
+    }
+  });
+
   it('markRunningAsInterrupted: 只回收心跳过期的 running 行,排除名单与新鲜心跳都不动', async () => {
     const harness = createStorageHarness();
     const now = 1_700_000_300_000;

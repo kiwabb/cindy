@@ -306,6 +306,23 @@ type ProjectionRepairTeardown = (reason: string) => void | Promise<void>;
 let accountSwitchTeardown: AccountSwitchTeardown | null = null;
 let authSessionTeardown: AuthSessionTeardown | null = null;
 let projectionRepairTeardown: ProjectionRepairTeardown | null = null;
+let memoryBoundary: { drain(): Promise<void>; hasInFlight(): boolean } | null = null;
+
+/** Installed by the desktop host before owner-bound memory can be used. */
+export function setMemoryBoundaryHooks(hooks: { drain(): Promise<void>; hasInFlight(): boolean } | null): void {
+  memoryBoundary = hooks;
+}
+
+async function withVolatileMemoryBoundary<T>(work: () => T | Promise<T>): Promise<T> {
+  if (!memoryBoundary) throw new Error('MEMORY_OWNER_FENCE_UNAVAILABLE');
+  const release = beginAppSessionBoundary();
+  try {
+    await memoryBoundary.drain();
+    return await work();
+  } finally {
+    release();
+  }
+}
 
 const stableOwnerPostCommitCoordinator = new StableOwnerPostCommitCoordinator({
   snapshot: () => {
@@ -500,6 +517,11 @@ function hostNotStartedInClientMode(): boolean {
 
 export function receiveHostAuthState(state: AuthState): void {
   if (!authRefreshOverride) throw new Error('Host auth state requires explicit client mode');
+  const nextOwner = state.isAuthenticated && state.user?.id ? state.user.id : null;
+  const nextMode = nextOwner ? 'cloud' : 'signed-out';
+  const current = getActiveAppSession();
+  if ((current.dataOwnerId !== nextOwner || current.mode !== nextMode) &&
+      (!memoryBoundary || memoryBoundary.hasInFlight())) throw new Error('MEMORY_OWNER_FENCE_UNAVAILABLE');
   // The Host owns durable credentials and owner selection. This client only
   // commits its in-memory owner so local readers never fall back to a stale
   // account (and a remote logout clears that owner before notifying windows).
@@ -2375,7 +2397,10 @@ async function withCloudOwnerCommit<T>(opts: {
   commit: () => T | Promise<T>;
 }): Promise<T> {
   if (isPassiveSharedUserDataInstance()) {
-    return withGhostSkillProjectionReadOnlyOwner(opts.nextOwnerId, opts.commit);
+    const current = getActiveAppSession();
+    const commit = () => withGhostSkillProjectionReadOnlyOwner(opts.nextOwnerId, opts.commit);
+    return current.mode === 'cloud' && current.dataOwnerId === opts.nextOwnerId
+      ? commit() : withVolatileMemoryBoundary(commit);
   }
   let releaseBoundary: (() => void) | null = null;
   let heldOwnerChangeShell = false;
@@ -2492,33 +2517,35 @@ async function withAccountFreeOwnerCommit(opts: {
   // return would NOT advance the owner generation — stale async work that
   // captured the pre-repair scope key would then pass the post-release guard.
   let forceBumpGeneration = false;
+  let ownerFenceConfirmed = false;
   const notify = opts.notify ?? true;
   const previousOwnerId = getActiveAppSession().dataOwnerId;
   if (isPassiveSharedUserDataInstance()) {
-    if (opts.validateBeforeCommit && !opts.validateBeforeCommit()) {
-      throw new AuthApiError(
-        'AUTH_FLOW_SUPERSEDED',
-        409,
-        'Account-free owner transition was superseded before commit',
-      );
-    }
-    if (!authCleared) {
-      clearAuth({
-        notify: false,
-        nextMode: opts.nextMode,
-        preservePersistedRefreshToken: true,
-        credentialStoreUnavailable: opts.credentialStoreUnavailable,
-        deferSessionCommit: true,
-        coldStartTimeoutRecovery: opts.coldStartTimeoutRecovery,
-      });
-      authCleared = true;
-    }
-    commitVolatileAppSession(opts.nextMode);
-    if (notify) {
-      notifyRenderer();
-      notifyAuthListeners();
-    }
-    return;
+    return withVolatileMemoryBoundary(async () => {
+      if (opts.validateBeforeCommit && !opts.validateBeforeCommit()) {
+        throw new AuthApiError(
+          'AUTH_FLOW_SUPERSEDED',
+          409,
+          'Account-free owner transition was superseded before commit',
+        );
+      }
+      if (!authCleared) {
+        clearAuth({
+          notify: false,
+          nextMode: opts.nextMode,
+          preservePersistedRefreshToken: true,
+          credentialStoreUnavailable: opts.credentialStoreUnavailable,
+          deferSessionCommit: true,
+          coldStartTimeoutRecovery: opts.coldStartTimeoutRecovery,
+        });
+        authCleared = true;
+      }
+      commitVolatileAppSession(opts.nextMode);
+      if (notify) {
+        notifyRenderer();
+        notifyAuthListeners();
+      }
+    });
   }
   try {
     await withGhostSkillProjectionOwnerCommit({
@@ -2541,6 +2568,7 @@ async function withAccountFreeOwnerCommit(opts: {
           forceBumpGeneration = true;
           await projectionRepairTeardown(opts.reason);
         }
+        ownerFenceConfirmed = true;
       },
       prepareCommit: async () => {
         if (opts.validateBeforeCommit && !opts.validateBeforeCommit()) {
@@ -2573,9 +2601,8 @@ async function withAccountFreeOwnerCommit(opts: {
       },
     });
   } catch (error) {
-    // A terminal auth path must not leave an in-memory cloud owner active. The
-    // durable state is intentionally left missing/pending so future cloud
-    // publication remains fail-closed until another full transition succeeds.
+    // Clearing credentials does not authorize changing owners while old work
+    // can still commit; the fallback below is conditional on teardown completion.
     if (opts.clearOnFailure && (opts.shouldClearOnFailure?.() ?? true)) {
       if (!authCleared) {
         clearAuth({
@@ -2588,12 +2615,12 @@ async function withAccountFreeOwnerCommit(opts: {
         });
         authCleared = true;
       }
-      // The durable app-session write may be the operation that failed. Keep
-      // the process account-free without retrying that write on this path.
-      try {
-        commitVolatileAppSession('signed-out');
-      } catch (sessionError) {
-        log.error('failed to commit volatile signed-out fallback', sessionError);
+      if (ownerFenceConfirmed) {
+        try {
+          commitVolatileAppSession('signed-out');
+        } catch (sessionError) {
+          log.error('failed to commit volatile signed-out fallback', sessionError);
+        }
       }
     }
     throw error;

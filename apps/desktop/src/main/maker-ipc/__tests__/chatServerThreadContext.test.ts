@@ -176,7 +176,7 @@ describe('Chat Server Thread context reaches the Agent input', () => {
     } as unknown as BotGroupChatServiceDeps;
     service = withChatServer({ listGroups: vi.fn(async () => ({ ok: true, groups: [] })), settleLaneTurn: vi.fn(async () => false), dispose: vi.fn() } as unknown as BotGroupChatService, deps);
   });
-  afterEach(() => { service.dispose(); vi.useRealTimers(); vi.unstubAllEnvs(); vi.clearAllMocks(); });
+  afterEach(async () => { await service.dispose(); vi.useRealTimers(); vi.unstubAllEnvs(); vi.clearAllMocks(); });
 
   const inputs = (local?: string) => vi.mocked(deps.dispatch).mock.calls.map(call => call[0])
     .filter(input => !local || input.targetSessionId === `lane-${local}`);
@@ -731,7 +731,7 @@ describe('Chat Server Thread context reaches the Agent input', () => {
     await vi.advanceTimersByTimeAsync(2000);
     expect(inputs('nova')[0].attachments).toHaveLength(10);
     await settle('nova', '在。');
-    service.dispose();
+    await service.dispose();
     service = withChatServer({ listGroups: vi.fn(async () => ({ ok: true, groups: [] })), settleLaneTurn: vi.fn(async () => false), dispose: vi.fn() } as unknown as BotGroupChatService, deps);
     const second = post('@Nova 回复 1', { mentions: [bots[0].id] });
     trigger(second);

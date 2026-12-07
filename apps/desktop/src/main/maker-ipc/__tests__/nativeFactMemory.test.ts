@@ -25,9 +25,9 @@ describe('native fact binding, fixture queue', () => {
     expect(queue.finish).not.toHaveBeenCalled();
     finishNativeFactMemoryTurn(session, 1, 'completed', 'fixture assistant reply');
     finishNativeFactMemoryTurn(session, 1, 'completed', 'duplicate callback');
+    await vi.waitFor(() => expect(queue.drain).toHaveBeenCalledTimes(1));
     expect(queue.finish).toHaveBeenCalledTimes(1);
     expect(queue.finish).toHaveBeenCalledWith({ generation: 1 }, 'completed', 1, 'fixture assistant reply');
-    expect(queue.drain).toHaveBeenCalledTimes(1);
     dispose(); expect(queue.dispose).toHaveBeenCalledOnce();
   });
   // Pi command acknowledgements can carry visible text but are not model replies.
@@ -39,7 +39,7 @@ describe('native fact binding, fixture queue', () => {
         return { accepted: true };
       });
       settleNativeFactReply(session, 1, 'fixture Pi acknowledgement', kind);
-      expect(queue.finish).toHaveBeenCalledWith({ generation: 1 }, 'failed', 1, 'fixture Pi acknowledgement');
+      await vi.waitFor(() => expect(queue.finish).toHaveBeenCalledWith({ generation: 1 }, 'failed', 1, 'fixture Pi acknowledgement'));
       expect(queue.drain).not.toHaveBeenCalled();
     } finally {
       dispose();
@@ -48,14 +48,14 @@ describe('native fact binding, fixture queue', () => {
   it('discards undispatched and failed turns without draining analysis', async () => {
     const { session, queue, dispose } = setup();
     await withNativeFactMemoryTurn(session, source, async reserved => { reserved?.(1); return { accepted: false, reason: 'cancelled-before-dispatch' }; });
-    expect(queue.finish).toHaveBeenCalledWith({ generation: 1 }, 'failed', 1, undefined);
+    await vi.waitFor(() => expect(queue.finish).toHaveBeenCalledWith({ generation: 1 }, 'failed', 1, undefined));
     expect(queue.drain).not.toHaveBeenCalled(); dispose();
   });
   it('does not turn fact preparation failure into a broken native send', async () => {
     const { session, queue, dispose, errors } = setup();
     queue.prepare.mockImplementation(() => { throw new Error('fixture scope change'); });
     const result = await withNativeFactMemoryTurn(session, source, async reserved => { reserved?.(1); return { accepted: true }; });
-    expect(result.accepted).toBe(true); expect(errors).toHaveBeenCalledOnce();
+    expect(result.accepted).toBe(true); await vi.waitFor(() => expect(errors).toHaveBeenCalledOnce());
     finishNativeFactMemoryTurn(session, 1, 'completed');
     expect(queue.drain).not.toHaveBeenCalled(); dispose();
   });
@@ -64,5 +64,39 @@ describe('native fact binding, fixture queue', () => {
     await withNativeFactMemoryTurn(session, undefined, async reserved => { expect(reserved).toBeUndefined(); return { accepted: true }; });
     expect(queue.prepare).not.toHaveBeenCalled(); dispose();
     finishNativeFactMemoryTurn(session, 1, 'completed'); expect(queue.finish).not.toHaveBeenCalled();
+  });
+  it('orders a terminal result after an asynchronous reservation', async () => {
+    const { session, queue, dispose } = setup();
+    const pending = Promise.withResolvers<{ generation: number }>();
+    const asyncQueue = { ...queue, prepare: vi.fn(() => pending.promise) };
+    dispose();
+    const unbind = bindNativeFactMemory(session, asyncQueue, () => {}, vi.fn());
+    try {
+      await withNativeFactMemoryTurn(session, source, async reserved => { reserved?.(1); return { accepted: true }; });
+      finishNativeFactMemoryTurn(session, 1, 'completed', 'reply');
+      expect(asyncQueue.finish).not.toHaveBeenCalled();
+      pending.resolve({ generation: 1 });
+      await vi.waitFor(() => expect(asyncQueue.drain).toHaveBeenCalledOnce());
+      expect(asyncQueue.finish).toHaveBeenCalledWith({ generation: 1 }, 'completed', 1, 'reply');
+    } finally { unbind(); }
+  });
+  it('preserves terminal order when an earlier reservation is slower', async () => {
+    const { session, queue, dispose } = setup();
+    const first = Promise.withResolvers<{ generation: number }>();
+    const asyncQueue = { ...queue, prepare: vi.fn((input: { generation: number }) =>
+      input.generation === 1 ? first.promise : Promise.resolve({ generation: input.generation })) };
+    dispose();
+    const unbind = bindNativeFactMemory(session, asyncQueue, () => {}, vi.fn());
+    try {
+      await withNativeFactMemoryTurn(session, source, async reserved => { reserved?.(1); return { accepted: true }; });
+      await withNativeFactMemoryTurn(session, source, async reserved => { reserved?.(2); return { accepted: true }; });
+      finishNativeFactMemoryTurn(session, 1, 'completed');
+      finishNativeFactMemoryTurn(session, 2, 'completed');
+      expect(asyncQueue.finish).not.toHaveBeenCalled();
+      first.resolve({ generation: 1 });
+      await vi.waitFor(() => expect(asyncQueue.finish).toHaveBeenCalledTimes(2));
+      expect(asyncQueue.finish).toHaveBeenNthCalledWith(1, { generation: 1 }, 'completed', 1, undefined);
+      expect(asyncQueue.finish).toHaveBeenNthCalledWith(2, { generation: 2 }, 'completed', 2, undefined);
+    } finally { unbind(); }
   });
 });

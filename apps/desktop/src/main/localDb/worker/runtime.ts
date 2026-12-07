@@ -1,4 +1,5 @@
 import fs from 'node:fs';
+import { createHash } from 'node:crypto';
 import type Database from 'better-sqlite3';
 import type {
   LogEvent,
@@ -7,6 +8,7 @@ import type {
 import {
   listPendingMigrations,
   readSchemaVersion,
+  createMigrationRuntimeManifest,
 } from '../migrationRunner.js';
 import { detectSchemaDriftInDir } from '../schemaDriftCore.js';
 import {
@@ -14,6 +16,7 @@ import {
   ensureCjkFtsTempTriggersInstalled,
   registerCjkSeg,
 } from '../registerCjkSeg.js';
+import { assertPersonalSchema } from './opHandlers/personalSchemaVerifier.js';
 
 export interface DbWorkerRuntimeOptions {
   userId?: string;
@@ -21,6 +24,9 @@ export interface DbWorkerRuntimeOptions {
   drizzleDir?: string;
   sqliteVecExtPath?: string;
   nativeBinding?: string;
+  personalSharedSchema155?: boolean;
+  personalSchemaVersion?: 155 | 157;
+  personalMigrationHash?: string;
 }
 
 export type DatabaseConstructor = new (
@@ -51,7 +57,18 @@ export function createWorkerDatabase(
     registerCjkSeg(db);
     assertCjkSegRegistered(db);
     ensureCjkFtsTempTriggersInstalled(db);
+    if (opts.personalSharedSchema155 && opts.personalSchemaVersion !== 155) {
+      throw new Error('Personal shared database verification unavailable');
+    }
 
+    if (opts.personalSchemaVersion) {
+      if (dbPath === ':memory:' || !opts.drizzleDir) throw new Error('Personal database verification unavailable');
+      if (opts.personalSchemaVersion === 157) {
+        const hash = createHash('sha256').update(JSON.stringify(createMigrationRuntimeManifest(opts.drizzleDir).migrations)).digest('hex');
+        if (!opts.personalMigrationHash || hash !== opts.personalMigrationHash) throw new Error('Personal migration resources do not match the packaged application');
+      }
+      assertPersonalSchema(db, dbPath, opts.drizzleDir, opts.personalSchemaVersion);
+    }
     if (dbPath !== ':memory:') {
       const vec = loadSqliteVecAtPath(db, opts.sqliteVecExtPath);
       events.postLog({

@@ -18,7 +18,7 @@ export interface PersistAndHydrateSessionProviderInput {
   providerId: string | null | undefined;
   updateProviderId: (sessionId: string, providerId: string | null) => Promise<void>;
   readProviderId: (sessionId: string) => Promise<string | null | undefined>;
-  hydrateSessionProvider: (sessionId: string, providerId: string | null) => void;
+  hydrateSessionProvider: (sessionId: string, providerId: string | null) => void | Promise<void>;
 }
 
 /**
@@ -37,6 +37,6 @@ export async function persistAndHydrateSessionProvider(
   const persistedProviderId = await input.readProviderId(input.sessionId);
   // undefined 表示 DB 没有对应行，不能把它解释为“显式清空”并覆盖运行时选择。
   if (persistedProviderId !== undefined) {
-    input.hydrateSessionProvider(input.sessionId, persistedProviderId);
+    await input.hydrateSessionProvider(input.sessionId, persistedProviderId);
   }
 }

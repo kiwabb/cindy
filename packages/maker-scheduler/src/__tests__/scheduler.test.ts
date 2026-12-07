@@ -15,6 +15,10 @@ import type {
 import type { ScheduleStorage } from '../interfaces/schedule-storage.js';
 import type { FireContext, FireResult, ScheduleRunner } from '../interfaces/schedule-runner.js';
 import type { Logger } from '../interfaces/logger.js';
+import { beginPersonalScheduleTransition, blockPersonalOutreachPublications, confirmPersonalOutreachOwnerWorkerTerminated,
+  drainPersonalOutreachPublications, installPersonalOutreachPublicationGate, withPersonalOutreachPublication } from '../../../../apps/desktop/src/main/scheduler-host/personalOutreachPublicationGate.js';
+import { createDbTransportError, DB_TRANSPORT_OUTCOME_UNKNOWN } from '../../../../apps/desktop/src/main/localDb/client/DbTransport.js';
+import type { SchedulerOptions } from '../engine/scheduler.js';
 
 class InMemoryStorage implements ScheduleStorage {
   schedules = new Map<string, Schedule>();
@@ -623,6 +627,7 @@ interface Harness {
 function makeHarness(opts?: {
   runnerImpl?: (s: Schedule, ctx: FireContext) => Promise<FireResult>;
   captureFireContext?: () => () => void;
+  beginPublicationTransition?: SchedulerOptions['beginPublicationTransition'];
   isManagedWorkspaceDir?: (dir: string) => boolean;
   validateModelSelection?: (schedule: Schedule, previous?: Schedule) => Promise<void>;
   validateTargetSession?: (
@@ -634,6 +639,7 @@ function makeHarness(opts?: {
   storage?: InMemoryStorage;
   clock?: FakeClock;
   generateId?: () => string;
+  generateCompanionScheduleId?: () => string;
   passive?: boolean;
   maxConcurrentRuns?: number;
   runStallMs?: number;
@@ -659,8 +665,10 @@ function makeHarness(opts?: {
     storage,
     runner,
     captureFireContext: opts?.captureFireContext,
+    beginPublicationTransition: opts?.beginPublicationTransition,
     clock,
     generateId: opts?.generateId ?? makeIdGen(),
+    generateCompanionScheduleId: opts?.generateCompanionScheduleId,
     tickIntervalMs: 60_000_000, // effectively disabled; tests call tick() manually
     isManagedWorkspaceDir: opts?.isManagedWorkspaceDir,
     validateTargetSession: opts?.validateTargetSession,
@@ -679,6 +687,218 @@ function makeHarness(opts?: {
 }
 
 describe('owner-authorized companion follow-up', () => {
+  it('uses the host follow-up namespace without changing ordinary schedule IDs', async () => {
+    const h = makeHarness({generateCompanionScheduleId: () => 'personal-follow-up:fixture'});
+    const ordinary = await h.scheduler.create({...baseInput});
+    const due = h.clock.now() + 60_000;
+    const followUp = await h.scheduler.create({...baseInput,recurring:false,expireAt:due + 3_600_000},due);
+    expect(ordinary.id).toBe('id-1');
+    expect(followUp.id).toBe('personal-follow-up:fixture');
+  });
+
+  it.each(['pause', 'delete', 'stop'] as const)('aborts immediately but waits for an entered publication before %s', async (operation) => {
+    const owner = `publication-${operation}`;
+    const uninstall = installPersonalOutreachPublicationGate(owner, owner);
+    const entered = Promise.withResolvers<void>();
+    const aborted = Promise.withResolvers<void>();
+    const commit = Promise.withResolvers<void>();
+    let publication: Promise<void> | undefined;
+    const h = makeHarness({
+      beginPublicationTransition: id => beginPersonalScheduleTransition(owner, id),
+      runnerImpl: async (schedule, ctx) => {
+        publication = withPersonalOutreachPublication(owner, async () => { entered.resolve(); await commit.promise; },
+          { scheduleId: schedule.id, sessionId: 'session' });
+        await new Promise<void>((_, reject) => ctx.signal.addEventListener('abort', () => {
+          aborted.resolve(); reject(new Error('aborted'));
+        }, { once: true }));
+        return { sessionId: 'session' };
+      },
+    });
+    const due = h.clock.now() + 60_000;
+    const schedule = await h.scheduler.create({ ...baseInput, recurring: false, expireAt: due + 3_600_000 }, due);
+    await h.scheduler.start(); h.clock.setTo(due);
+    const firing = h.scheduler.tick();
+    try {
+      await entered.promise;
+      const stopping = operation === 'pause' ? h.scheduler.pause(schedule.id)
+        : operation === 'delete' ? h.scheduler.delete(schedule.id) : h.scheduler.stop({ interrupted: true });
+      await aborted.promise;
+      expect((await h.storage.get(schedule.id))?.status).toBe('active');
+      expect([...h.storage.runs.values()][0]?.status).toBe('running');
+      await expect(withPersonalOutreachPublication(owner, async () => {}, { scheduleId: schedule.id, sessionId: 'session' }))
+        .rejects.toThrow(/admission is closed/);
+      commit.resolve(); await publication; await stopping; await firing;
+      if (operation === 'pause') expect((await h.storage.get(schedule.id))?.status).toBe('paused');
+      if (operation === 'delete') expect(await h.storage.get(schedule.id)).toBeNull();
+    } finally {
+      commit.resolve(); await firing.catch(() => undefined); await h.scheduler.stop().catch(() => undefined);
+      blockPersonalOutreachPublications(); confirmPersonalOutreachOwnerWorkerTerminated();
+      await drainPersonalOutreachPublications(); uninstall();
+    }
+  });
+
+  it('retains a failed publication fence until a confirmed worker exit and retry', async () => {
+    const owner = 'publication-unknown';
+    const uninstall = installPersonalOutreachPublicationGate(owner, owner);
+    const h = makeHarness({ beginPublicationTransition: id => beginPersonalScheduleTransition(owner, id) });
+    const due = h.clock.now() + 60_000;
+    const schedule = await h.scheduler.create({ ...baseInput, recurring: false, expireAt: due + 3_600_000 }, due);
+    try {
+      await expect(withPersonalOutreachPublication(owner, async () => {
+        throw createDbTransportError(DB_TRANSPORT_OUTCOME_UNKNOWN, 'worker disappeared');
+      }, { scheduleId: schedule.id, sessionId: 'session' })).rejects.toThrow('worker disappeared');
+      await expect(h.scheduler.pause(schedule.id)).rejects.toThrow(/outcome remains unknown/);
+      expect((await h.storage.get(schedule.id))?.status).toBe('active');
+      blockPersonalOutreachPublications(); confirmPersonalOutreachOwnerWorkerTerminated();
+      await h.scheduler.pause(schedule.id);
+      expect((await h.storage.get(schedule.id))?.status).toBe('paused');
+    } finally {
+      blockPersonalOutreachPublications(); confirmPersonalOutreachOwnerWorkerTerminated();
+      await drainPersonalOutreachPublications(); uninstall(); await h.scheduler.stop();
+    }
+  });
+
+  it('keeps publication blocked when pause persistence fails, until a successful retry', async () => {
+    const owner = 'publication-write-failure';
+    const uninstall = installPersonalOutreachPublicationGate(owner, owner);
+    const h = makeHarness({ beginPublicationTransition: id => beginPersonalScheduleTransition(owner, id) });
+    const due = h.clock.now() + 60_000;
+    const schedule = await h.scheduler.create({ ...baseInput, recurring: false, expireAt: due + 3_600_000 }, due);
+    try {
+      vi.spyOn(h.storage, 'update').mockRejectedValueOnce(new Error('disk unavailable'));
+      await expect(h.scheduler.pause(schedule.id)).rejects.toThrow('disk unavailable');
+      expect((await h.storage.get(schedule.id))?.status).toBe('active');
+      await expect(withPersonalOutreachPublication(owner, async () => {}, { scheduleId: schedule.id, sessionId: 'session' }))
+        .rejects.toThrow(/admission is closed/);
+      await h.scheduler.pause(schedule.id);
+      expect((await h.storage.get(schedule.id))?.status).toBe('paused');
+    } finally {
+      blockPersonalOutreachPublications(); confirmPersonalOutreachOwnerWorkerTerminated();
+      await drainPersonalOutreachPublications(); uninstall(); await h.scheduler.stop();
+    }
+  });
+
+  it('retries an interrupted follow-up write before releasing a failed stop fence', async () => {
+    const owner = 'publication-stop-write-failure';
+    const uninstall = installPersonalOutreachPublicationGate(owner, owner);
+    const entered = Promise.withResolvers<void>();
+    const h = makeHarness({
+      beginPublicationTransition: id => beginPersonalScheduleTransition(owner, id),
+      runnerImpl: async (_schedule, ctx) => {
+        ctx.onTurnActive?.('session'); entered.resolve();
+        await new Promise<void>((_, reject) => ctx.signal.addEventListener('abort', () => reject(new Error('aborted')), { once: true }));
+        return { sessionId: 'session' };
+      },
+    });
+    const due = h.clock.now() + 60_000;
+    const schedule = await h.scheduler.create({ ...baseInput, recurring: false, expireAt: due + 3_600_000 }, due);
+    await h.scheduler.start(); h.clock.setTo(due);
+    const firing = h.scheduler.tick();
+    try {
+      await entered.promise;
+      vi.spyOn(h.storage, 'updateRun').mockRejectedValueOnce(new Error('disk unavailable'));
+      await expect(h.scheduler.stop({ interrupted: true })).rejects.toThrow('disk unavailable');
+      expect([...h.storage.runs.values()][0]?.status).toBe('running');
+      await expect(withPersonalOutreachPublication(owner, async () => {}, { scheduleId: schedule.id, sessionId: 'session' }))
+        .rejects.toThrow(/admission is closed/);
+      await h.scheduler.stop({ interrupted: true });
+      expect([...h.storage.runs.values()][0]?.status).toBe('interrupted');
+      await firing;
+    } finally {
+      await h.scheduler.stop().catch(() => undefined); await firing.catch(() => undefined);
+      blockPersonalOutreachPublications(); confirmPersonalOutreachOwnerWorkerTerminated();
+      await drainPersonalOutreachPublications(); uninstall();
+    }
+  });
+
+  it('keeps publication closed after the five-second drain budget and permits a safe retry', async () => {
+    vi.useFakeTimers();
+    const owner = 'publication-timeout';
+    const uninstall = installPersonalOutreachPublicationGate(owner, owner);
+    const h = makeHarness({ beginPublicationTransition: id => beginPersonalScheduleTransition(owner, id) });
+    const due = h.clock.now() + 60_000;
+    const schedule = await h.scheduler.create({ ...baseInput, recurring: false, expireAt: due + 3_600_000 }, due);
+    const commit = Promise.withResolvers<void>();
+    const publication = withPersonalOutreachPublication(owner, () => commit.promise, { scheduleId: schedule.id, sessionId: 'session' });
+    try {
+      const pausing = h.scheduler.pause(schedule.id);
+      const failed = expect(pausing).rejects.toThrow('SCHEDULE_PUBLICATION_DRAIN_TIMEOUT');
+      await vi.advanceTimersByTimeAsync(5000);
+      await failed;
+      expect((await h.storage.get(schedule.id))?.status).toBe('active');
+      await expect(withPersonalOutreachPublication(owner, async () => {}, { scheduleId: schedule.id, sessionId: 'session' }))
+        .rejects.toThrow(/admission is closed/);
+      commit.resolve(); await publication;
+      await h.scheduler.pause(schedule.id);
+      expect((await h.storage.get(schedule.id))?.status).toBe('paused');
+    } finally {
+      commit.resolve(); await publication.catch(() => undefined);
+      blockPersonalOutreachPublications(); confirmPersonalOutreachOwnerWorkerTerminated();
+      await drainPersonalOutreachPublications(); uninstall(); await h.scheduler.stop();
+      vi.useRealTimers();
+    }
+  });
+
+  it('does not wait for an exempt follow-up run that pauses itself before publication', async () => {
+    const owner = 'publication-self';
+    const uninstall = installPersonalOutreachPublicationGate(owner, owner);
+    let sawAbort = false;
+    const h = makeHarness({
+      beginPublicationTransition: id => beginPersonalScheduleTransition(owner, id),
+      runnerImpl: async (schedule, ctx) => {
+        ctx.signal.addEventListener('abort', () => { sawAbort = true; });
+        await h.scheduler.pause(schedule.id, { exemptRunId: ctx.runId });
+        return { sessionId: 'session' };
+      },
+    });
+    const due = h.clock.now() + 60_000;
+    const schedule = await h.scheduler.create({ ...baseInput, recurring: false, expireAt: due + 3_600_000 }, due);
+    try {
+      await h.scheduler.start(); h.clock.setTo(due); await h.scheduler.tick();
+      expect((await h.storage.get(schedule.id))?.status).toBe('paused');
+      expect(sawAbort).toBe(false);
+    } finally {
+      await h.scheduler.stop();
+      blockPersonalOutreachPublications(); confirmPersonalOutreachOwnerWorkerTerminated();
+      await drainPersonalOutreachPublications(); uninstall();
+    }
+  });
+
+  it('holds stalled follow-up finalization until its entered publication settles', async () => {
+    const owner = 'publication-stall';
+    const uninstall = installPersonalOutreachPublicationGate(owner, owner);
+    const entered = Promise.withResolvers<void>();
+    const commit = Promise.withResolvers<void>();
+    let publication: Promise<void> | undefined;
+    let aborted = false;
+    const h = makeHarness({
+      beginPublicationTransition: id => beginPersonalScheduleTransition(owner, id),
+      runStallMs: 1000, runStallAbortGraceMs: 0,
+      runnerImpl: async (schedule, ctx) => {
+        publication = withPersonalOutreachPublication(owner, async () => { entered.resolve(); await commit.promise; },
+          { scheduleId: schedule.id, sessionId: 'session' });
+        await new Promise<void>(() => ctx.signal.addEventListener('abort', () => { aborted = true; }, { once: true }));
+        return { sessionId: 'session' };
+      },
+    });
+    const due = h.clock.now() + 60_000;
+    const schedule = await h.scheduler.create({ ...baseInput, recurring: false, expireAt: due + 3_600_000 }, due);
+    await h.scheduler.start(); h.clock.setTo(due); void h.scheduler.tick();
+    try {
+      await entered.promise;
+      const guard = h.scheduler as unknown as { enforceStallGuard(now: number): void };
+      h.clock.advance(1001); guard.enforceStallGuard(h.clock.now());
+      expect(aborted).toBe(true);
+      guard.enforceStallGuard(h.clock.now());
+      expect([...h.storage.runs.values()][0]?.status).toBe('running');
+      commit.resolve(); await publication;
+      await vi.waitFor(() => expect([...h.storage.runs.values()][0]?.status).toBe('failed'));
+    } finally {
+      commit.resolve(); await publication?.catch(() => undefined); await h.scheduler.stop();
+      blockPersonalOutreachPublications(); confirmPersonalOutreachOwnerWorkerTerminated();
+      await drainPersonalOutreachPublications(); uninstall();
+    }
+  });
   it('keeps the pending slot across reboot and never rearms a claimed slot', async () => {
     const first = makeHarness();
     const dueAt = first.clock.now() + 60_000;
