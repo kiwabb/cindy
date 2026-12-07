@@ -45,7 +45,7 @@ it('creates exactly one Shanghai-time follow-up from the native settings, then r
 it('saves greeting and sharing independently from an initially disabled state', async () => {
   useSchedules.mockReturnValue({ schedules: [], loading: false, error: null, refresh });
   const settings = {
-    greeting: false, sharing: false, paused: false, homeChanged: false, canEdit: true,
+    greeting: false, sharing: false, contextual: false, paused: false, homeChanged: false, canEdit: true,
   };
   const companionAutonomous = vi.fn(async (input: { update?: Partial<typeof settings> }) =>
     ({ ...Object.assign(settings, input.update) }));
@@ -60,4 +60,33 @@ it('saves greeting and sharing independently from an initially disabled state', 
   await waitFor(() => expect(greeting.getAttribute('aria-checked')).toBe('true'));
   expect(companionAutonomous).toHaveBeenLastCalledWith({ botId: 'bot-fixture', update: { greeting: true } });
   expect(sharing.getAttribute('aria-checked')).toBe('false');
+});
+
+// Unit: contextual consent must be independently reversible and expose pause when it is the only enabled mode.
+it('enables, pauses and revokes contextual follow-ups without enabling other modes', async () => {
+  useSchedules.mockReturnValue({ schedules: [], loading: false, error: null, refresh });
+  const settings = { greeting: false, sharing: false, contextual: false, paused: false, homeChanged: false, canEdit: true };
+  const companionAutonomous = vi.fn(async (input: { update?: { contextual?: boolean; paused?: boolean; resume?: boolean } }) => {
+    if (input.update?.resume) settings.paused = false;
+    if (input.update?.paused !== undefined) settings.paused = input.update.paused;
+    if (input.update?.contextual !== undefined) settings.contextual = input.update.contextual;
+    return { ...settings };
+  });
+  vi.stubGlobal('electronAPI', { maker: { schedule: { companionAutonomous } } });
+  render(<BotAutomationsSettings bot={{ id: 'bot-fixture', name: 'Companion' }} />);
+
+  const contextual = await screen.findByRole('switch', { name: 'bots.automations.autonomous.contextual' });
+  expect(contextual.getAttribute('aria-checked')).toBe('false');
+  expect(screen.getByText('bots.automations.autonomous.contextualDescription')).toBeTruthy();
+  fireEvent.click(contextual);
+  await waitFor(() => expect(contextual.getAttribute('aria-checked')).toBe('true'));
+  expect(companionAutonomous).toHaveBeenLastCalledWith({ botId: 'bot-fixture', update: { contextual: true } });
+  fireEvent.click(screen.getByRole('button', { name: 'bots.automations.autonomous.pause' }));
+  await screen.findByRole('button', { name: 'bots.automations.autonomous.resume' });
+  fireEvent.click(contextual);
+  await waitFor(() => expect(contextual.getAttribute('aria-checked')).toBe('false'));
+  expect(companionAutonomous).toHaveBeenLastCalledWith({ botId: 'bot-fixture', update: { contextual: false } });
+  expect(screen.queryByRole('button', { name: 'bots.automations.autonomous.resume' })).toBeNull();
+  expect(screen.getByRole('switch', { name: 'bots.automations.autonomous.greeting' }).getAttribute('aria-checked')).toBe('false');
+  expect(screen.getByRole('switch', { name: 'bots.automations.autonomous.sharing' }).getAttribute('aria-checked')).toBe('false');
 });

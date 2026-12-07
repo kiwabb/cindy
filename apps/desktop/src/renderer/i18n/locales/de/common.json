@@ -12799,6 +12799,8 @@
         "description": "Alle fünf Minuten außerhalb der Ruhezeit von 00:00 bis 08:00 Uhr (Shanghai). Bis zu sechs proaktive Nachrichten pro Tag. Begrüßungen und fiktive Pläne lassen sich getrennt aktivieren.",
         "greeting": "Gelegentlich grüßen",
         "sharing": "Fiktive Pläne teilen",
+        "contextual": "Persönliche Themen aufgreifen",
+        "contextualDescription": "Erlaube, Wünsche, wichtige Daten, offene Themen und Gefühle für proaktive Chats an dein ausgewähltes Modell weiterzugeben. Du kannst dies jederzeit ausschalten.",
         "pause": "Pausieren",
         "resume": "Fortsetzen",
         "homeChanged": "Proaktive Nachrichten sind nur im lokalen Modus verfügbar.",

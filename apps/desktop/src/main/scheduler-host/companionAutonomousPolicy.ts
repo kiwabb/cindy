@@ -6,6 +6,7 @@ export const AUTONOMOUS_DAILY_LIMIT = 6;
 export interface AutonomousSettings {
   greeting: boolean;
   sharing: boolean;
+  contextual: boolean;
   paused: boolean;
 }
 

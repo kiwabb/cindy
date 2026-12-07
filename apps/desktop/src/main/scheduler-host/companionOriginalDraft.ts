@@ -1,5 +1,5 @@
 import { readPrivateAffectEvents } from '../companion-state/affectAnalysis.js';
-import { projectCompanionAffect } from '../companion-state/affectTimeline.js';
+import { projectCompanionAffect, recentCompanionThread } from '../companion-state/affectTimeline.js';
 import { selectOriginalOutreach, type OriginalOutreach, type WishAttempt } from '../companion-state/originalOutreach.js';
 import { readPrivatePlanningSnapshot } from '../companion-state/privatePlanning.js';
 import { assertId, assertTime, type Scope } from '../companion-state/types.js';
@@ -24,9 +24,11 @@ interface DraftAuthorization {
   readSlotReceipt(slotId: string): Promise<OriginalOutreachReceipt | null>;
 }
 
-interface PreparedDraft {
+export interface PreparedDraft {
   candidate: OriginalOutreach;
-  afterWish?(capability: WishFallbackCapability): Promise<OriginalOutreach | null>;
+  afterWish?(capability: WishFallbackCapability): Promise<PreparedDraft | null>;
+  thread?: { topic: string; eventId: string; summary: string; completedAt: number };
+  isCurrent(): Promise<boolean>;
 }
 
 /** Read-only preparation for the scheduler. Neither an open receipt nor a
@@ -57,19 +59,26 @@ export async function prepareOriginalCompanionDraft(
     assertCurrent();
     const affect = projectCompanionAffect(scope, events, input.now);
     const latestActivity = Math.max(input.lastActivityAt ?? -1, affect.lastActivityAt ?? -1);
-    return selectOriginalOutreach({
+    const candidate = selectOriginalOutreach({
       ...input, items, wishAttempt, recentSentiment: affect.recentSentiment,
       lastActivityAt: latestActivity < 0 ? undefined : latestActivity,
     });
+    const thread = candidate?.kind === 'random'
+      ? recentCompanionThread(affect.timeline.filter(event => event.followUp), input.now)
+      : undefined;
+    return { candidate, thread: thread?.topic ? thread : undefined };
   }
   if ((await readReceipt())?.status !== 'open') return null;
-  const candidate = await select();
+  const selected = await select();
+  const { candidate, thread } = selected;
   if (!candidate || (await readReceipt())?.status !== 'open') return null;
-  if (candidate.kind !== 'wish') return { candidate };
+  const isCurrent = async () => JSON.stringify(await select()) === JSON.stringify(selected);
+  if (candidate.kind !== 'wish') return { candidate, thread, isCurrent };
 
   const wishId = candidate.id;
   return {
     candidate,
+    isCurrent,
     async afterWish(capability) {
       const receipt = await readReceipt();
       if (receipt?.status !== 'confirmed-unsent' || receipt.wishId !== wishId) return null;
@@ -81,7 +90,20 @@ export async function prepareOriginalCompanionDraft(
       const fallback = await select({ wishId, status: 'confirmed-unsent' });
       const latest = await readReceipt();
       assertPublisherCurrent();
-      return latest?.status === 'confirmed-unsent' && latest.wishId === wishId && latest.attemptId === attemptId ? fallback : null;
+      if (!fallback.candidate || latest?.status !== 'confirmed-unsent' ||
+          latest.wishId !== wishId || latest.attemptId !== attemptId) return null;
+      return {
+        candidate: fallback.candidate,
+        thread: fallback.thread,
+        async isCurrent() {
+          assertPublisherCurrent();
+          const current = await readReceipt();
+          if (current?.status !== 'confirmed-unsent' || current.wishId !== wishId || current.attemptId !== attemptId) return false;
+          const selected = await select({ wishId, status: 'confirmed-unsent' });
+          assertPublisherCurrent();
+          return JSON.stringify(selected) === JSON.stringify(fallback);
+        },
+      };
     },
   };
 }

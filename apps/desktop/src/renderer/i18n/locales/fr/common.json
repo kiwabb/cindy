@@ -12895,6 +12895,8 @@
         "description": "Évaluation toutes les cinq minutes hors des heures calmes de 00 h à 08 h, heure de Shanghai. Jusqu’à six messages spontanés par jour. Les salutations et les projets fictifs sont activables séparément.",
         "greeting": "Saluer de temps en temps",
         "sharing": "Partager des projets fictifs",
+        "contextual": "Reprendre les sujets personnels",
+        "contextualDescription": "Autoriser la transmission des souhaits, dates importantes, sujets en suspens et émotions au modèle sélectionné pour les discussions proactives. Vous pouvez désactiver cette option à tout moment.",
         "pause": "Mettre en pause",
         "resume": "Reprendre",
         "homeChanged": "Les messages spontanés sont disponibles uniquement en mode local.",

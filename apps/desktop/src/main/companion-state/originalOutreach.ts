@@ -124,6 +124,7 @@ export function selectOriginalOutreach(input: {
   now: number;
   deliveredToday: number;
   maxDaily?: number;
+  maxDateOccurrences?: number;
   quietStart?: number;
   quietEnd?: number;
   draw: number;
@@ -137,8 +138,10 @@ export function selectOriginalOutreach(input: {
   const start = input.quietStart ?? 0;
   const end = input.quietEnd ?? 8;
   const limit = input.maxDaily ?? 6;
+  const maxDates = input.maxDateOccurrences ?? 2;
   if (![start, end].every(v => Number.isSafeInteger(v) && v >= 0 && v <= 24)
-    || !Number.isSafeInteger(limit) || limit < 0 || !Number.isSafeInteger(input.deliveredToday) || input.deliveredToday < 0
+    || !Number.isSafeInteger(limit) || limit < 0 || !Number.isSafeInteger(maxDates) || maxDates < 1
+    || !Number.isSafeInteger(input.deliveredToday) || input.deliveredToday < 0
     || ![input.draw, input.roll].every(v => Number.isFinite(v) && v >= 0 && v <= 1)) throw Error('COMPANION_OUTREACH_INPUT_INVALID');
   const hour = Math.floor(minute / 60);
   const quiet = start <= end ? start <= hour && hour < end : hour >= start || hour < end;
@@ -152,7 +155,7 @@ export function selectOriginalOutreach(input: {
   }
   if (!input.wishAttempt && due) return due;
   if (input.wishAttempt && input.wishAttempt.wishId !== due?.id) return null;
-  const occurrences = upcomingPersonalDates(input.items, day, 0).slice(0, 2);
+  const occurrences = upcomingPersonalDates(input.items, day, 0).slice(0, maxDates);
   if (occurrences.length) return { kind: 'date', occurrences };
   const probability = (2 + 3 * input.draw) / 288
     * (input.recentSentiment === 'negative' ? 2.5 : 1)

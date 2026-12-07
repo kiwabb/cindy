@@ -5,6 +5,7 @@ import path from 'node:path';
 import { readBoundedFileNoFollow } from '../utils/readBoundedFile.js';
 import { validateState } from './validation.js';
 import { initialState, assertId, type Scope, type State } from './types.js';
+import { withContextualPublicationLock } from './contextualPublicationLock.js';
 
 export type TransactionLock = <T>(file: string, run: () => Promise<T>) => Promise<T>;
 export interface StateStore {
@@ -80,7 +81,7 @@ export function createScopedStateFile<T extends Scope>(ownerRoot: string, scope:
     await fs.mkdir(directory, { recursive: true, mode: 0o700 });
     // Reject redirected storage. Host owner-root verification remains mandatory.
     if ((await fs.realpath(directory)) !== directory) throw new Error('COMPANION_PRIVATE_ROOT_REDIRECTED');
-    return lock(`${file}.lock`, async () => {
+    const commit = () => lock(`${file}.lock`, async () => {
       assertCurrent();
       const state = await read();
       assertMutation();
@@ -104,5 +105,8 @@ export function createScopedStateFile<T extends Scope>(ownerRoot: string, scope:
         return value;
       } finally { await fs.rm(temp, { force: true }); }
     });
+    return variant === '-planning' || variant === '-affect'
+      ? withContextualPublicationLock(ownerRoot, scope, commit)
+      : commit();
   } };
 }
