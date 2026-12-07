@@ -19,14 +19,15 @@ import { currentPersonalFollowUpBinding, withPersonalFollowUpBinding } from '../
 
 const h = vi.hoisted(() => ({
   db: {} as unknown, client: {} as unknown, ownerDir: '', generate: vi.fn(), publish: vi.fn(), plan: vi.fn(),
+  mode: 'local' as 'local' | 'cloud', ownerScope: 'local:fixture:1', ownerId: 'owner-fixture',
 }));
 vi.mock('../../appSessionState.js', () => ({
-  getActiveAppSession: () => ({ mode: 'local', dataOwnerId: 'owner-fixture' }), ownerScopedUserDataPath: () => h.ownerDir,
-  activeOwnerScopeKey: () => 'local:fixture:1',
+  getActiveAppSession: () => ({ mode: h.mode, dataOwnerId: h.ownerId }), ownerScopedUserDataPath: () => h.ownerDir,
+  activeOwnerScopeKey: () => h.ownerScope,
 }));
 vi.mock('../../device-link/broadcast-tap.js', () => ({
-  captureDataOwnerBroadcastScope: () => ({}),
-  isDataOwnerBroadcastScopeCurrent: () => true,
+  captureDataOwnerBroadcastScope: () => h.ownerScope,
+  isDataOwnerBroadcastScopeCurrent: (scope: string) => scope === h.ownerScope,
 }));
 vi.mock('../../localDb/client/current.js', () => ({ getDbClient: () => h.client }));
 vi.mock('../../localDb/ipc/bots.js', () => ({
@@ -61,6 +62,9 @@ afterEach(async () => {
   vi.clearAllMocks();
   h.plan.mockReset();
   await companionHomes.reset();
+  h.mode = 'local';
+  h.ownerScope = 'local:fixture:1';
+  h.ownerId = 'owner-fixture';
 });
 
 it('expires a creation binding in detached asynchronous work', async () => {
@@ -78,6 +82,7 @@ it.skipIf(process.platform !== 'darwin' && process.platform !== 'win32')('uses t
   const sqlite = new Database(':memory:');
   const root = await realpath(await mkdtemp(join(tmpdir(), 'cindy-follow-up-host-')));
   h.ownerDir = root;
+  companionHomes.bindOwner(() => h.ownerScope, () => []);
   try {
     sqlite.loadExtension(join(process.cwd(), 'native', 'sqlite-vec',
       `${process.platform}-${process.arch}`, process.platform === 'win32' ? 'vec0.dll' : 'vec0.dylib'));
@@ -205,6 +210,8 @@ it.skipIf(process.platform !== 'darwin' && process.platform !== 'win32')('uses t
       expect(await companionAutonomousSettings(botId)).toMatchObject({ canEdit: false });
       expect(h.publish).toHaveBeenCalledTimes(3);
       await companionHomes.reset();
+      engine.stop();
+      engine = startCompanionAutonomous(() => true);
 
       h.plan.mockResolvedValue({
         date: '2026-11-23', timezone: 'Asia/Shanghai', start: '19:00', end: '20:00', activity: '整理还没画完的插画草图',
@@ -344,6 +351,125 @@ it.skipIf(process.platform !== 'darwin' && process.platform !== 'win32')('uses t
       vi.setSystemTime(evening + 96 * 3_600_000 + fiveMinutes);
       await engine.tick();
       expect(h.publish).toHaveBeenCalledTimes(8);
+
+      // Production tick/settings regression (DB tier): logged-in homes were globally
+      // blocked; an absent/foreign actor or a changed home/owner must never publish.
+      h.mode = 'cloud';
+      h.ownerScope = 'cloud:owner-fixture:2';
+      await companionHomes.settled();
+      const home = {
+        ...EMPTY_COMPANION_CLOUD_SNAPSHOT, enabled: true, selfDeviceId: 'this-device',
+        actors: [{ id: 'actor', externalId: botId, name: 'Fixture', avatar: null, homeDeviceId: 'this-device' }],
+      };
+      engine.stop();
+      engine = startCompanionAutonomous(() => true);
+      h.generate.mockClear();
+      h.publish.mockClear();
+      vi.setSystemTime(evening + 7 * 24 * 3_600_000);
+      await companionHomes.update({ ...home, actors: [] });
+      expect(await companionAutonomousSettings(botId)).toMatchObject({ canEdit: false });
+      await expect(companionAutonomousSettings(botId, { greeting: true })).rejects.toThrow();
+      await engine.tick();
+      expect(h.generate).not.toHaveBeenCalled();
+      await companionHomes.update({ ...home, actors: [{ ...home.actors[0], homeDeviceId: 'other-device' }] });
+      expect(await companionAutonomousSettings(botId)).toMatchObject({ canEdit: false });
+      vi.setSystemTime(evening + 7 * 24 * 3_600_000 + fiveMinutes);
+      await engine.tick();
+      expect(h.generate).not.toHaveBeenCalled();
+      await companionHomes.update({ ...home, demotedBotIds: [botId] });
+      expect(await companionAutonomousSettings(botId)).toMatchObject({ canEdit: false });
+      vi.setSystemTime(evening + 7 * 24 * 3_600_000 + 2 * fiveMinutes);
+      await engine.tick();
+      expect(h.generate).not.toHaveBeenCalled();
+      await companionHomes.update(home);
+      expect(await companionAutonomousSettings(botId, { greeting: true, sharing: false, contextual: false }))
+        .toMatchObject({ canEdit: true, greeting: true });
+      h.plan.mockReset();
+      h.publish.mockClear();
+      h.generate.mockClear();
+      engine.stop();
+      engine = startCompanionAutonomous(() => true);
+      const cloudStart = evening + 8 * 24 * 3_600_000;
+      vi.setSystemTime(cloudStart);
+      await engine.tick();
+      expect(h.publish).toHaveBeenCalledTimes(1);
+
+      vi.setSystemTime(cloudStart + fiveMinutes);
+      h.generate.mockImplementationOnce(async (_prompt, request) => {
+        await companionAutonomousSettings(botId, { greeting: false });
+        expect(request.signal.aborted).toBe(true);
+        return { ok: true, providerId: 'fixture-provider', model: 'fixture-model', text: 'Stale switch' };
+      });
+      await engine.tick();
+      expect(h.publish).toHaveBeenCalledTimes(1);
+      expect(h.generate).toHaveBeenCalledTimes(2);
+      await companionAutonomousSettings(botId, { greeting: true });
+
+      vi.setSystemTime(cloudStart + 2 * fiveMinutes);
+      h.generate.mockImplementationOnce(async () => {
+        await companionHomes.update({ ...home, actors: [{ ...home.actors[0], homeDeviceId: 'other-device' }] });
+        await companionHomes.update(home);
+        return { ok: true, providerId: 'fixture-provider', model: 'fixture-model', text: 'Stale home' };
+      });
+      await engine.tick();
+      expect(h.publish).toHaveBeenCalledTimes(1);
+      expect(h.generate).toHaveBeenCalledTimes(3);
+      await companionAutonomousSettings(botId, { greeting: false, contextual: true });
+      const cloudPlanning = createPrivatePlanning({
+        ownerRoot: root,
+        binding: { ownerId: 'owner-fixture', botId, sessionId, ownerEpoch: h.ownerScope,
+          instanceId: 'fixture', deviceId: 'local' },
+        assertCurrent() {}, assertOwnerCommand() {}, assertStagedCommand() {},
+        async verifyCompletedTurn() { return false; },
+      });
+      const cloudRevision = (await cloudPlanning.read()).revision;
+      const cloudWish = await cloudPlanning.commitOwner('cloud-wish', cloudRevision, {
+        action: 'put', item: { kind: 'wish', text: 'A cloud private wish', urgency: 'high' },
+      });
+      vi.setSystemTime(cloudStart + 3 * fiveMinutes);
+      h.generate.mockImplementationOnce(async (prompt, request) => {
+        expect(prompt).toContain('A cloud private wish');
+        expect(await request.beforeDispatch({ agentKind: 'codex', providerId: 'fixture-provider', model: 'fixture-model' })).toBe(true);
+        await cloudPlanning.commitOwner('cloud-delete', cloudRevision + 1, { action: 'delete', id: cloudWish.id });
+        return { ok: true, providerId: 'fixture-provider', model: 'fixture-model', text: 'Stale private wish' };
+      });
+      await engine.tick();
+      expect(h.generate).toHaveBeenCalledTimes(4);
+      expect(h.publish).toHaveBeenCalledTimes(1);
+      await cloudPlanning.commitOwner('cloud-new-wish', cloudRevision + 2, {
+        action: 'put', item: { kind: 'wish', text: 'A current cloud wish', urgency: 'high' },
+      });
+      vi.setSystemTime(cloudStart + 4 * fiveMinutes);
+      h.generate.mockImplementationOnce(async (prompt, request) => {
+        expect(prompt).toContain('A current cloud wish');
+        expect(await request.beforeDispatch({ agentKind: 'codex', providerId: 'fixture-provider', model: 'fixture-model' })).toBe(true);
+        return { ok: true, providerId: 'fixture-provider', model: 'fixture-model', text: 'A cloud wish reply' };
+      });
+      await engine.tick();
+      expect(h.generate).toHaveBeenCalledTimes(5);
+      expect(h.publish).toHaveBeenCalledTimes(2);
+      await companionAutonomousSettings(botId, { greeting: true, contextual: false });
+
+      vi.setSystemTime(cloudStart + 5 * fiveMinutes);
+      h.generate.mockImplementationOnce(async () => {
+        h.ownerScope = 'cloud:another-owner:3';
+        h.ownerId = 'another-owner';
+        return { ok: true, providerId: 'fixture-provider', model: 'fixture-model', text: 'Stale account' };
+      });
+      await engine.tick();
+      expect(h.publish).toHaveBeenCalledTimes(2);
+      expect(h.generate).toHaveBeenCalledTimes(6);
+
+      // With homes disabled, an explicit local switch still works in a signed-in
+      // session; this does not establish exclusivity with any other device.
+      await companionHomes.settled();
+      await companionHomes.reset();
+      expect(await companionAutonomousSettings(botId, { greeting: true })).toMatchObject({ canEdit: true });
+      engine.stop();
+      engine = startCompanionAutonomous(() => true);
+      vi.setSystemTime(cloudStart + 24 * 3_600_000);
+      await engine.tick();
+      expect(h.publish).toHaveBeenCalledTimes(3);
     } finally {
       engine.stop();
     }

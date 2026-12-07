@@ -90,3 +90,17 @@ it('enables, pauses and revokes contextual follow-ups without enabling other mod
   expect(screen.getByRole('switch', { name: 'bots.automations.autonomous.greeting' }).getAttribute('aria-checked')).toBe('false');
   expect(screen.getByRole('switch', { name: 'bots.automations.autonomous.sharing' }).getAttribute('aria-checked')).toBe('false');
 });
+
+// Unit regression: an unconfirmed or remote home must explain why local controls cannot be changed.
+it('shows the home warning and disables proactive chat controls when editing is unavailable', async () => {
+  useSchedules.mockReturnValue({ schedules: [], loading: false, error: null, refresh });
+  const companionAutonomous = vi.fn().mockResolvedValue({
+    greeting: true, sharing: false, contextual: false, paused: false, homeChanged: true, canEdit: false,
+  });
+  vi.stubGlobal('electronAPI', { maker: { schedule: { companionAutonomous } } });
+  render(<BotAutomationsSettings bot={{ id: 'bot-fixture', name: 'Companion' }} />);
+
+  expect(await screen.findByText('bots.automations.autonomous.homeChanged')).toBeTruthy();
+  expect(screen.getByRole('switch', { name: 'bots.automations.autonomous.greeting' }).hasAttribute('disabled')).toBe(true);
+  expect(screen.getByRole('button', { name: 'bots.automations.autonomous.pause' }).hasAttribute('disabled')).toBe(true);
+});

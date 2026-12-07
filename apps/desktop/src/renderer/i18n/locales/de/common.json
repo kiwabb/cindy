@@ -12796,14 +12796,14 @@
     "automations": {
       "autonomous": {
         "title": "Proaktiver Chat",
-        "description": "Alle fünf Minuten außerhalb der Ruhezeit von 00:00 bis 08:00 Uhr (Shanghai). Bis zu sechs proaktive Nachrichten pro Tag. Begrüßungen und fiktive Pläne lassen sich getrennt aktivieren.",
+        "description": "Der proaktive Chat läuft auf diesem Computer. Schalte ihn auf dem alten Computer aus, bevor du ihn auf einem anderen aktivierst. Alle fünf Minuten wird außerhalb der Ruhezeit von 00:00 bis 08:00 Uhr (Shanghai) geprüft, ob eine Nachricht gesendet wird. Bis zu sechs Nachrichten pro Tag. Begrüßungen und fiktive Pläne lassen sich getrennt aktivieren.",
         "greeting": "Gelegentlich grüßen",
         "sharing": "Fiktive Pläne teilen",
         "contextual": "Persönliche Themen aufgreifen",
         "contextualDescription": "Erlaube, Wünsche, wichtige Daten, offene Themen und Gefühle für proaktive Chats an dein ausgewähltes Modell weiterzugeben. Du kannst dies jederzeit ausschalten.",
         "pause": "Pausieren",
         "resume": "Fortsetzen",
-        "homeChanged": "Proaktive Nachrichten sind nur im lokalen Modus verfügbar.",
+        "homeChanged": "Der Hauptcomputer dieses Freundes ist anderswo oder kann nicht bestätigt werden. Der proaktive Chat kann hier nicht geändert werden.",
         "error": "Die Einstellungen konnten nicht geladen oder gespeichert werden."
       },
       "title": "Automatisierungen",
