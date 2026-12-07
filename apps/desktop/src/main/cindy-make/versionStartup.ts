@@ -14,6 +14,7 @@ import { makeTestEnvironment } from './testRunner.js';
 import { getMakeRuntimeSourceIdentity } from './runtimeVersion.js';
 import { cleanupPersonalVersions } from './personalVersionCleanup.js';
 import { versionEntryArguments } from './versionLaunchArguments.js';
+import { assertOriginalCanReadOwnerDatabases } from './personalOriginalPreflight.js';
 import {
   getCindyVersionLockScope,
   getCindyVersionOriginEndpoints,
@@ -449,6 +450,13 @@ export async function startVersionHandoff(
   )
     throw versionError('incompatible');
   if (!(await canSwitch())) throw versionError('busy');
+  if (targetId === 'original' && currentId !== 'original') {
+    try {
+      await assertOriginalCanReadOwnerDatabases(profile.userData, path.join(original.resources, 'drizzle'));
+    } catch {
+      throw versionError('incompatible');
+    }
+  }
   const item: VersionLaunchRequest = {
     protocol: 1,
     id: randomUUID(),

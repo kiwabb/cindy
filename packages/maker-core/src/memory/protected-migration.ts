@@ -1,6 +1,6 @@
 import { createHash, randomBytes } from 'node:crypto';
 import { isUtf8 } from 'node:buffer';
-import { promises as fs, constants as fsConstants } from 'node:fs';
+import { promises as fs, constants as fsConstants, openSync, closeSync } from 'node:fs';
 import path from 'node:path';
 import matter from 'gray-matter';
 import type Database from 'better-sqlite3';
@@ -45,6 +45,8 @@ export interface ProtectedMigrationOptions {
   authorityId: string;
   scope: ProtectedMigrationScope;
   assertAuthorized(): void;
+  /** Holds the host's owner/schema fence only while taking local legacy snapshots. */
+  withLegacyCaptureFence?: <T>(work: () => Promise<T>) => Promise<T>;
 }
 interface CapturedFile { root: string; filename: string; bytes: Buffer }
 interface ConflictRow { id: number; root: string; filename: string; before: Buffer | null; after: Buffer | null; state: 'pending' | 'kept' | 'imported' }
@@ -195,12 +197,21 @@ export async function stageProtectedMemoryMigration(options: ProtectedMigrationO
         return relative === '' || (!relative.startsWith(`..${path.sep}`) && relative !== '..' && !path.isAbsolute(relative));
       }))
     throw new MemoryError('not-ready', 'Invalid private memory migration scope or backup path');
-  const reserved = await fs.open(backupPath, 'wx', 0o600);
-  await reserved.close();
-  assertAuthorized();
-  // If backup fails, retain the staging file and source for inspection rather than replacing either.
-  await legacyDb.backup(backupPath);
-  assertAuthorized();
+  const captureSources = async () => {
+    assertAuthorized();
+    const reserved = openSync(backupPath, 'wx', 0o600);
+    closeSync(reserved);
+    // If backup fails, retain the staging file and source for inspection.
+    await legacyDb.backup(backupPath);
+    assertAuthorized();
+    const files = await capture(options.legacyDirs, assertAuthorized);
+    const additionalLedgers: LedgerSnapshot[] = [];
+    for (const item of additional)
+      additionalLedgers.push(await captureLedger(item.root,item.db,backupPath,openDatabase,scope,assertAuthorized));
+    return { files, additionalLedgers };
+  };
+  const { files, additionalLedgers } = options.withLegacyCaptureFence
+    ? await options.withLegacyCaptureFence(captureSources) : await captureSources();
   const db = openDatabase(backupPath);
   try {
     const integrity = db.pragma('integrity_check') as Array<Record<string, string>>;
@@ -223,11 +234,11 @@ export async function stageProtectedMemoryMigration(options: ProtectedMigrationO
     } else if (tables.some(row => row.name.startsWith('memory_fact_'))) {
       throw new MemoryError('not-ready', 'Incomplete legacy fact journal');
     }
-    const files = await capture(options.legacyDirs, assertAuthorized);
+    assertAuthorized();
     const primaryHash = createHash('sha256').update(await fs.readFile(backupPath)).digest();
     const ledgers:LedgerSnapshot[] = multiple ? [{root:primaryRoot,id:createHash('sha256').update(primaryRoot).digest('hex'),
       fingerprint:primaryHash.toString('hex'),data:readLedger(db,scope)}] : [];
-    for (const item of additional) ledgers.push(await captureLedger(item.root,item.db,backupPath,openDatabase,scope,assertAuthorized));
+    ledgers.push(...additionalLedgers);
     files.push({ root: primaryRoot, filename: CONTROL_SNAPSHOT, bytes:primaryHash });
     for (const ledger of ledgers.slice(1)) files.push({root:ledger.root,filename:CONTROL_SNAPSHOT,bytes:Buffer.from(ledger.fingerprint,'hex')});
     const manifest = hashFiles(files);
@@ -301,7 +312,7 @@ export async function stageProtectedMemoryMigration(options: ProtectedMigrationO
       for (const record of records.values()) addRecord.run(record.filename, JSON.stringify(record));
       assertAuthorized();
     }).immediate();
-    return new ProtectedMemoryMigration(db, backupPath, scope, assertAuthorized, legacyDb, options.authorityId,primaryRoot,additional,openDatabase);
+    return new ProtectedMemoryMigration(db, backupPath, scope, assertAuthorized, legacyDb, options.authorityId,primaryRoot,additional,openDatabase,options.withLegacyCaptureFence);
   } catch (error) { db.close(); throw error; }
 }
 
@@ -310,7 +321,8 @@ export class ProtectedMemoryMigration {
     private readonly scope: ProtectedMigrationScope, private readonly assertAuthorized: () => void,
     private readonly legacyDb: Database.Database, private readonly authorityId: string,
     private readonly legacyDbRoot:string = '', private readonly additionalLegacyDbs:readonly {root:string;db:Database.Database}[] = [],
-    private readonly openDatabase?:(path:string)=>Database.Database) {}
+    private readonly openDatabase?:(path:string)=>Database.Database,
+    private readonly withLegacyCaptureFence?: <T>(work: () => Promise<T>) => Promise<T>) {}
 
   private check(): void {
     this.assertAuthorized();
@@ -358,17 +370,22 @@ export class ProtectedMemoryMigration {
       const control = this.db.prepare('SELECT migrated FROM protected_memory_control WHERE id=1').get() as {migrated:number};
       if (!control.migrated) throw new MemoryError('version-conflict','A new legacy ledger appeared during migration; restart review');
     }
-    const files = await capture(roots, this.assertAuthorized);
-    const snapshots:LedgerSnapshot[] = [];
-    if (this.additionalLegacyDbs.length) {
-      if (!this.openDatabase) throw new MemoryError('not-ready','Legacy ledger snapshot opener unavailable');
-      for (const entry of [{root:this.legacyDbRoot || roots[0],db:this.legacyDb},...this.additionalLegacyDbs])
-        snapshots.push(await captureLedger(entry.root,entry.db,this.backupPath,this.openDatabase,this.scope,this.assertAuthorized));
-      for (const ledger of snapshots) files.push({root:ledger.root,filename:CONTROL_SNAPSHOT,bytes:Buffer.from(ledger.fingerprint,'hex')});
-    } else {
-      files.push({ root: this.legacyDbRoot || roots[0], filename: CONTROL_SNAPSHOT,
-        bytes: createHash('sha256').update(await captureDatabase(this.legacyDb, this.backupPath, this.assertAuthorized)).digest() });
-    }
+    const captureSources = async () => {
+      const files = await capture(roots, this.assertAuthorized);
+      const snapshots:LedgerSnapshot[] = [];
+      if (this.additionalLegacyDbs.length) {
+        if (!this.openDatabase) throw new MemoryError('not-ready','Legacy ledger snapshot opener unavailable');
+        for (const entry of [{root:this.legacyDbRoot || roots[0],db:this.legacyDb},...this.additionalLegacyDbs])
+          snapshots.push(await captureLedger(entry.root,entry.db,this.backupPath,this.openDatabase,this.scope,this.assertAuthorized));
+        for (const ledger of snapshots) files.push({root:ledger.root,filename:CONTROL_SNAPSHOT,bytes:Buffer.from(ledger.fingerprint,'hex')});
+      } else {
+        files.push({ root: this.legacyDbRoot || roots[0], filename: CONTROL_SNAPSHOT,
+          bytes: createHash('sha256').update(await captureDatabase(this.legacyDb, this.backupPath, this.assertAuthorized)).digest() });
+      }
+      return { files, snapshots };
+    };
+    const { files, snapshots } = this.withLegacyCaptureFence
+      ? await this.withLegacyCaptureFence(captureSources) : await captureSources();
     this.check();
     const manifest = hashFiles(files);
     const current = new Map(files.map(file => [JSON.stringify([file.root, file.filename]), file]));

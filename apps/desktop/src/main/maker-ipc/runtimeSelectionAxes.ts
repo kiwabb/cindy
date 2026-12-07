@@ -42,7 +42,7 @@ export interface ApplyRuntimeSelectionAxesWithRecoveryInput {
   applyFastMode?: boolean;
   assertCanCommit?: () => void;
   commitControlStores: () => void;
-  restoreControlStores: () => void;
+  restoreControlStores: () => void | Promise<void>;
   terminateSession: () => Promise<void>;
   recoverLiveProfileAfterTerminationFailure?: () => void | Promise<void>;
 }
@@ -108,7 +108,7 @@ export async function applyRuntimeSelectionAxesWithRecovery(
       await input.terminateSession();
     } catch (terminationError) {
       input.assertCanCommit?.();
-      input.restoreControlStores();
+      await input.restoreControlStores();
       await input.recoverLiveProfileAfterTerminationFailure?.();
       throw terminationError;
     }
@@ -128,7 +128,7 @@ export async function applyRuntimeSelectionAxesWithRecovery(
     }
   } catch (axisError) {
     input.assertCanCommit?.();
-    input.restoreControlStores();
+    await input.restoreControlStores();
     try {
       await input.terminateSession();
     } catch (terminationError) {

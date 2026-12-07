@@ -82,7 +82,7 @@ import {
 } from '../../maker-host/send-outcome';
 import { getDbClient } from '../../localDb/client/current';
 import { sessions as sessionsTable } from '../../localDb/schema';
-import { hydrateSessionProvider } from '../../maker-host/session-provider-store';
+import { hydrateSessionProviderAfterFence } from '../../maker-host/session-provider-store';
 import { setSessionEffort, setSessionFastMode } from '../../maker-host/session-effort-store';
 import { hasCustomProviderKey } from '../../maker-host/provider-route';
 import { createLogger } from '../../logger';
@@ -2293,7 +2293,7 @@ export function createTurnRunner(
       refusePluginEngineRow(row);
       const agentKind = toCoreAgentKind(row.agentKind);
       const startOverride = getSessionRuntimeStartOverride(sessionId, agentKind, row.agentDeviceId);
-      hydrateSessionProvider(sessionId, startOverride.providerId === undefined ? row.providerId ?? null : startOverride.providerId);
+      await hydrateSessionProviderAfterFence(sessionId, startOverride.providerId === undefined ? row.providerId ?? null : startOverride.providerId);
       setSessionEffort(sessionId, startOverride.model ? startOverride.effort : row.effort);
       setSessionFastMode(sessionId, startOverride.fastMode ?? row.fastMode ?? false);
       // Maker retries the retired instance's close before publishing its replacement.
@@ -2653,7 +2653,7 @@ export function createTurnRunner(
     // 内存 store 是空的;不 hydrate 的话 /model 选过的供应商会丢、回落默认路由。对齐
     // renderer 开会话(register.ts)与 scheduler(runner.ts)的 hydrate 时机。
     const startOverride = getSessionRuntimeStartOverride(row.id, row.agentKind, row.agentDeviceId);
-    hydrateSessionProvider(row.id, startOverride.providerId === undefined ? row.providerId : startOverride.providerId);
+    await hydrateSessionProviderAfterFence(row.id, startOverride.providerId === undefined ? row.providerId : startOverride.providerId);
     // bridge 会话态(effort / fast)同点 hydrate —— chatgpt/ / xai/ 模型经 IM 触发 turn 时,
     // compat-proxy 路由决策从这两个 store 读出闭包进订阅 handler(与 register.ts bootstrapSession 对齐)。
     setSessionEffort(row.id, startOverride.model ? startOverride.effort : row.effort);

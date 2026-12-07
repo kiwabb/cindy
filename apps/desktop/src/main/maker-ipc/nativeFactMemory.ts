@@ -1,21 +1,28 @@
-import type { FactMemoryQueue, FactSource, FactTurnToken, SessionSendResult } from '@cindy/maker-core';
+import type { FactSource, FactTurnToken, SessionSendResult } from '@cindy/maker-core';
 
 interface NativeFactSession { id: string; instanceId: string; remoteHostId: string | null }
+interface NativeFactQueue {
+  prepare(source: FactSource): FactTurnToken | Promise<FactTurnToken>;
+  finish(token: FactTurnToken, outcome: 'completed' | 'failed' | 'cancelled', generation: number, assistantReply?: string): void | Promise<void>;
+  drain(): Promise<void>;
+  dispose(): void;
+}
 interface Binding {
-  queue: Pick<FactMemoryQueue, 'prepare' | 'finish' | 'drain' | 'dispose'>;
+  queue: NativeFactQueue;
   assertCurrent(): void;
   reportFailure(): void;
   afterDrain?(): Promise<unknown>;
-  turns: Map<number, FactTurnToken>;
+  finishes: Promise<void>;
+  turns: Map<number, Promise<FactTurnToken | null>>;
 }
 const bindings = new WeakMap<NativeFactSession, Binding>();
 
 /** Host-only, exact live Session binding. No persisted global switch or renderer-supplied scope. */
-export function bindNativeFactMemory(session: NativeFactSession, queue: Pick<FactMemoryQueue, 'prepare' | 'finish' | 'drain' | 'dispose'>,
+export function bindNativeFactMemory(session: NativeFactSession, queue: NativeFactQueue,
   assertCurrent: () => void, reportFailure: () => void, afterDrain?: () => Promise<unknown>): () => void {
   assertCurrent();
   if (session.remoteHostId || bindings.has(session)) throw new Error('Unsupported fact memory binding');
-  const binding: Binding = { queue, assertCurrent, reportFailure, afterDrain, turns: new Map() };
+  const binding: Binding = { queue, assertCurrent, reportFailure, afterDrain, turns: new Map(), finishes: Promise.resolve() };
   bindings.set(session, binding);
   return () => {
     if (bindings.get(session) === binding) bindings.delete(session);
@@ -39,7 +46,11 @@ export async function withNativeFactMemoryTurn(
       try {
         binding.assertCurrent();
         generation = value;
-        binding.turns.set(value, binding.queue.prepare({ ...source!, sessionId: session.id, generation: value }));
+        const prepared = Promise.resolve().then(() => {
+          binding.assertCurrent();
+          return binding.queue.prepare({ ...source!, sessionId: session.id, generation: value });
+        }).catch(() => { binding.reportFailure(); return null; });
+        binding.turns.set(value, prepared);
       } catch { binding.reportFailure(); }
     });
     accepted = result.accepted;
@@ -61,17 +72,18 @@ export function settleNativeFactReply(
 export function finishNativeFactMemoryTurn(session: NativeFactSession, generation: number,
   outcome: 'completed' | 'failed', assistantReply?: string): void {
   const binding = bindings.get(session);
-  const token = binding?.turns.get(generation);
-  if (!binding || !token) return;
+  const prepared = binding?.turns.get(generation);
+  if (!binding || !prepared) return;
   binding.turns.delete(generation);
-  try {
+  binding.finishes = binding.finishes.then(async () => {
+    const token = await prepared;
+    if (!token) return;
     binding.assertCurrent();
-    binding.queue.finish(token, outcome, generation, assistantReply);
-    if (outcome === 'completed') void binding.queue.drain().then(() => binding.afterDrain?.()).catch(() => binding.reportFailure());
-  } catch {
-    // Facts must never turn an already-completed visible reply into a send failure.
-    binding.reportFailure();
-  }
+    await binding.queue.finish(token, outcome, generation, assistantReply);
+    if (outcome === 'completed') {
+      void binding.queue.drain().then(() => binding.afterDrain?.()).catch(() => binding.reportFailure());
+    }
+  }).catch(() => binding.reportFailure());
 }
 
 /** Accept only the host's verified desktop context (direct send or trusted queue receipt).

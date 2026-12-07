@@ -317,6 +317,32 @@ it('retries legacy imported shards using their original trimmed-body semantics',
 });
 
 describe('cloud companion restore', () => {
+  it('does not apply a queued cloud tombstone after its owner changes', async () => {
+    let epoch = 0;
+    const entered = Promise.withResolvers<void>();
+    const release = Promise.withResolvers<void>();
+    const remove = vi.fn(async () => { entered.resolve(); await release.promise; });
+    const service = createBotMemoryService({
+      resolveStore: async () => {
+        const captured = epoch;
+        return { store: { delete: remove } as unknown as MakerMemoryStore,
+          owner: { canonicalSessionId: null, assertCurrent: () => {
+            if (epoch !== captured) throw new Error('account changed');
+          } } };
+      },
+      requestRefresh: vi.fn(),
+    });
+    const first = service.removeRaw('bot-1', 'user_tea.md');
+    await entered.promise;
+    const second = service.removeRaw('bot-1', 'user_tea.md');
+    await Promise.resolve();
+    epoch++;
+    release.resolve();
+    await expect(first).rejects.toThrow('account changed');
+    await expect(second).rejects.toThrow('account changed');
+    expect(remove).toHaveBeenCalledTimes(1);
+  });
+
   it('restores a raw memory file exactly through the store and removes tombstones', async () => {
     const { service, requestRefresh, flushTimers } = setup();
     const raw = await fs.readFile(path.join(dir, 'feedback_verify-before-claiming.md'), 'utf8');

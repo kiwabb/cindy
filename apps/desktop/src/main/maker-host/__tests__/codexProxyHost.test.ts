@@ -4944,9 +4944,9 @@ describe('codex proxy host', () => {
       models: [{ id: 'allowed', name: 'Allowed' }, { id: 'private', name: 'Private' }],
     } } })]);
     const routes = deriveCodexCustomProviderRoutes(getActiveCatalog()).filter(route => route.providerId === providerId);
-    const first = registerGuestProviderRoute('member-a-session', providerId, model => model === 'allowed', () => true);
+    const first = await registerGuestProviderRoute('member-a-session', providerId, model => model === 'allowed', () => true);
     let secondAllowed = true;
-    const second = registerGuestProviderRoute('member-b-session', providerId, () => secondAllowed, () => false);
+    const second = await registerGuestProviderRoute('member-b-session', providerId, () => secondAllowed, () => false);
     host.registerComposed('member-b-session', 'member-b-thread', 'prompt');
     setCustomProviderKeyReader(() => 'shared-provider-key');
     mockState.createAnthropicCompatProxy
@@ -4969,12 +4969,12 @@ describe('codex proxy host', () => {
       expect(await request(1, 'private')).toBe(403);
       expect(await request(0, 'allowed')).toBe('https://guest-scope.example/v1');
       secondAllowed = true;
-      second.release();
+      await second.release();
       expect(await request(1, 'private')).toBe(403);
     } finally {
       await host.releaseCodexCustomContextProxy('member-a-proxy');
       await host.releaseCodexCustomContextProxy('member-b-proxy');
-      first.release(); second.release();
+      await first.release(); await second.release();
       host.unregister('member-b-session');
       resetGuestProviderRoutesForTest();
       setCustomProviders([]);
@@ -10079,7 +10079,7 @@ describe('createModelRoutingTransform —— custom Provider native imagegen pre
         const sessionId = `remote-image-${scope}`;
         const binding = scope === 'owner'
           ? bindHostedSessionProvider(sessionId, 'byok-a', (providerId, model) => providerId === 'byok-a' && allowsModel(model))
-          : registerGuestProviderRoute(sessionId, 'byok-a', allowsModel, () => true);
+          : await registerGuestProviderRoute(sessionId, 'byok-a', allowsModel, () => true);
         host.registerComposed(sessionId, 'remote-image-thread', 'prompt');
         try {
           for (const bound of [true, false]) {
@@ -10129,7 +10129,7 @@ describe('createModelRoutingTransform —— custom Provider native imagegen pre
             }
           }
         } finally {
-          binding.release();
+          await binding.release();
           host.unregister(sessionId);
         }
       }

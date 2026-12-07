@@ -136,7 +136,7 @@ describe('Chat Server production connection', () => {
   afterEach(() => { vi.unstubAllEnvs(); vi.clearAllMocks(); });
   const local = { dispose: vi.fn() } as unknown as BotGroupChatService;
   const deps = {} as BotGroupChatServiceDeps;
-  it('forwards interaction timing to local turns without connecting to the server', () => {
+  it('forwards interaction timing to local turns without connecting to the server', async () => {
     fixture.packaged = true;
     fixture.urls = [];
     const refreshPendingInteraction = vi.fn();
@@ -145,20 +145,20 @@ describe('Chat Server production connection', () => {
       service.refreshPendingInteraction('local-lane');
       expect(refreshPendingInteraction).toHaveBeenCalledExactlyOnceWith('local-lane');
       expect(fixture.urls).toEqual([]);
-    } finally { service.dispose(); }
+    } finally { await service.dispose(); }
   });
   it('enables the installed application without reading a fixture', async () => {
     fixture.packaged = true;
     const service = withChatServer(local, deps);
     expect(await service.chatServer!.status()).toEqual({ enabled: true, connected: false });
     expect(fixture.exists).not.toHaveBeenCalled();
-    service.dispose();
+    await service.dispose();
   });
   it('enables an unpackaged application from the same endpoint manifest', async () => {
     fixture.packaged = false; vi.stubEnv('XDT_ISOLATED', '0');
     const service = withChatServer(local, deps);
     expect((await service.chatServer!.status()).enabled).toBe(true);
-    service.dispose();
+    await service.dispose();
   });
   it('uses HTTPS and WSS in packaged mode without the DEV fixture', async () => {
     vi.useFakeTimers(); fixture.packaged = true; fixture.profiles = []; fixture.urls = []; fixture.wsUrls = [];
@@ -169,7 +169,7 @@ describe('Chat Server production connection', () => {
       await vi.advanceTimersByTimeAsync(2000);
       expect(fixture.urls.every(url => url.startsWith('https://chat.cindy.app/v1/'))).toBe(true);
       expect(fixture.wsUrls).toEqual(['wss://chat.cindy.app/v1/ws']);
-    } finally { service.dispose(); vi.useRealTimers(); }
+    } finally { await service.dispose(); vi.useRealTimers(); }
   });
   it('refuses a fixture that targets an external server', () => {
     fixture.packaged = false; vi.stubEnv('XDT_ISOLATED', '1'); fixture.exists.mockReturnValue(true);
@@ -223,7 +223,7 @@ describe('Chat Server result delivery and refresh', () => {
     } as unknown as BotGroupChatServiceDeps;
     service = withChatServer({ listGroups: vi.fn(async () => ({ ok: true, groups: [] })), settleLaneTurn: vi.fn(async () => false), dispose: vi.fn() } as unknown as BotGroupChatService, deps);
   });
-  afterEach(() => { service.dispose(); vi.useRealTimers(); vi.unstubAllEnvs(); fixture.config = ''; vi.clearAllMocks(); });
+  afterEach(async () => { await service.dispose(); vi.useRealTimers(); vi.unstubAllEnvs(); fixture.config = ''; vi.clearAllMocks(); });
 
   // #10822 / unit: getGroup + dismissPlan exercise the production server
   // projection and existing stop action. Earlier tests never combined a failed
@@ -362,7 +362,7 @@ describe('Chat Server result delivery and refresh', () => {
   // Unit: exercise the real transport and read.changed path. The former notification-only
   // tests had no persistent group attention consumer, so read/mute/reconnect could not be observed.
   it('projects one group reminder, follows server reads and mute, and restores reconnect history without alerting it', async () => {
-    service.dispose();
+    await service.dispose();
     const attention = vi.fn();
     const notify = vi.fn();
     deps.onChatGroupAttention = attention;
@@ -650,7 +650,7 @@ describe('Chat Server result delivery and refresh', () => {
   it.each(['set', 'reset', 'keep', 'invalid', 'unsupported', 'upload-failure', 'account-change'] as const)(
     'keeps group avatar %s scoped to the current room and account', async mode => {
       let currentAccount = true;
-      service.dispose();
+      await service.dispose();
       deps.captureOwnerScope = () => ({}) as ReturnType<NonNullable<typeof deps.captureOwnerScope>>;
       deps.isOwnerScopeCurrent = () => currentAccount;
       service = withChatServer({ listGroups: async () => ({ ok: true, groups: [] }), dispose: vi.fn() } as unknown as BotGroupChatService, deps);
@@ -801,7 +801,7 @@ describe('Chat Server result delivery and refresh', () => {
     it('moves the check on a live receipt without reading anything or acknowledging it', async () => {
       // The warm history projection is what the app uses: its snapshot is not read again.
       let saved: unknown;
-      service.dispose();
+      await service.dispose();
       deps.chatHistoryStore = () => ({ read: async () => saved as undefined, write: async (_room, state) => { saved = state ?? undefined; } });
       service = withChatServer({ listGroups: vi.fn(async () => ({ ok: true, groups: [] })), settleLaneTurn: vi.fn(async () => false), dispose: vi.fn() } as unknown as BotGroupChatService, deps);
       serve(snapshot([{ thread_key: 'main', read_seq: '5' }]));
@@ -827,7 +827,7 @@ describe('Chat Server result delivery and refresh', () => {
     });
     it('refreshes a message shown from an older page that the snapshot window no longer holds', async () => {
       let saved: unknown;
-      service.dispose();
+      await service.dispose();
       deps.chatHistoryStore = () => ({ read: async () => saved as undefined, write: async (_room, state) => { saved = state ?? undefined; } });
       service = withChatServer({ listGroups: vi.fn(async () => ({ ok: true, groups: [] })), settleLaneTurn: vi.fn(async () => false), dispose: vi.fn() } as unknown as BotGroupChatService, deps);
       const value = snapshot([{ thread_key: 'main', read_seq: '5' }]);
@@ -844,7 +844,7 @@ describe('Chat Server result delivery and refresh', () => {
     });
     it('reads the snapshot again after a while when my messages are still unread, so a lost receipt is made up for', async () => {
       let saved: unknown;
-      service.dispose();
+      await service.dispose();
       deps.chatHistoryStore = () => ({ read: async () => saved as undefined, write: async (_room, state) => { saved = state ?? undefined; } });
       service = withChatServer({ listGroups: vi.fn(async () => ({ ok: true, groups: [] })), settleLaneTurn: vi.fn(async () => false), dispose: vi.fn() } as unknown as BotGroupChatService, deps);
       serve(snapshot([{ thread_key: 'main', read_seq: '5' }]));
@@ -862,7 +862,7 @@ describe('Chat Server result delivery and refresh', () => {
     });
     it('does not read the snapshot again when everything of mine is already read', async () => {
       let saved: unknown;
-      service.dispose();
+      await service.dispose();
       deps.chatHistoryStore = () => ({ read: async () => saved as undefined, write: async (_room, state) => { saved = state ?? undefined; } });
       service = withChatServer({ listGroups: vi.fn(async () => ({ ok: true, groups: [] })), settleLaneTurn: vi.fn(async () => false), dispose: vi.fn() } as unknown as BotGroupChatService, deps);
       serve(snapshot([{ thread_key: 'main', read_seq: '9' }]));
@@ -874,7 +874,7 @@ describe('Chat Server result delivery and refresh', () => {
     });
     it('keeps a receipt that arrives after a replacement snapshot is in hand while the rest of the read is awaited', async () => {
       let saved: unknown;
-      service.dispose();
+      await service.dispose();
       deps.chatHistoryStore = () => ({ read: async () => saved as undefined, write: async (_room, state) => { saved = state ?? undefined; } });
       service = withChatServer({ listGroups: vi.fn(async () => ({ ok: true, groups: [] })), settleLaneTurn: vi.fn(async () => false), dispose: vi.fn() } as unknown as BotGroupChatService, deps);
       serve(snapshot([{ thread_key: 'main', read_seq: '5' }]));
@@ -900,7 +900,7 @@ describe('Chat Server result delivery and refresh', () => {
     });
     it('keeps a received receipt when the readers list is opened, which reads a snapshot the history cache does not adopt', async () => {
       let saved: unknown;
-      service.dispose();
+      await service.dispose();
       deps.chatHistoryStore = () => ({ read: async () => saved as undefined, write: async (_room, state) => { saved = state ?? undefined; } });
       service = withChatServer({ listGroups: vi.fn(async () => ({ ok: true, groups: [] })), settleLaneTurn: vi.fn(async () => false), dispose: vi.fn() } as unknown as BotGroupChatService, deps);
       serve(snapshot([{ thread_key: 'main', read_seq: '5' }]));
@@ -920,7 +920,7 @@ describe('Chat Server result delivery and refresh', () => {
     });
     it('shows the check on a message of mine as soon as it is pushed, without a full read of the room', async () => {
       let saved: unknown;
-      service.dispose();
+      await service.dispose();
       deps.chatHistoryStore = () => ({ read: async () => saved as undefined, write: async (_room, state) => { saved = state ?? undefined; } });
       service = withChatServer({ listGroups: vi.fn(async () => ({ ok: true, groups: [] })), settleLaneTurn: vi.fn(async () => false), dispose: vi.fn() } as unknown as BotGroupChatService, deps);
       serve(snapshot([{ thread_key: 'main', read_seq: '5' }]));
@@ -1280,7 +1280,7 @@ describe('Chat Server result delivery and refresh', () => {
       // The original is deleted before the user retries the same send.
       original = null;
       if (restart) {
-        service.dispose();
+        await service.dispose();
         service = withChatServer({ listGroups: vi.fn(async () => ({ ok: true, groups: [] })), dispose: vi.fn() } as unknown as BotGroupChatService, deps);
       }
       expect(await service.sendMessage(input)).toEqual({ ok: true, messageId: 'saved-quote' });
@@ -1776,7 +1776,7 @@ describe('Chat Server result delivery and refresh', () => {
   // Unit: the historical locator must keep the executing host even if the
   // companion moves later; the production completion payload is the evidence.
   it('records the execution computer in the completed process locator', async () => {
-    service.dispose();
+    await service.dispose();
     fixture.handle.mockImplementation(route => route === '/me'
       ? { body: { actor: { id: selfId }, deviceId: 'execution-mac' } } : response(route));
     service = withChatServer({ dispose: vi.fn() } as unknown as BotGroupChatService, deps);
@@ -2286,14 +2286,16 @@ describe('Chat Server result delivery and refresh', () => {
 
       it('does not continue a failed quoted read after the execution service is disposed', async () => {
         const handle = fixture.handle.getMockImplementation()!;
+        let closing: Promise<void> | undefined;
         fixture.handle.mockImplementation((route, method, body) => {
           if (route === `/conversations/${roomId}/messages/${message(1, peerId, '').id}`) {
-            service.dispose();
+            closing = Promise.resolve(service.dispose());
             throw new Error('REQUEST_TIMEOUT');
           }
           return handle(route, method, body);
         });
         await sendQuoted([file(2)]);
+        await closing;
         expect(deps.dispatch).not.toHaveBeenCalled();
         expect(fixture.download).not.toHaveBeenCalled();
         expect(notices()).toHaveLength(0);
@@ -2447,7 +2449,7 @@ describe('Chat Server result delivery and refresh', () => {
       expect(b.message).not.toContain('Work A');
       expect(main.message).not.toContain('Work B');
       expect(verifiedOwnerRequestText(a.autoReviewUserText)).toBe('Work A');
-      service.dispose();
+      await service.dispose();
       service = withChatServer({ listGroups: vi.fn(async () => ({ ok: true, groups: [] })), settleLaneTurn: vi.fn(async () => false), dispose: vi.fn() } as unknown as BotGroupChatService, deps);
       const again = await send(8, 'Continue A', rootA.id);
       expect(again.targetSessionId).toBe(a.targetSessionId);
@@ -4407,7 +4409,7 @@ describe('Chat Server result delivery and refresh', () => {
       let accountCurrent = true;
       deps.captureOwnerScope = () => ({}) as ReturnType<NonNullable<typeof deps.captureOwnerScope>>;
       deps.isOwnerScopeCurrent = () => accountCurrent;
-      service.dispose();
+      await service.dispose();
       service = withChatServer({ listGroups: async () => ({ ok: true, groups: [] }), dispose: vi.fn() } as unknown as BotGroupChatService, deps);
       fixture.handle.mockImplementation((route, method, body) => {
         if (route === '/executions/claim') {
@@ -4430,7 +4432,7 @@ describe('Chat Server result delivery and refresh', () => {
       expect(fixture.handle.mock.calls.some(([, , body]) => body?.action === 'heartbeat')).toBe(true);
       changed = true;
       if (change === 'account') accountCurrent = false;
-      if (change === 'restart') service.dispose();
+      if (change === 'restart') await service.dispose();
       await expect(authorizeGroupTool('lane', 'local-bot', 'owner-action')).rejects.toMatchObject({
         code: change.startsWith('temporary-') ? 'GROUP_AUTHORIZATION_UNAVAILABLE' : 'GROUP_AUTHORIZATION_REQUIRED' });
       if (change.startsWith('temporary-')) {
@@ -4634,7 +4636,7 @@ describe('Chat Server result delivery and refresh', () => {
     let generation = 0;
     deps.captureOwnerScope = () => ({ generation }) as unknown as ReturnType<NonNullable<typeof deps.captureOwnerScope>>;
     deps.isOwnerScopeCurrent = scope => (scope as unknown as { generation: number }).generation === generation;
-    service.dispose();
+    await service.dispose();
     service = withChatServer({ listGroups: async () => ({ ok: true, groups: [] }), dispose: vi.fn() } as unknown as BotGroupChatService, deps);
     const room = async () => { const r = await service.getGroup(roomId); return r.ok ? r.group.reactionRevision : undefined; };
     const before = (await room())!;
@@ -4911,7 +4913,7 @@ describe('Chat Server result delivery and refresh', () => {
   });
 
   it('does not retry a previous owner’s auth-delayed completion', async () => {
-    service.dispose();
+    await service.dispose();
     let epoch = 0;
     deps.captureOwnerScope = () => ({ epoch }) as ReturnType<NonNullable<BotGroupChatServiceDeps['captureOwnerScope']>>;
     deps.isOwnerScopeCurrent = captured => (captured as unknown as { epoch: number }).epoch === epoch;
@@ -4958,7 +4960,7 @@ describe('Chat Server result delivery and refresh', () => {
     });
     await start();
     await service.settleLaneTurn(terminal);
-    service.dispose();
+    await service.dispose();
     await vi.advanceTimersByTimeAsync(46000);
     expect(deliveries()).toHaveLength(1);
     expect(deps.dispatch).toHaveBeenCalledOnce();
@@ -5634,7 +5636,7 @@ describe('Chat Server result delivery and refresh', () => {
 
     it.each([false, true])('opens a legacy group through foreground migration while auth renews (prior background deferral: %s)', async backgroundFirst => {
       const source = '10000000-0000-4000-8000-000000000088';
-      service.dispose();
+      await service.dispose();
       fixture.profiles = [{ id: 'local-bot', displayName: 'Bot', avatar: null, status: 'active' }];
       service = withChatServer({ listGroups: vi.fn(async () => ({ ok: true, groups: [{ id: source, name: 'Old group', members: [] }] })),
         dispose: vi.fn() } as unknown as BotGroupChatService, deps);
@@ -6345,7 +6347,7 @@ describe('Chat Server directed sends', () => {
     service = withChatServer({ listGroups: async () => ({ ok: true, groups: [] }), dispose: vi.fn() } as unknown as BotGroupChatService,
       { dispatch: vi.fn(), onChanged: vi.fn() } as unknown as BotGroupChatServiceDeps);
   });
-  afterEach(() => { service.dispose(); vi.useRealTimers(); vi.clearAllMocks(); });
+  afterEach(async () => { await service.dispose(); vi.useRealTimers(); vi.clearAllMocks(); });
   const posts = () => fixture.handle.mock.calls.filter(([route, method]) => route.endsWith('/messages') && method === 'POST');
   const send = (entry: string, mentions: { all: boolean; allBots?: boolean; botIds: string[] } = { all: false, botIds: ['local-bot'] }) => {
     const input = { groupId: roomId, text: '@Bot hello', clientId: `directed-send-${++nextSendId}`, mentions };
@@ -6484,8 +6486,8 @@ describe('Chat authentication recovery and polling backoff', () => {
     service = withChatServer({ dispose: vi.fn(), listGroups: async () => ({ ok: true, groups: [] }) } as unknown as BotGroupChatService, {} as BotGroupChatServiceDeps);
   });
 
-  afterEach(() => {
-    service.dispose();
+  afterEach(async () => {
+    await service.dispose();
     fixture.token = 'isolated-test-token';
     fixture.refresh.mockReset().mockResolvedValue(true);
     migration.read.mockReset().mockReturnValue(null);
@@ -6601,7 +6603,7 @@ describe('Chat authentication recovery and polling backoff', () => {
   });
 
   it('discards a late refresh after owner change and gives the new owner an independent recovery window', async () => {
-    service.dispose();
+    await service.dispose();
     let epoch = 0;
     const deps = {
       captureOwnerScope: () => ({ epoch }),

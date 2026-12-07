@@ -42,6 +42,8 @@ export interface MakerMemoryHostContext {
    * with it and switched by its own setting: that folder, or null for the historical place.
    */
   projectMemoryDir?(scopeKey: string, ownerRoot: string): string | null;
+  withLegacyMemoryAccess?: MakerMemoryManagerDeps['withLegacyMemoryAccess'];
+  resolveRemoteBotStore?: MakerMemoryManagerDeps['resolveRemoteBotStore'];
   isOneShotRouteDisabled?(agent: AgentKind): Promise<boolean>;
   reviewOneShot?: MakerMemoryManagerDeps['reviewOneShot'];
   reviewAgentOneShot?: MakerMemoryManagerDeps['reviewAgentOneShot'];
@@ -73,6 +75,8 @@ export function createMakerMemoryManagerForHost(ctx: MakerMemoryHostContext): Ma
     basePath: initialRoot ?? ctx.userDataDir,
     resolveBasePath: resolveOwnerRoot,
     ownerScopeKey,
+    ...(ctx.withLegacyMemoryAccess ? { withLegacyMemoryAccess: ctx.withLegacyMemoryAccess } : {}),
+    ...(ctx.resolveRemoteBotStore ? { resolveRemoteBotStore: ctx.resolveRemoteBotStore } : {}),
     reloadEnabled: () => ctx.readEnabled(resolveOwnerRoot()),
     ...(ctx.botMemoryDir || ctx.projectMemoryDir
       ? {

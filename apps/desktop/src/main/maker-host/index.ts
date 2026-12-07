@@ -410,9 +410,12 @@ import {
   withRehydrateCloseSuppressed,
 } from './rehydrateCloseSuppression.js';
 import {
-  freezeSessionProviderAtStart,
+  captureSessionProviderStamp,
+  fenceSessionRouteChange,
   getSessionProvider,
-  hydrateSessionProvider,
+  hasSessionRouteChangeFence,
+  hydrateSessionProviderAfterFence,
+  freezeSessionProviderAtStart,
 } from './session-provider-store.js';
 import { CodexCredentialModeSwitchBusyError, prepareLocalCodexCredentialModeSwitch } from './codex-credential-switch.js';
 import { createDesktopOrcaTeamStoreAdapter } from './orcaTeamStoreAdapter.js';
@@ -1285,7 +1288,7 @@ export function getMaker(): Maker {
         }).then(() => undefined),
       wireSession: wireSessionToIpc,
       hydrateSessionRoute: (sessionId: string, providerId: string | null) =>
-        hydrateSessionProvider(sessionId, providerId),
+        hydrateSessionProviderAfterFence(sessionId, providerId),
       // bridge rehydrate remote lead/worker 时经 holder 调 register.ts 的
       // ensureRemoteReadyForSessionStart (SSH 重连 / agent install / codex
       // MCP 注入) — 与 IPC create/send 路径同一 preflight。holder 在 IPC
@@ -2637,7 +2640,14 @@ export function getMaker(): Maker {
             );
           }
           // 所有创建路径共用的派发边界,opts.providerId 此刻已是本次启动的终值。
-          freezeSessionProviderAtStart(sessionId, opts.providerId);
+          if (hasSessionRouteChangeFence(sessionId)) {
+            const currentRoute = captureSessionProviderStamp(sessionId);
+            await fenceSessionRouteChange(sessionId, { model: opts.model, agentKind: opts.agentKind,
+              ...(opts.providerId !== undefined ? { providerId: opts.providerId } : {}),
+              ...(opts.agentDeviceId !== undefined ? { agentDeviceId: opts.agentDeviceId } : {}) });
+            if (!currentRoute()) throw new Error('Session owner or route changed during startup fence');
+          }
+          if (opts.providerId !== undefined) await freezeSessionProviderAtStart(sessionId, opts.providerId);
           const interfaceProvider = getActiveCatalog().providers.find(p => p.id === opts.providerId);
           // Plugin engines are not catalog providers: no model interface to record.
           const interfaceKind = builtinAgentKindOrNull(opts.agentKind);

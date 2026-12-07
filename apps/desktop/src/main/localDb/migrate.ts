@@ -41,9 +41,16 @@ import { getMigrationRuntimeConfig } from './migrationRuntime';
 const log = createLogger('migrate');
 
 export { hashMigrationFile };
+let personalDrizzleDir: string | null = null;
+
+/** Set only after a personal owner database has passed read-only compatibility checks. */
+export function setPersonalDrizzleDir(directory: string | null): void {
+  personalDrizzleDir = directory;
+}
+
 
 export function getDrizzleDir(): string {
-  return getMigrationRuntimeConfig().drizzleDir;
+  return personalDrizzleDir ?? getMigrationRuntimeConfig().drizzleDir;
 }
 
 const MAX_ISO_BACKUPS = 3;

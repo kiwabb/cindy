@@ -1,4 +1,5 @@
 import { COMPANION_DOCUMENT_CHANNELS, type CompanionDocumentBridge } from '../shared/companionDocuments';
+import type { PersonalFollowUpLeaseNoticeState } from '../shared/personalFollowUpLeaseNotice';
 import type { NightlyMemoryConfiguration, ProtectedLedgerDecision, ProtectedMemoryDecision } from '../shared/protectedMemory';
 import { parseSettingsNavigationTarget, type SettingsNavigationTarget } from '@cindy/maker-shared/settings-navigation';
 import type { HostConnectionState } from '@cindy/maker-shared/host-event-stream';
@@ -1187,6 +1188,14 @@ const readMicrophonePermissionSnapshot = createMicrophonePermissionSnapshot();
 const voiceInputDataSnapshot = createVoiceInputDataSnapshot();
 
 contextBridge.exposeInMainWorld('electronAPI', {
+  personalFollowUpLease: {
+    observe: (callback: (state: PersonalFollowUpLeaseNoticeState) => void): (() => void) => {
+      const receive = (_event: Electron.IpcRendererEvent, state: PersonalFollowUpLeaseNoticeState) => callback(state);
+      ipcRenderer.on('personal-follow-up-lease:changed', receive);
+      ipcRenderer.send('personal-follow-up-lease:observe');
+      return () => ipcRenderer.removeListener('personal-follow-up-lease:changed', receive);
+    },
+  },
   hostConnection: {
     client: 'desktop',
     onStateChanged: (callback: (state: HostConnectionState) => void): (() => void) => {

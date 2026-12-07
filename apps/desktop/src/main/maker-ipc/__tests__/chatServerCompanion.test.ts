@@ -20,7 +20,7 @@ vi.mock('../../localDb/client/current.js', () => ({ getDbClient: () => ({ drizzl
     }] }) }),
   }) }),
   insert: () => ({ values: () => ({ onConflictDoNothing: async () => undefined }) }),
-} }) }));
+} }), getCurrentDbClientSnapshot: vi.fn() }));
 vi.mock('node:http', async () => {
   const { EventEmitter } = await import('node:events');
   return { request: (url: string, options: { method: string; headers: Record<string, string> }, callback: (response: unknown) => void) => {
@@ -52,9 +52,12 @@ vi.mock('ws', async () => {
 });
 import { withChatServer } from '../chatServer.js';
 import { signalBotProfilesChanged } from '../botProfilesChangedSignal.js';
-import { createCompanionHomeRegistry } from '../../companion-cloud/homes.js';
+import { companionSnapshot, createCompanionHomeRegistry } from '../../companion-cloud/homes.js';
 import { createCompanionCloudState } from '../../companion-cloud/state.js';
 import { activeCompanionCloud, type CompanionCloudHost } from '../../companion-cloud/runtime.js';
+import { blockPersonalOutreachPublications, confirmPersonalOutreachOwnerWorkerTerminated,
+  drainPersonalOutreachPublications, installPersonalOutreachPublicationGate,
+  withPersonalOutreachPublication } from '../../scheduler-host/personalOutreachPublicationGate.js';
 import * as chatRoom from '../../companion-cloud/room.js';
 import type { ChatHistoryState } from '@cindy/maker-shared/chat-history';
 import type { BotGroupChatService, BotGroupChatServiceDeps } from '../botGroupChatService.js';
@@ -115,7 +118,38 @@ describe('Chat Server cloud companions', () => {
     deps = { ensureLane: vi.fn(), abortLane: vi.fn(async () => {}), dispatch: vi.fn(), companionCloud: host } as unknown as BotGroupChatServiceDeps;
     service = withChatServer({ listGroups: vi.fn(async () => ({ ok: true, groups: [] })), dispose: vi.fn() } as unknown as BotGroupChatService, deps);
   });
-  afterEach(() => { service.dispose(); vi.useRealTimers(); vi.unstubAllEnvs(); vi.clearAllMocks(); vi.restoreAllMocks(); });
+  afterEach(async () => { await service.dispose(); vi.useRealTimers(); vi.unstubAllEnvs(); vi.clearAllMocks(); vi.restoreAllMocks(); });
+
+  it('waits for an accepted companion publication before resetting homes on dispose', async () => {
+    await service.dispose();
+    host.homes.bindOwner(() => 'chat-dispose-owner', () => []);
+    await host.homes.update(companionSnapshot({ enabled: true, selfDeviceId: 'desk-1', humanActorId: selfId,
+      actors: [{ id: botActor, kind: 'bot', externalId: 'local-bot', name: 'Mia', homeDeviceId: 'desk-1' }] }));
+    service = withChatServer({ listGroups: vi.fn(async () => ({ ok: true, groups: [] })), dispose: vi.fn() } as unknown as BotGroupChatService, deps);
+    const releaseGate = installPersonalOutreachPublicationGate('chat-dispose-owner', 'owner');
+    const { promise, resolve } = Promise.withResolvers<void>();
+    const pending = withPersonalOutreachPublication('chat-dispose-owner', () => promise);
+    try {
+      const closing = Promise.resolve(service.dispose());
+      await expect(withPersonalOutreachPublication('chat-dispose-owner', async () => {})).rejects.toThrow('admission is closed');
+      let closed = false;
+      void closing.then(() => { closed = true; });
+      await Promise.resolve();
+      expect(closed).toBe(false);
+      expect(host.homes.isEnabled()).toBe(false);
+      resolve();
+      await pending;
+      await closing;
+      expect(host.homes.isEnabled()).toBe(false);
+    } finally {
+      resolve();
+      await pending;
+      blockPersonalOutreachPublications();
+      confirmPersonalOutreachOwnerWorkerTerminated();
+      await drainPersonalOutreachPublications();
+      releaseGate();
+    }
+  });
 
   // PR #7242, unit: production transcript paging must reuse a scan, but still
   // observe delta edits, reset and revoked access. Existing room tests bypassed this injection.
@@ -406,7 +440,7 @@ describe('Chat Server cloud companions', () => {
   });
 
   it('drops the previous owner\'s companion homes as soon as the service is touched after an account switch', async () => {
-    service.dispose();
+    await service.dispose();
     let owner = 'a';
     deps = { ...deps, captureOwnerScope: () => owner, isOwnerScopeCurrent: (scope: unknown) => scope === owner } as unknown as BotGroupChatServiceDeps;
     service = withChatServer({ listGroups: vi.fn(async () => ({ ok: true, groups: [] })), dispose: vi.fn() } as unknown as BotGroupChatService, deps);
@@ -469,7 +503,7 @@ describe('Chat Server cloud companions', () => {
   // Exercise real registration and the outbound actor payload, not a cached flag alone.
   it.each(['missing', 'corrupt', 'write-failed'])(
     'preserves the cloud avatar after restart with %s sync bookkeeping', async failure => {
-    service.dispose();
+    await service.dispose();
     fixture.capabilitiesJson = JSON.stringify({ cloudAvatarFallback: true });
     host = {
       ...host,
@@ -536,7 +570,7 @@ describe('Chat Server cloud companions', () => {
   });
 
   it('never publishes the name or avatar from an installation not confirmed as the home one', async () => {
-    service.dispose();
+    await service.dispose();
     host = { ...host, homes: createCompanionHomeRegistry(), installationId: () => 'install-b' } as typeof host;
     deps = { ...deps, companionCloud: host } as BotGroupChatServiceDeps;
     home = 'desk-1';
@@ -553,7 +587,7 @@ describe('Chat Server cloud companions', () => {
   });
 
   it('keeps a demoted copy shadowed from the persisted list before the server answers', async () => {
-    service.dispose();
+    await service.dispose();
     const persisted = { ids: ['local-bot'] };
     host = { ...host, homes: createCompanionHomeRegistry(),
       shadows: { read: () => persisted.ids, write: (ids: string[]) => { persisted.ids = ids; } } } as typeof host;
@@ -566,7 +600,7 @@ describe('Chat Server cloud companions', () => {
   });
 
   it('retries saving the demotion until it reaches the disk', async () => {
-    service.dispose();
+    await service.dispose();
     const writes: string[][] = [];
     let failing = true;
     host = { ...host, homes: createCompanionHomeRegistry(), shadows: { read: () => [], write: (ids: string[]) => {

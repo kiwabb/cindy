@@ -3,6 +3,13 @@ import { lstat, mkdir, readdir, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { COMPANION_FOLLOW_UP_CLIENT_PREFIX } from '../../shared/companionFollowUpMessage.js';
 
+export interface CompanionOutreachLedgerBackend {
+  readPublications(botId: string, after: number): Promise<Array<readonly [string, number]>>;
+  recordPublication(botId: string, eventKey: string, createdAt: number): Promise<void>;
+  hasClaim(botId: string, eventKey: string): Promise<boolean>;
+  claim(botId: string, eventKey: string): Promise<boolean>;
+}
+
 // Run on the companion's primary host, under its per-companion execution
 // guard. Claim files survive process restarts. Published messages, rather
 // than claims, are the authority for delivered counts.
@@ -10,7 +17,7 @@ export class CompanionOutreachLedger {
   private readonly ownerRoot: string;
   private readonly botId: string;
 
-  constructor(ownerRoot: string, botId: string) {
+  constructor(ownerRoot: string, botId: string, private readonly backend?: CompanionOutreachLedgerBackend) {
     if (!/^[a-z0-9][a-z0-9_-]*$/i.test(botId)) throw new Error('Invalid companion ID');
     this.ownerRoot = ownerRoot;
     this.botId = botId;
@@ -27,6 +34,7 @@ export class CompanionOutreachLedger {
   }
 
   async readPublications(after: number): Promise<Array<readonly [string, number]>> {
+    if (this.backend) return this.backend.readPublications(this.botId, after);
     const entries = await readdir(this.directory).catch((error: NodeJS.ErrnoException) => {
       if (error.code === 'ENOENT') return [];
       throw error;
@@ -39,6 +47,7 @@ export class CompanionOutreachLedger {
   }
 
   async recordPublication(eventKey: string, createdAt: number): Promise<void> {
+    if (this.backend) return this.backend.recordPublication(this.botId, eventKey, createdAt);
     const hash = this.clientId(eventKey).slice(COMPANION_FOLLOW_UP_CLIENT_PREFIX.length);
     await writeFile(join(this.directory, `${hash}.${createdAt}.sent`), '', { mode: 0o600 });
   }
@@ -49,6 +58,7 @@ export class CompanionOutreachLedger {
   }
 
   async hasClaim(eventKey: string): Promise<boolean> {
+    if (this.backend) return this.backend.hasClaim(this.botId, eventKey);
     try {
       await lstat(this.claimPath(eventKey));
       return true;
@@ -59,6 +69,7 @@ export class CompanionOutreachLedger {
   }
 
   async claim(eventKey: string): Promise<boolean> {
+    if (this.backend) return this.backend.claim(this.botId, eventKey);
     await mkdir(this.directory, { recursive: true, mode: 0o700 });
     try {
       await writeFile(this.claimPath(eventKey), '', { flag: 'wx', mode: 0o600 });

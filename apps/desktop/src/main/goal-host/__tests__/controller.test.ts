@@ -4074,6 +4074,21 @@ describe('GoalController', () => {
     expect(local.updates.at(-1)).toEqual({ sessionId: 's1', goal: null });
   });
 
+  it('waits for the active turn stop before clearing and publishing the goal', async () => {
+    const { promise: stopping, resolve: settle } = Promise.withResolvers<void>();
+    const stopActiveGoalTurn = vi.fn(() => stopping);
+    const local = makeController({ stopActiveGoalTurn });
+    await startGoal(local);
+    const clear = local.controller.clearGoal('s1');
+    expect(stopActiveGoalTurn).toHaveBeenCalledOnce();
+    expect(await local.storage.get('s1')).not.toBeNull();
+    expect(local.updates.at(-1)?.goal).not.toBeNull();
+    settle();
+    await clear;
+    expect(await local.storage.get('s1')).toBeNull();
+    expect(local.updates.at(-1)).toEqual({ sessionId: 's1', goal: null });
+  });
+
   it('clearGoal interrupts a goal turn after vendor dispatch starts but before send resolves', async () => {
     const stopActiveGoalTurn = vi.fn();
     const local = makeController({ stopActiveGoalTurn });

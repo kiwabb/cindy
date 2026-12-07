@@ -14,6 +14,7 @@ export interface SessionBindingLifecycleDeps<S extends BindingSession, CloseCont
   beforeReplace(session: S): void;
   onBind(session: S): void;
   broadcastStatus(session: S, status: SessionStatus): void;
+  bufferStatus?(session: S, status: SessionStatus, deliver: () => void): boolean;
   captureCloseContext(session: S): CloseContext;
   cleanupClosedSession(session: S, context: CloseContext): void;
   beforeCloseTeardown(session: S): void;
@@ -93,19 +94,20 @@ export function createSessionBindingLifecycle<S extends BindingSession, CloseCon
     const { session } = registration;
     registration.disposers.push(
       session.onStatusChange((status) => {
-        if (bindings.get(session.id)?.session !== session) return;
-        try {
-          deps.broadcastStatus(session, status);
-        } catch (err) {
-          deps.log.warn('session status broadcast failed', {
-            sessionId: session.id,
-            status,
-            error: err instanceof Error ? err.message : String(err),
-          });
-        }
-        if (status !== 'closed') return;
-
-        releaseRegistration(registration);
+        const deliver = () => {
+          if (bindings.get(session.id)?.session !== session) return;
+          try {
+            deps.broadcastStatus(session, status);
+          } catch (err) {
+            deps.log.warn('session status broadcast failed', {
+              sessionId: session.id,
+              status,
+              error: err instanceof Error ? err.message : String(err),
+            });
+          }
+          if (status === 'closed') releaseRegistration(registration);
+        };
+        if (!deps.bufferStatus?.(session, status, deliver)) deliver();
       }),
     );
   }

@@ -21,17 +21,17 @@ it('registered private correction/delete invalidates real derived FTS and reject
  const handlers=new Map<string,Function>();const dispose=registerBotPrivateFactIpc({ipc:{handle:(c,f)=>handlers.set(c,f),removeHandler:c=>handlers.delete(c)},assertTrusted:e=>{if(e!==('local-settings' as any))throw Error('UNTRUSTED')},captureOwner:()=>({assertCurrent(){}}),getService:()=>access.privateService});
  const call=(op:string,body:any)=>handlers.get('local-db:bots:private-facts:'+op)!('local-settings',body);
  try {
-  queue.finish(queue.prepare(source),'completed',1);await queue.drain();
+  await queue.finish(await queue.prepare(source),'completed',1);await queue.drain();
   const {items,source:tag}=await call('list',{botId});expect(tag).toBe('bot-private');expect(items).toHaveLength(1);const fact=items[0];
   expect((await store.search('青柠')).some(x=>x.filename==='digest_fact_summary.md')).toBe(true);
-  const pending=queue.prepare({...source,logicalTurnId:'pending-fixture',userMessageId:'pending-message',generation:2});
+  const pending=await queue.prepare({...source,logicalTurnId:'pending-fixture',userMessageId:'pending-message',generation:2});
   const corrected=await call('update',{botId,filename:fact.filename,title:'Corrected',body:'用户喜欢梨。',expectedUpdatedAt:fact.updatedAt});
   expect((await store.search('青柠')).length).toBe(0);
   expect((await store.list()).some(x=>x.filename==='digest_fact_summary.md')).toBe(false);
   await expect(call('delete',{botId,filename:fact.filename,expectedUpdatedAt:fact.updatedAt})).rejects.toThrow();
   await call('delete',{botId,filename:fact.filename,expectedUpdatedAt:corrected.item.updatedAt});
   expect(await store.search('梨')).toEqual([]);expect((await call('list',{botId})).items).toEqual([]);
-  queue.finish(pending,'completed',2);queue.finish(queue.prepare({...source,generation:3}),'completed',3);await queue.drain();
+  await queue.finish(pending,'completed',2);await queue.finish(await queue.prepare({...source,generation:3}),'completed',3);await queue.drain();
   expect(await store.search('青柠')).toEqual([]);expect(await store.list()).toEqual([]);
   await expect(call('list',{botId:'another-bot'})).rejects.toThrow();
   expect(analyze).toHaveBeenCalledOnce();

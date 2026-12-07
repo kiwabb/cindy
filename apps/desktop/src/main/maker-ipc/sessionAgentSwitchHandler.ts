@@ -35,6 +35,7 @@
 
 import type { AgentKind, EngineKind } from '@cindy/maker-core';
 import { CONTROLLER_CAPABILITY_PLUGIN_ENGINE_SWITCH_INTENT_V1 } from '@cindy/device-link';
+import { fenceSessionRouteChange, hasSessionRouteChangeFence } from '../maker-host/session-provider-store.js';
 import { deviceLinkInvokeControllerSupports, getDeviceLinkInvokeContext, isDeviceLinkInvoke, runOutsideDeviceLinkInvokeContext } from '../device-link/invoke-context.js';
 import { parseOrcaRemoteLead } from '../../shared/orcaRemoteWorker.js';
 import { isProviderShareAgentDeviceId } from '../../shared/providerShare.js';
@@ -307,7 +308,9 @@ export interface MakerSessionAgentSwitchHandlerDeps {
   describePluginEngine?(providerId: string | null): string | null;
   getSessionRow(sessionId: string): Promise<AgentSwitchSessionRow | null>;
   getLiveSession(sessionId: string): { isTurnRunning(): boolean; sdkSessionId?: string;
-    hasStartedClosing?(): boolean } | null | undefined;
+    hasStartedClosing?(): boolean; hasRouteChangeFence?(): boolean; fenceRouteChange?(next: {
+      model?: string; providerId?: string | null; agentKind?: string; agentDeviceId?: string | null;
+    }): Promise<void> } | null | undefined;
   readOwnerGeneration?(): number;
   resolveHandoffWindow?(input: {
     sessionId: string; agent: 'claude-code' | 'codex' | 'pi'; model: string;
@@ -359,7 +362,7 @@ export interface MakerSessionAgentSwitchHandlerDeps {
    * DB 提交成功后同步跨引擎 provider route。这里只在显式携带 providerId 的
    * 生命周期切换边界调用，避免普通 create/resume 的异步 DB 读取覆盖运行时 SET_MODEL。
    */
-  setSessionProvider(sessionId: string, providerId: string | null): void;
+  setSessionProvider(sessionId: string, providerId: string | null): void | Promise<void>;
   /**
    * 新的跨引擎选择淘汰较早的 deferred model/provider 选择。后者可能正在等待
    * close 完成，必须先清登记，避免它在新 agent route 提交后回写旧 provider。
@@ -666,6 +669,10 @@ export async function relocateForFreshStart(
   assertCurrent();
   const handoff = nativeId ? nativeRelocationHandoff(await deps.peekPendingHandoff?.(sessionId)) : full.handoff;
   assertCurrent();
+  if (hasSessionRouteChangeFence(sessionId)) {
+    await fenceSessionRouteChange(sessionId, { model, agentKind: dbToMakerAgentKind(dbKind), providerId, agentDeviceId });
+    assertCurrent();
+  }
   await deps.applyAgentSwitchToDb(sessionId, {
     agentKind: dbKind,
     model,
@@ -673,7 +680,7 @@ export async function relocateForFreshStart(
     sdkSessionId: nativeId,
     agentDeviceId,
   });
-  deps.setSessionProvider(sessionId, providerId);
+  await deps.setSessionProvider(sessionId, providerId);
   const boundaryContent: AgentSwitchBoundaryContent = {
     fromAgentKind: dbKind,
     toAgentKind: dbKind,
@@ -705,7 +712,7 @@ export async function relocateForFreshStart(
         sdkSessionId: row.sdkSessionId, agentDeviceId: fromAgentDeviceId,
       });
       assertCurrent();
-      deps.setSessionProvider(sessionId, fromProviderId);
+      await deps.setSessionProvider(sessionId, fromProviderId);
       throw err;
     }
     deps.log.warn('agent-switch: boundary message insert failed on fresh-start relocation (degraded)', {
@@ -1224,6 +1231,18 @@ export async function performSessionAgentSwitch(
       params.assertSelectionCurrent?.();
     }
     throwIfAgentSwitchAborted(signal);
+    const hasRegisteredFence = hasSessionRouteChangeFence(sessionId);
+    if (hasRegisteredFence || (live?.fenceRouteChange && (live.hasRouteChangeFence?.() ?? true))) {
+      const next = { model, agentKind: targetAgentKind, agentDeviceId: targetAgentDeviceId,
+        ...(normalizedProviderId !== undefined ? { providerId: normalizedProviderId } : {}) };
+      if (live && deps.getLiveSession(sessionId) !== live) throw new Error('Session runtime changed during agent relocation');
+      if (hasRegisteredFence) await fenceSessionRouteChange(sessionId, next);
+      else await live!.fenceRouteChange!(next);
+      throwIfAgentSwitchAborted(signal);
+      if (deps.readOwnerGeneration?.() !== ownerGeneration) throw new Error('REMOTE_AGENT_ACCOUNT_CHANGED');
+      params.assertSelectionCurrent?.();
+      if (live && deps.getLiveSession(sessionId) !== live) throw new Error('Session runtime changed during agent relocation');
+    }
     if (live) {
       if (params.onRelocationMutationStart) {
         params.assertSelectionCurrent?.();
@@ -1291,7 +1310,7 @@ export async function performSessionAgentSwitch(
         sdkSessionId: sourceNativeId, agentDeviceId: currentAgentDeviceId,
       });
       assertProbeOwner();
-      deps.setSessionProvider(sessionId, row.providerId);
+      await deps.setSessionProvider(sessionId, row.providerId);
       assertTransferCurrent();
     };
     if (builtinTarget && relocating && !forcedRelocation && fromDbKind === toDbKind && deps.relocateNativeHistory) {
@@ -1346,7 +1365,7 @@ export async function performSessionAgentSwitch(
         agentKind: toDbKind, model, providerId: normalizedProviderId,
         sdkSessionId: relocatedNativeId, agentDeviceId: targetAgentDeviceId,
       });
-      if (normalizedProviderId !== undefined) deps.setSessionProvider(sessionId, normalizedProviderId);
+      if (normalizedProviderId !== undefined) await deps.setSessionProvider(sessionId, normalizedProviderId);
       try {
         assertTransferCurrent();
         await bootstrapSwitchedSessionWithThinking(deps, sessionId, thinkingEnabled, true);
@@ -1412,7 +1431,7 @@ export async function performSessionAgentSwitch(
       throw error;
     }
     if (normalizedProviderId !== undefined) {
-      deps.setSessionProvider(sessionId, normalizedProviderId);
+      await deps.setSessionProvider(sessionId, normalizedProviderId);
     }
     if (typeof thinkingEnabled === 'boolean' && builtinTarget) {
       // 跨引擎切换提交后把用户的思考选择落到本机偏好镜像：普通 send 的 lazy-create

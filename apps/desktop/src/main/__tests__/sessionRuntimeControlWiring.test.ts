@@ -916,19 +916,12 @@ describe('session runtime control wiring', () => {
     // DB 恢复源 provider,否则 currentProviderId 为 null,源模型窗口按全局 modelId
     // 反查,同名模型跨 provider 时不确定 → fail-closed 误报
     // MODEL_WINDOW_CURRENT_CONTEXT_UNKNOWN(#3996)。
-    expect(setModel).not.toContain(
-      'if (requestedProviderId === undefined && !hasSessionProvider(sessionId)) {',
-    );
     const requested = setModel.indexOf('const requestedProviderId = normalizeSessionProviderId(');
-    const restore = setModel.indexOf('if (!hasSessionProvider(sessionId)) {');
-    const hydrate = setModel.indexOf('hydrateSessionProvider(sessionId, persistedProviderId);');
     const current = setModel.indexOf('const currentProviderId = internalOptions.previousPiRoute');
     // The source window is resolved in modelSwitchGateInput.ts; handleSetModel calls it.
     const catalogCurrent = setModel.indexOf('const switchWindows = resolveModelSwitchWindows({');
     expect(requested).toBeGreaterThan(-1);
-    expect(restore).toBeGreaterThan(requested);
-    expect(hydrate).toBeGreaterThan(restore);
-    expect(current).toBeGreaterThan(hydrate);
+    expect(current).toBeGreaterThan(requested);
     // 恢复出的源 provider 必须先于源窗口解析被消费;目标窗口仍由目标 provider 解析。
     expect(catalogCurrent).toBeGreaterThan(current);
     expect(setModel).toContain('currentRuntimeModel, currentProviderId, piPreview, liveCurrentWindow,');
@@ -1326,24 +1319,6 @@ describe('session runtime control wiring', () => {
     expect(setModel).toContain('const assertRuntimeOwnerCurrent = (): void => {');
     expect(setModel).toContain('assertCanCommit: assertRuntimeOwnerCurrent,');
 
-    const retainedRecovery = handlerBody(
-      setModel,
-      'const reconcileRetainedLiveProfile = async (): Promise<void> => {',
-      'const transferDb = getCurrentDbClientSnapshot();',
-    );
-    const capabilityLookup = retainedRecovery.indexOf(
-      'const retainedProviders = await getDesktopProviderService().listProviders({',
-    );
-    const postLookupOwnerFence = retainedRecovery.indexOf(
-      'if (!sessionRuntimeControlOwnerEpochMatches(runtimeOwnerEpoch)) {',
-      capabilityLookup,
-    );
-    const firstRecoveredStoreWrite = retainedRecovery.indexOf(
-      'setSessionProvider(sessionId, retainedProfile.providerId);',
-    );
-    expect(capabilityLookup).toBeGreaterThan(-1);
-    expect(postLookupOwnerFence).toBeGreaterThan(capabilityLookup);
-    expect(postLookupOwnerFence).toBeLessThan(firstRecoveredStoreWrite);
   });
 
   it('clears fixed-effort overrides from lazy bootstrap and the bridge effort store', () => {
@@ -1601,9 +1576,6 @@ describe('session runtime control wiring', () => {
     expect(rollback).toContain('rehydratedColdPiRuntime !== undefined;');
     expect(restoreStores).toBeGreaterThan(-1);
     expect(closeRuntime).toBeGreaterThan(restoreStores);
-    expect(restoreControlStores).toContain(
-      'setSessionProvider(sessionId, previousRuntime.providerId);',
-    );
     expect(restoreControlStores).toContain('setSessionEffort(sessionId, previousRuntime.effort);');
     expect(restoreControlStores).toContain(
       'setSessionFastMode(sessionId, previousRuntime.fastMode);',
@@ -1655,7 +1627,6 @@ describe('session runtime control wiring', () => {
     expect(setModel).toContain('finalPiWindow < verifiedCurrentWindow!');
     expect(setModel).not.toContain('finalPiWindow < targetContextWindow');
     expect(setModel).toContain('internalOptions.previousPiRoute.providerId');
-    expect(setModel).toContain('setSessionProvider(sessionId, internalOptions.previousPiRoute.providerId)');
     expect(setModel).toContain('coldPiRouteWithoutLiveWindowCheck = true');
   });
 
@@ -1910,7 +1881,7 @@ function recoveryFixture() {
   const query = { from: () => query, leftJoin: () => query, where: () => query,
     limit: vi.fn(async () => { order.push('read'); return [row]; }) };
   const db = { clientEpoch: 1, client: { drizzle: { select: () => query } } };
-  const coordinator = { clearError: vi.fn(() => { order.push('clear'); return { status: 'idle' }; }),
+  const coordinator = { clearErrorFenced: vi.fn<(_sessionId: string, _guard?: () => boolean) => { status: string } | Promise<{ status: string }>>(() => { order.push('clear'); return { status: 'idle' }; }),
     hasPendingQueuedWork: vi.fn(() => false), getInputAbortSignal: () => new AbortController().signal };
   const bindings: Record<string, unknown> = {
     createContextOverflowRollover: (deps: unknown) => deps,
@@ -1990,13 +1961,13 @@ describe('Desktop recovery assembly ordering and fences', () => {
     expect(h.order).toEqual(['read', 'read', 'commit']);
   });
 
-  // clearError returns a projection object in the real Desktop coordinator.
-  // The void callback contract must ignore it rather than treating it as a Promise.
-  it.each(['rebuild', 'queued-input'])('keeps %s synchronous when clearError returns a projection', async (entry) => {
+  it.each(['rebuild', 'queued-input'])('preserves %s ordering when clearErrorFenced returns a projection', async (entry) => {
     const h = recoveryFixture(); const deps = await recoveryAssembly(h.bindings);
     if (entry === 'rebuild') {
-      expect(deps.onRebuilt('s')).toBeUndefined();
+      const done = deps.onRebuilt('s');
+      expect(done).toBeUndefined();
       expect(h.order).toEqual(['clear', 'reset']);
+      await done;
     } else {
       expect((deps.getRecoveryAbortSignal('s') as AbortSignal).aborted).toBe(false);
       h.coordinator.hasPendingQueuedWork.mockReturnValue(true);
@@ -2005,6 +1976,48 @@ describe('Desktop recovery assembly ordering and fences', () => {
       expect((signal as AbortSignal).aborted).toBe(true);
       expect(h.order).toEqual(['clear']);
     }
+  });
+
+  it.each(['rebuild', 'queued-input'])('waits for %s error clearance and honors cancellation', async entry => {
+    const h = recoveryFixture(); const deps = await recoveryAssembly(h.bindings);
+    const gate = Promise.withResolvers<void>();
+    const controller = new AbortController();
+    let errorVisible = true;
+    h.coordinator.hasPendingQueuedWork.mockReturnValue(entry === 'queued-input');
+    h.coordinator.clearErrorFenced.mockImplementation(async (_sessionId, guard) => {
+      h.order.push('fenced');
+      await gate.promise;
+      if (guard?.()) { errorVisible = false; h.order.push('clear'); }
+      return { status: 'idle' };
+    });
+    const pending = entry === 'rebuild'
+      ? deps.onRebuilt('s', controller.signal)
+      : deps.getRecoveryAbortSignal('s', controller.signal);
+    expect(h.order).toEqual(['fenced']);
+    expect(errorVisible).toBe(true);
+    controller.abort();
+    gate.resolve();
+    await expect(pending).rejects.toMatchObject({ name: 'AbortError' });
+    expect(errorVisible).toBe(true);
+    expect(h.order).toEqual(['fenced']);
+  });
+
+  it.each(['rebuild', 'queued-input'])('finishes %s only after fenced error clearance', async entry => {
+    const h = recoveryFixture(); const deps = await recoveryAssembly(h.bindings);
+    const gate = Promise.withResolvers<void>();
+    h.coordinator.hasPendingQueuedWork.mockReturnValue(entry === 'queued-input');
+    h.coordinator.clearErrorFenced.mockImplementation(async (_sessionId, guard) => {
+      h.order.push('fenced');
+      await gate.promise;
+      if (guard?.()) h.order.push('clear');
+      return { status: 'idle' };
+    });
+    const pending = entry === 'rebuild' ? deps.onRebuilt('s') : deps.getRecoveryAbortSignal('s');
+    expect(h.order).toEqual(['fenced']);
+    gate.resolve();
+    const result = await pending;
+    expect(h.order).toEqual(entry === 'rebuild' ? ['fenced', 'clear', 'reset'] : ['fenced', 'clear']);
+    if (entry === 'queued-input') expect((result as AbortSignal).aborted).toBe(true);
   });
 
   it('rechecks continuation ownership before sending and preserves authored recovery intent', async () => {

@@ -103,8 +103,8 @@ import {
   touchUserSendInDb,
 } from '../localDb/ipc/sessions.js';
 import {
-  hydrateSessionProvider,
-  setSessionProvider,
+  hydrateSessionProviderAfterFence,
+  setSessionProviderAfterFence,
 } from '../maker-host/session-provider-store.js';
 
 import { resolveSafe as resolveXdtImage } from '../imageCacheStore.desktop.js';
@@ -1011,7 +1011,8 @@ export function createMakerHookSessionRunner(deps: {
           // 也不向服务端谎报创建成功。
           if (admittedProviderId) {
             assertAccount?.();
-            setSessionProvider(req.sessionId, admittedProviderId);
+            await setSessionProviderAfterFence(req.sessionId, admittedProviderId);
+            assertAccount?.();
             await setSessionProviderIdInDb(req.sessionId, admittedProviderId);
           }
           if (
@@ -1138,11 +1139,12 @@ export function createMakerHookSessionRunner(deps: {
       // hydrate —— 仅内存无条目时写入, 不覆盖运行中会话刚在聊天里切的更新值。
       if (req.isNew) {
         if (sessionProviderId && accountStillCurrent()) {
-          setSessionProvider(session.id, sessionProviderId);
+          await setSessionProviderAfterFence(session.id, sessionProviderId);
         }
       } else {
-        hydrateSessionProvider(session.id, rowProviderId);
+        await hydrateSessionProviderAfterFence(session.id, rowProviderId);
       }
+      assertAccount?.();
 
       // 取消探针:回收/重建是异步窗口,期间 task.cancel 的 abort 对旧实例无目标、
       // 对新实例未登记 —— 喊停后不得把消息投给新进程执行。此处尚未发送,提前以

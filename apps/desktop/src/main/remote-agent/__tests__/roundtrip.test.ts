@@ -613,7 +613,7 @@ describe('remote agent round trip', () => {
       },
       controllerTrust: () => 'guest', isControllerAuthorized: () => true,
       providerAccess: { resolve: async () => 'shared-provider', isAllowed: () => granted },
-      bindGuestProviderRoute: async () => ({ providerId: 'shared-provider', routeToken: 'fixture', modelIds: ['m'], release() {} }),
+      bindGuestProviderRoute: async () => ({ providerId: 'shared-provider', routeToken: 'fixture', modelIds: ['m'], async release() {} }),
       // The restarted host is alive and answers caps, but its in-memory task
       // grant is gone. Only a task-scoped open can prove that.
       directGuestExecution: {
@@ -781,7 +781,7 @@ describe('remote agent round trip', () => {
       readLimits: () => DEFAULT_REMOTE_AGENT_LIMITS, isAgentAvailable: () => true,
       startHosted: async input => fakeHostedAgent(input), controllerTrust: () => 'guest',
       isControllerAuthorized: () => true, providerAccess: { resolve: async () => 'shared-provider', isAllowed: () => true },
-      bindGuestProviderRoute: async () => ({ providerId: 'shared-provider', routeToken: 'fixture', modelIds: ['m', 'm2'], release() {} }),
+      bindGuestProviderRoute: async () => ({ providerId: 'shared-provider', routeToken: 'fixture', modelIds: ['m', 'm2'], async release() {} }),
       captureOwner: () => 'owner', isOwnerCurrent: () => true, runsRoot: hostRoot,
     });
     historyInvoke.mockImplementation(async (device, _channel, [request]) => {
@@ -873,7 +873,7 @@ describe('remote agent round trip', () => {
         controllerTrust: () => 'guest',
         isControllerAuthorized: () => now < leaseUntil,
         providerAccess: { resolve: async () => 'shared-provider', isAllowed: () => now < leaseUntil },
-        bindGuestProviderRoute: async () => ({ providerId: 'shared-provider', routeToken: 'fixture', modelIds: ['m'], release() {} }),
+        bindGuestProviderRoute: async () => ({ providerId: 'shared-provider', routeToken: 'fixture', modelIds: ['m'], async release() {} }),
         captureOwner: () => 'owner', isOwnerCurrent: () => true, runsRoot: hostRoot,
       });
       historyInvoke.mockImplementation(async (device, _channel, [request]) => {
@@ -3023,7 +3023,7 @@ describe('shared direct task lost-grant recovery', () => {
         resolve: async () => 'shared-provider',
         isAllowed: () => true,
       },
-      bindGuestProviderRoute: async () => ({ routeToken: 'route', modelIds: ['m'], release() {} }),
+      bindGuestProviderRoute: async () => ({ routeToken: 'route', modelIds: ['m'], async release() {} }),
       directGuestExecution: {
         ownerScope: () => 'account',
         locate: async () => null,

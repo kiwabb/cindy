@@ -1,6 +1,10 @@
 import { expect, it, vi } from 'vitest';
 import type { DbClient } from '../../localDb/client/DbClient.js';
 import { awaitProtectedOwnerClose, createProtectedOwnerFence } from '../protectedOwnerFence.js';
+import { createDbTransportError, DB_TRANSPORT_OUTCOME_UNKNOWN } from '../../localDb/client/DbTransport.js';
+import { quiescePersonalPublications } from '../personalPublicationBoundary.js';
+import { confirmPersonalOutreachOwnerWorkerTerminated, installPersonalOutreachPublicationGate,
+  withPersonalOutreachPublication } from '../../scheduler-host/personalOutreachPublicationGate.js';
 
 it('keeps protected work fenced after owner invalidation until the exact old worker closes', () => {
   const old = { disposeProtectedFence: vi.fn() } as unknown as DbClient;
@@ -62,4 +66,50 @@ it('does not publish the next owner when the old worker termination is unknown',
   expect(committed).toBe(false);
   expect(() => fence.assertCurrent()).toThrow('PROTECTED_OWNER_FENCE_UNAVAILABLE');
   fence.dispose();
+});
+
+// Unit: a lost publication response cannot authorize an owner transition.
+// The worker integration tests cover real SQLite transactions; this isolates
+// the unknown-response branch and the repair-without-worker-close contract.
+it('keeps repair blocked on unknown publication and waits for worker exit on switch', async () => {
+  const uninstall = installPersonalOutreachPublicationGate('old-scope', 'old-owner');
+  const workerExit = Promise.withResolvers<void>();
+  let committed = false;
+  try {
+    await expect(withPersonalOutreachPublication('old-scope', async () => {
+      throw createDbTransportError(DB_TRANSPORT_OUTCOME_UNKNOWN, 'response lost');
+    })).rejects.toMatchObject({ code: DB_TRANSPORT_OUTCOME_UNKNOWN });
+    await expect(quiescePersonalPublications()).rejects.toThrow('outcome remains unknown');
+    const transition = quiescePersonalPublications(() => workerExit.promise).then(() => { committed = true; });
+    await Promise.resolve();
+    expect(committed).toBe(false);
+    await expect(withPersonalOutreachPublication('old-scope', async () => {}))
+      .rejects.toThrow('admission is closed');
+    workerExit.resolve();
+    await transition;
+    expect(committed).toBe(true);
+  } finally {
+    workerExit.resolve();
+    confirmPersonalOutreachOwnerWorkerTerminated();
+    await quiescePersonalPublications();
+    uninstall();
+  }
+});
+
+it('does not publish a new owner if the old worker termination fails', async () => {
+  const uninstall = installPersonalOutreachPublicationGate('old-scope', 'old-owner');
+  let committed = false;
+  try {
+    await expect(withPersonalOutreachPublication('old-scope', async () => {
+      throw createDbTransportError(DB_TRANSPORT_OUTCOME_UNKNOWN, 'response lost');
+    })).rejects.toMatchObject({ code: DB_TRANSPORT_OUTCOME_UNKNOWN });
+    await expect(quiescePersonalPublications(async () => { throw new Error('worker still alive'); })
+      .then(() => { committed = true; })).rejects.toThrow('worker still alive');
+    expect(committed).toBe(false);
+    await expect(quiescePersonalPublications()).rejects.toThrow('outcome remains unknown');
+  } finally {
+    confirmPersonalOutreachOwnerWorkerTerminated();
+    await quiescePersonalPublications();
+    uninstall();
+  }
 });

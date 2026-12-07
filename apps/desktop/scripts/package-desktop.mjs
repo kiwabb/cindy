@@ -81,6 +81,7 @@ import { buildPersonalUpdateIdentity, assertPersonalUpdateBuildSource, readPerso
 import { assertPackagedPersonalIdentity } from './ci/personal-update-artifacts.mjs';
 import { acquirePackageMachineLock } from './ci/package-machine-lock.mjs';
 import { readLocalSigningIdentity, signLocalMacApp, smokeLocalSignedApp, verifyLocalSigningTrust } from './ci/local-mac-signing.mjs';
+import { migrationResourceIdentity, stagePersonalMigrationResources, verifyPersonalMigrationResources } from './ci/personal-migration-resources.mjs';
 import {
   parsePackageArgs,
   resolvePackageVersion,
@@ -227,13 +228,35 @@ function runForgeMake({ platform, arch, region, version, versionless, noSign, we
   // --no-sign:摘掉 CINDY_WIN_SIGN_CMD,让 forge postPackage 的内部 exe 签名一并
   // 跳过(forge.config.ts 只认这个 env;不摘的话外部签名命令失败会挂整个 make)。
   if (noSign) delete forgeEnv.CINDY_WIN_SIGN_CMD;
-  execFileSync(process.execPath, [
-    path.join(__dirname, 'forge-cli.mjs'), 'make', '--platform', platform, '--arch', arch,
-  ], {
-    cwd: DESKTOP_ROOT,
-    stdio: 'inherit',
-    env: forgeEnv,
-  });
+  const staged = process.env.XDT_MIGRATION_BASE_REF
+    ? stagePersonalMigrationResources(path.resolve(DESKTOP_ROOT, '../..'), process.env.XDT_MIGRATION_BASE_REF)
+    : null;
+  if (staged) {
+    forgeEnv.XDT_PERSONAL_MIGRATION_STAGE = staged.root;
+    forgeEnv.XDT_PERSONAL_MIGRATION_HASH = migrationResourceIdentity(path.join(staged.root, 'personal-drizzle'));
+  } else {
+    delete forgeEnv.XDT_PERSONAL_MIGRATION_STAGE;
+    delete forgeEnv.XDT_PERSONAL_MIGRATION_HASH;
+  }
+  try {
+    execFileSync(process.execPath, [
+      path.join(__dirname, 'forge-cli.mjs'), 'make', '--platform', platform, '--arch', arch,
+    ], {
+      cwd: DESKTOP_ROOT,
+      stdio: 'inherit',
+      env: forgeEnv,
+    });
+    if (staged) {
+      const name = packagedAppName(region);
+      const resources = platform === 'darwin'
+        ? path.join(DESKTOP_ROOT, 'out', `${name}-darwin-${arch}`, `${name}.app`, 'Contents', 'Resources')
+        : path.join(DESKTOP_ROOT, 'out', `${name}-${platform}-${arch}`, 'resources');
+      verifyPersonalMigrationResources(staged.drizzle, path.join(resources, 'drizzle'));
+      verifyPersonalMigrationResources(path.join(staged.root, 'personal-drizzle'), path.join(resources, 'personal-drizzle'));
+    }
+  } finally {
+    if (staged) fs.rmSync(staged.root, { recursive: true, force: true });
+  }
 }
 
 /** PowerShell 单引号字面量转义:内嵌 ' 双写,防路径含单引号时命令截断。 */
@@ -671,7 +694,7 @@ async function main() {
       platform === 'darwin'
         ? path.join(DESKTOP_ROOT, 'out', `${appName}-darwin-${arch}`, `${appName}.app`, 'Contents', 'Resources', 'drizzle')
         : path.join(DESKTOP_ROOT, 'out', `${appName}-${platformKey}`, 'resources', 'drizzle');
-    verifyPackagedDrizzle(drizzleOut);
+    verifyPackagedDrizzle(drizzleOut, process.env.XDT_MIGRATION_BASE_REF ? drizzleOut : undefined);
     verifyPackagedSkillVersionRecords(path.join(path.dirname(drizzleOut), 'system-skills'));
 
     // 读安装包里实际打进去的手册(与 drizzle 同在 Resources 下),写入 build-info。

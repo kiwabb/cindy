@@ -26,17 +26,18 @@ function createDeferred(): { promise: Promise<void>; resolve: () => void } {
 }
 
 describe('Session close lifecycle', () => {
-  function liveTurn(hostContinuation = true, terminalGate?: Promise<void>) {
+  function liveTurn(hostContinuation = true, terminalGate?: Promise<void>, crashOnEnd = false) {
     const queue = createAsyncQueue<AgentEvent>();
     let running = false;
     const handle = {
       id: 'pi-runtime', agentKind: 'pi', model: 'm',
       send: vi.fn(async () => { running = true; }),
-      events: () => terminalGate ? (async function* () {
+      events: () => terminalGate || crashOnEnd ? (async function* () {
         for await (const event of queue) {
           if (event.type === 'done') await terminalGate;
           yield event;
         }
+        if (crashOnEnd) throw new Error('stream failed');
       })() : queue,
       isTurnRunning: () => running,
       close: vi.fn(async () => { running = false; queue.end(); }),
@@ -57,6 +58,272 @@ describe('Session close lifecycle', () => {
     session.onEvent((event) => seen.push(event));
     return { session, handle, queue, seen, idle: () => { running = false; } };
   }
+  it('closes fact admission synchronously before changing a live model, including concurrent no-op changes', async () => {
+    const { session, handle } = liveTurn(false);
+    const drain = createDeferred();
+    const apply = vi.fn(async () => {});
+    Object.assign(handle, { setModel: apply });
+    Object.assign(session.capabilities, { switchModel: { supported: true } });
+    let admission = true;
+    const unregister = session.registerRouteChangeFence(next => {
+      if (next.model === 'm') return Promise.resolve();
+      admission = false;
+      return drain.promise;
+    });
+    const same = session.setModel('m');
+    const change = session.setModel('next', { providerId: 'new-provider' });
+    expect(admission).toBe(false);
+    await same;
+    expect(apply).not.toHaveBeenCalledWith('next', expect.anything());
+    drain.resolve();
+    await change;
+    expect(apply).toHaveBeenCalledWith('next', { providerId: 'new-provider' });
+    unregister();
+    await session.close();
+  });
+
+  it('retains a failed route drain after its hook unregisters', async () => {
+    const { session, handle } = liveTurn(false);
+    const apply = vi.fn(async () => {});
+    Object.assign(handle, { setModel: apply });
+    Object.assign(session.capabilities, { switchModel: { supported: true } });
+    const unregister = session.registerRouteChangeFence(async () => { throw Error('drain failed'); });
+    await expect(session.setModel('next')).rejects.toThrow('drain failed');
+    unregister();
+    await expect(session.setModel('another')).rejects.toThrow('drain failed');
+    expect(apply).not.toHaveBeenCalled();
+    await expect(session.close()).rejects.toThrow('drain failed');
+  });
+
+  it('waits for route revocation on close and never applies the old model switch afterward', async () => {
+    const { session, handle } = liveTurn(false);
+    const drain = createDeferred();
+    const apply = vi.fn(async () => {});
+    Object.assign(handle, { setModel: apply });
+    Object.assign(session.capabilities, { switchModel: { supported: true } });
+    session.registerRouteChangeFence(() => drain.promise);
+    const switching = session.setModel('next');
+    const rejected = expect(switching).rejects.toThrow('Session closed during model route change');
+    let closed = false;
+    const closing = session.close().then(() => { closed = true; });
+    await Promise.resolve();
+    expect(closed).toBe(false);
+    drain.resolve();
+    await rejected;
+    await closing;
+    expect(apply).not.toHaveBeenCalled();
+  });
+
+  it('drains every concurrent route revocation before reporting a failed close', async () => {
+    const { session, handle } = liveTurn(false);
+    const later = createDeferred();
+    const apply = vi.fn(async () => {});
+    Object.assign(handle, { setModel: apply });
+    Object.assign(session.capabilities, { switchModel: { supported: true } });
+    session.registerRouteChangeFence(next => next.model === 'first' ? Promise.reject(Error('first failed')) : later.promise);
+    const first = expect(session.setModel('first')).rejects.toThrow('first failed');
+    const second = expect(session.setModel('second')).rejects.toThrow('first failed');
+    let settled = false;
+    const closing = session.close().then(() => { settled = true; }, () => { settled = true; });
+    await first;
+    await Promise.resolve();
+    expect(settled).toBe(false);
+    later.resolve();
+    await second;
+    await closing;
+    expect(settled).toBe(true);
+    expect(apply).not.toHaveBeenCalled();
+  });
+
+
+  // Unit: a host's admitted commit must drain before lifecycle publication.
+  // Existing close coverage has no host admission fence; the minimal race is
+  // one pending commit plus a new request during abort, teardown, or exit.
+  it('dispatches abort immediately while draining, and keeps admission blocked across concurrent aborts', async () => {
+    const { session, handle } = liveTurn(false);
+    const drain = createDeferred();
+    const firstAbort = createDeferred();
+    const secondAbort = createDeferred();
+    vi.mocked(handle.abort).mockImplementationOnce(() => firstAbort.promise).mockImplementationOnce(() => secondAbort.promise);
+    let admitted = true;
+    const statuses: string[] = [];
+    session.onStatusChange((status) => {
+      statuses.push(status);
+      if (status === 'active') admitted = true;
+    });
+    session.registerStatusQuiesce(() => {
+      admitted = false;
+      return drain.promise;
+    });
+
+    const first = session.abort();
+    const second = session.abort();
+    expect(handle.abort).toHaveBeenCalledTimes(2);
+    expect(admitted).toBe(false);
+    expect(session.getStatus()).toBe('active');
+    drain.resolve();
+    await vi.waitFor(() => expect(statuses).toEqual(['aborting']));
+    firstAbort.resolve();
+    await first;
+    expect(admitted).toBe(false);
+    expect(session.getStatus()).toBe('aborting');
+    secondAbort.resolve();
+    await second;
+    expect(statuses).toEqual(['aborting', 'active']);
+    expect(admitted).toBe(true);
+    await session.close();
+  });
+
+  it('does not reopen admission when close races an in-flight abort', async () => {
+    const { session, handle } = liveTurn(false);
+    const drain = createDeferred();
+    const provider = createDeferred();
+    vi.mocked(handle.abort).mockImplementationOnce(() => provider.promise);
+    let admitted = true;
+    const statuses: string[] = [];
+    session.onStatusChange((status) => {
+      statuses.push(status);
+      if (status === 'active') admitted = true;
+    });
+    session.registerStatusQuiesce(() => {
+      admitted = false;
+      return drain.promise;
+    });
+    const aborting = session.abort();
+    const closing = session.close();
+    provider.resolve();
+    drain.resolve();
+    await Promise.all([aborting, closing]);
+    expect(statuses).toEqual(['closed']);
+    expect(admitted).toBe(false);
+  });
+
+  it('dispatches abort even when the admission hook throws', async () => {
+    const { session, handle } = liveTurn(false);
+    const failure = new Error('cannot drain');
+    let admitted = true;
+    session.registerStatusQuiesce(() => {
+      admitted = false;
+      throw failure;
+    });
+    await expect(session.abort()).rejects.toBe(failure);
+    expect(handle.abort).toHaveBeenCalledOnce();
+    expect(session.getStatus()).toBe('active');
+    expect(admitted).toBe(false);
+    await expect(session.close()).rejects.toBe(failure);
+  });
+
+  it.each([
+    ['close', false], ['close', true], ['detach', false], ['detach', true],
+  ] as const)('%s %s waits for admitted work before publishing', async (method, fails) => {
+    const { session, handle } = liveTurn(false);
+    const drain = createDeferred();
+    let admitted = true;
+    const statuses: string[] = [];
+    session.onStatusChange((status) => statuses.push(status));
+    session.registerStatusQuiesce(() => {
+      admitted = false;
+      return drain.promise;
+    });
+    const failure = new Error('teardown failed');
+    if (method === 'detach') {
+      handle.detach = vi.fn(async () => { if (fails) throw failure; });
+    } else if (fails) {
+      vi.mocked(handle.close).mockRejectedValueOnce(failure);
+    }
+
+    const closing = session[method]();
+    const duplicate = session.close();
+    expect(duplicate).toBe(closing);
+    expect(admitted).toBe(false);
+    expect(session.getStatus()).toBe('active');
+    expect(statuses).toEqual([]);
+    drain.resolve();
+    if (fails) {
+      await expect(closing).rejects.toBe(failure);
+      expect(statuses).toEqual(['error']);
+      expect(admitted).toBe(false);
+      await session.close();
+    } else {
+      await closing;
+      expect(statuses).toEqual(['closed']);
+      expect(admitted).toBe(false);
+    }
+  });
+
+  it.each(['end', 'crash'] as const)('drains admitted work when the event stream %s', async (ending) => {
+    const { session, queue } = liveTurn(false, undefined, ending === 'crash');
+    const drain = createDeferred();
+    let admitted = true;
+    const statuses: string[] = [];
+    session.onStatusChange((status) => statuses.push(status));
+    session.registerStatusQuiesce(() => {
+      admitted = false;
+      return drain.promise;
+    });
+    await session.send('start stream');
+    queue.end();
+    await vi.waitFor(() => expect(admitted).toBe(false));
+    const closing = session.close();
+    expect(session.getStatus()).toBe('active');
+    expect(statuses).toEqual([]);
+    drain.resolve();
+    await closing;
+    expect(statuses).toEqual(['closed']);
+    expect(admitted).toBe(false);
+  });
+
+  it('retains a started drain after unregister and shares it with reentrant close', async () => {
+    const { session, handle } = liveTurn(false);
+    const drain = createDeferred();
+    let nested: Promise<void> | undefined;
+    let calls = 0;
+    const unregister = session.registerStatusQuiesce(() => {
+      calls++;
+      nested = session.close();
+      unregister();
+      return drain.promise;
+    });
+    const closing = session.close();
+    expect(nested).toBe(closing);
+    expect(calls).toBe(1);
+    expect(handle.close).toHaveBeenCalledOnce();
+    expect(session.getStatus()).toBe('active');
+    drain.resolve();
+    await closing;
+    expect(session.getStatus()).toBe('closed');
+  });
+
+  it.each(['throw', 'reject'] as const)('fails closed when the host drain %s', async (failureMode) => {
+    const { session, handle } = liveTurn(false);
+    const failure = new Error('drain failed');
+    let admitted = true;
+    const unregister = session.registerStatusQuiesce(() => {
+      admitted = false;
+      if (failureMode === 'throw') throw failure;
+      return Promise.reject(failure);
+    });
+    const closing = session.close();
+    unregister();
+    await expect(closing).rejects.toBe(failure);
+    await expect(session.close()).rejects.toBe(failure);
+    expect(handle.close).toHaveBeenCalledOnce();
+    expect(session.getStatus()).toBe('active');
+    expect(admitted).toBe(false);
+  });
+
+  it('unregisters an idle hook without delaying ordinary status changes', async () => {
+    const { session, handle } = liveTurn(false);
+    const hook = vi.fn(() => Promise.resolve());
+    session.registerStatusQuiesce(hook)();
+    const aborting = session.abort();
+    expect(handle.abort).toHaveBeenCalledOnce();
+    expect(session.getStatus()).toBe('aborting');
+    await aborting;
+    expect(session.getStatus()).toBe('active');
+    expect(hook).not.toHaveBeenCalled();
+    await session.close();
+  });
 
   it('recycles unclaimed silent-stop terminals instead of inventing a Host owner', async () => {
     const { session, handle, queue, seen, idle } = liveTurn(false);

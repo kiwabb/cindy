@@ -18178,6 +18178,11 @@
       "invalid": "Enter a valid date and time",
       "expired": "Expired"
     },
+    "personalFollowUpNotice": {
+      "title": "Personal follow-ups",
+      "busy": "Another personal version holds the follow-ups, or they are being safely taken over. Ordinary tasks are still available.",
+      "unavailable": "Could not access personal follow-ups. Ordinary tasks are still available."
+    },
     "webhook": {
       "title": "Webhook trigger",
       "url": "Receiving address",

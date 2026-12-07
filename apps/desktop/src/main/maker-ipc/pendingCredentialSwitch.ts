@@ -6,7 +6,7 @@ import {
   isLocalSessionBusy,
   prepareLocalSessionCredentialModeSwitch,
 } from '../maker-host/codex-credential-switch.js';
-import { getSessionProvider, setSessionProvider } from '../maker-host/session-provider-store.js';
+import { getSessionProvider, setSessionProviderAfterFence } from '../maker-host/session-provider-store.js';
 
 /**
  * PendingCredentialSwitchService —— 会话凭证形态切换的「延迟生效」登记表。
@@ -339,7 +339,8 @@ export class PendingCredentialSwitchService {
           await this.deps.persistRoute(sessionId, target.previousRoute);
         }
         if (this.pending.get(sessionId) !== target || !this.piOwnerCurrent(target) || !this.permitted(sessionId, target)) return;
-        if (target.previousRoute) setSessionProvider(sessionId, target.previousRoute.providerId);
+        if (target.previousRoute) await setSessionProviderAfterFence(sessionId, target.previousRoute.providerId);
+        if (this.pending.get(sessionId) !== target || !this.piOwnerCurrent(target) || !this.permitted(sessionId, target)) return;
         this.pending.delete(sessionId);
         restored = true;
       };
@@ -530,7 +531,8 @@ export class PendingCredentialSwitchService {
     if (resolved.apply) {
       // Desktop publishes the provider to memory before persistence. With a permit,
       // the assembly commits it alongside the SQLite write so a hold cannot split them.
-      if (!this.deps.settlementPermit) setSessionProvider(sessionId, resolved.providerId);
+      if (!this.deps.settlementPermit) await setSessionProviderAfterFence(sessionId, resolved.providerId);
+      if (this.pending.get(sessionId) !== target || !this.permitted(sessionId, target)) return;
       // 裁决改了落地路由(reroute / 丢弃停用显式来源 / 全停换模型或清空):回写 DB
       // —— renderer 在 deferred 接受时已按请求值落盘 sessions 行,不纠正的话下一次
       // 懒 resume 按停用路由重建(resume 免裁决)。回写必须 **await 且先于**删登记 /
@@ -580,7 +582,8 @@ export class PendingCredentialSwitchService {
         if (this.pending.get(sessionId) !== target || !this.permitted(sessionId, target)) return;
       }
       if (this.deps.settlementPermit && getSessionProvider(sessionId) !== resolved.providerId) {
-        setSessionProvider(sessionId, resolved.providerId);
+        await setSessionProviderAfterFence(sessionId, resolved.providerId);
+        if (this.pending.get(sessionId) !== target || !this.permitted(sessionId, target)) return;
       }
       this.deps.logger?.info(`pending credential switch applied on ${reason}`, {
         sessionId,

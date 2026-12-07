@@ -82,7 +82,7 @@ describe('Chat Server membership notices', () => {
     service = withChatServer({ dispose: vi.fn(), listGroups: async () => ({ ok: true, groups: [] }) } as unknown as BotGroupChatService,
       { dispatch, onChanged: changed } as unknown as BotGroupChatServiceDeps);
   });
-  afterEach(() => { service.dispose(); vi.useRealTimers(); vi.clearAllMocks(); });
+  afterEach(async () => { await service.dispose(); vi.useRealTimers(); vi.clearAllMocks(); });
 
   it('records the displayed main message using its exact server position and reflects another device read', async () => {
     const seq = '9007199254740993';

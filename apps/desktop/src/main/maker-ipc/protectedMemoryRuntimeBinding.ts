@@ -6,9 +6,9 @@ type Worker = ReturnType<typeof createProtectedMemoryWorkerService>;
 
 /** One captured owner/client/canonical selection for both recall and real-time facts. */
 export async function createProtectedMemoryRuntimeBinding(input: { botId: string; worker: Worker; route: FactRoute;
-  analysis: FactAnalysisPort; assertCurrent(): void; onCommitted(): void; reportFailure(): void }) {
+  privateSelectionGeneration?: string; analysis: FactAnalysisPort; assertCurrent(): void; onCommitted(): void; reportFailure(): void }) {
   input.assertCurrent();
-  const bound = await input.worker.bind(input.botId);
+  const bound = await input.worker.bind(input.botId, input.privateSelectionGeneration);
   const selection = await bound.selection();
   input.assertCurrent();
   if (!selection.active) throw Error('COMPANION_PRIVATE_SELECTION_REQUIRED');

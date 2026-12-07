@@ -276,7 +276,7 @@ export async function replayContextRecoveryWithPorts(ports: ReplayContextRecover
 
 export interface RecoveryCallbackPorts {
   getCoordinator(): {
-    clearError(sessionId: string): void;
+    clearErrorFenced(sessionId: string, guard?: () => boolean): unknown | Promise<unknown>;
     hasPendingQueuedWork(sessionId: string): boolean;
     getInputAbortSignal(sessionId: string): AbortSignal;
   } | null;
@@ -284,24 +284,41 @@ export interface RecoveryCallbackPorts {
 }
 
 export function contextRecoveryRebuilt(
-  ports: RecoveryCallbackPorts, sessionId: string,
-): void {
+  ports: RecoveryCallbackPorts, sessionId: string, signal?: AbortSignal,
+): void | Promise<void> {
   // overflow 终态已先走 coordinator onTurnEvent('error')，会留下 active-turn
   // recovery 和错误横幅。重放绕开 coordinator，随后的 done 会被 recovery 吃掉。
-  ports.getCoordinator()?.clearError(sessionId);
-  // 新原生上下文没看过任何环境说明:下一轮整体重发(重放路径不经 send 事务)。
-  ports.resetWireNotes(sessionId);
+  signal?.throwIfAborted();
+  const coordinator = ports.getCoordinator();
+  const finish = () => {
+    signal?.throwIfAborted();
+    if (coordinator && ports.getCoordinator() !== coordinator) throw new Error('Context recovery coordinator changed');
+    // 新原生上下文没看过任何环境说明:下一轮整体重发(重放路径不经 send 事务)。
+    ports.resetWireNotes(sessionId);
+  };
+  if (coordinator) {
+    const clearing = coordinator.clearErrorFenced(sessionId, () =>
+      !signal?.aborted && ports.getCoordinator() === coordinator);
+    if (clearing instanceof Promise) return clearing.then(finish);
+  }
+  finish();
 }
 
 export function contextRecoveryAbortSignal(
-  ports: RecoveryCallbackPorts, sessionId: string,
-): AbortSignal {
+  ports: RecoveryCallbackPorts, sessionId: string, signal?: AbortSignal,
+): AbortSignal | Promise<AbortSignal> {
+  signal?.throwIfAborted();
   const coordinator = ports.getCoordinator()!;
   if (coordinator.hasPendingQueuedWork(sessionId)) {
     // The terminal error may have installed recovery after this input was
     // queued. Release that old error so the queued input can actually drain.
-    coordinator.clearError(sessionId);
-    return AbortSignal.abort();
+    const clearing = coordinator.clearErrorFenced(sessionId, () =>
+      !signal?.aborted && ports.getCoordinator() === coordinator);
+    const cancelled = () => {
+      signal?.throwIfAborted();
+      return AbortSignal.abort();
+    };
+    return clearing instanceof Promise ? clearing.then(cancelled) : cancelled();
   }
   return coordinator.getInputAbortSignal(sessionId);
 }

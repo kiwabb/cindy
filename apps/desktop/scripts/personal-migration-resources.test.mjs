@@ -1,0 +1,38 @@
+import { test, expect } from 'vitest';
+import { execFileSync } from 'node:child_process';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { stagePersonalMigrationResources, verifyPersonalMigrationResources } from './ci/personal-migration-resources.mjs';
+
+test('packages committed 0155 bytes separately from newer personal history', (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'cindy-migration-stage-test-'));
+  t.onTestFinished(() => fs.rmSync(root, { recursive: true, force: true }));
+  const dir = path.join(root, 'apps/desktop/drizzle');
+  fs.mkdirSync(path.join(dir, 'meta'), { recursive: true });
+  fs.writeFileSync(path.join(dir, '0155_original.sql'), 'original\r\n');
+  fs.writeFileSync(path.join(dir, 'meta/_journal.json'), '{}');
+  fs.writeFileSync(path.join(dir, 'meta/0155_snapshot.json'), '{}');
+  const git = (...args) => execFileSync('git', args, { cwd: root, encoding: 'utf8' }).trim();
+  fs.writeFileSync(path.join(root, '.gitattributes'), '*.sql -text\n');
+  git('init', '-q');
+  git('add', '.');
+  git('-c', 'user.name=Test', '-c', 'user.email=test@example.invalid', 'commit', '-qm', 'base');
+  const base = git('rev-parse', 'HEAD');
+  fs.writeFileSync(path.join(dir, '0155_original.sql'), 'personal');
+  fs.writeFileSync(path.join(dir, '0157_personal.sql'), 'new');
+  const staged = stagePersonalMigrationResources(root, base);
+  t.onTestFinished(() => fs.rmSync(staged.root, { recursive: true, force: true }));
+  expect(fs.readFileSync(path.join(staged.drizzle, '0155_original.sql'), 'utf8')).toBe('original\r\n');
+  expect(fs.existsSync(path.join(staged.drizzle, 'meta/0155_snapshot.json'))).toBe(false);
+  expect(fs.readFileSync(path.join(staged.root, 'personal-drizzle/0157_personal.sql'), 'utf8')).toBe('new');
+  const copy = path.join(root, 'copy');
+  fs.cpSync(staged.drizzle, copy, { recursive: true });
+  verifyPersonalMigrationResources(staged.drizzle, copy);
+  fs.writeFileSync(path.join(copy, '0155_original.sql'), 'tampered');
+  expect(() => verifyPersonalMigrationResources(staged.drizzle, copy)).toThrow();
+  expect(() => stagePersonalMigrationResources(root, 'HEAD')).toThrow();
+  git('add', '.');
+  git('-c', 'user.name=Test', '-c', 'user.email=test@example.invalid', 'commit', '-qm', 'personal');
+  expect(() => stagePersonalMigrationResources(root, git('rev-parse', 'HEAD'))).toThrow('newer than schema 0155');
+});

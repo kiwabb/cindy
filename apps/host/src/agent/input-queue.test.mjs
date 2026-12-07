@@ -3177,9 +3177,9 @@ test('context recovery assembly: onRebuilt changes nothing once the runtime is c
     await r.overflow(id);
     await waitFor(() => Boolean(r.h.queue.projection(id).error));
   };
-  const clear = id => r.runtimes.at(-1).coordinator.clearError(id);
+  const clear = id => r.runtimes.at(-1).coordinator.clearErrorFenced(id);
   await failed('rebuilt-control');
-  clear('rebuilt-control');
+  await clear('rebuilt-control');
   assert.equal(r.h.queue.projection('rebuilt-control').error, null, 'otherwise it clears the error at once');
 
   await failed('rebuilt-closed');

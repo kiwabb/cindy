@@ -82,7 +82,7 @@ export function createGuestProviderRouteBinder(deps: {
     // would otherwise zero those counters without delivering them to O.
     const receiptMetering = sharedPeer && (deps.receiptMeteringAllowed?.(controller, sessionId) ?? true)
       && (kind === 'codex' || kind === 'pi') && provider && providerWeeklyQuotaSource(provider) === 'codex' && !!deps.recordRequestUsage;
-    const binding = registerGuestProviderRoute(hostSessionId, providerId, allowsModel, () => {
+    const binding = await registerGuestProviderRoute(hostSessionId, providerId, allowsModel, () => {
       if (deps.modelRestricted?.(controller, sessionId)) return true;
       if (relayModelAccess) return true;
       try {
@@ -93,7 +93,7 @@ export function createGuestProviderRouteBinder(deps: {
       if (!isCurrent()) return;
       const model = findCatalogModel(provider, sample.model, kind)?.id ?? sample.model;
       deps.recordRequestUsage!(controller, providerId, kind, { ...sample, model });
-    } : undefined);
+    } : undefined, isCurrent);
     return {
       receiptMetering: !!receiptMetering,
       routeToken: binding.token,

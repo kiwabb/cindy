@@ -20,7 +20,7 @@ import { acpHarnessKeyFromProviderId, type AgentKind, type Maker, type Session, 
 import { throwIpcError } from '../utils/ipcValidate.js';
 import { sessions } from '../localDb/schema.js';
 import { isDeviceLinkInvoke, readDeviceLinkModelSelectionOrigin, deviceLinkInvokeControllerSupports } from '../device-link/invoke-context.js';
-import { normalizeSessionProviderId, getSessionProvider, hasSessionProvider, setSessionProvider, hydrateSessionProvider, clearSessionProvider } from '../maker-host/session-provider-store.js';
+import { normalizeSessionProviderId, getSessionProvider, hasSessionProvider, fenceSessionRouteChange, setSessionProviderAfterFence, hydrateSessionProviderAfterFence, clearSessionProviderAfterFence } from '../maker-host/session-provider-store.js';
 import { dbToMakerAgentKind } from '../../shared/agentKindConversion.js';
 import { isPluginEngineEffort } from '../../shared/pluginEngines.js';
 import { getSessionFastMode, getSessionEffort, setSessionEffort, setSessionFastMode } from '../maker-host/session-effort-store.js';
@@ -409,6 +409,9 @@ export function createHandleSetModel(bindPorts: () => SessionRuntimeSelectionPor
           effort: atomicSelection?.effort,
         });
         const effort = isPluginEngineEffort(target.effort) ? target.effort : undefined;
+        await fenceSessionRouteChange(sessionId, { model: target.model });
+        assertRuntimeOwnerCurrent();
+        assertSharedTaskCurrent.admit();
         if (live && runtimeStatus.status === 'active') {
           await live.setModel(target.model, effort ? { effort } : undefined);
           assertRuntimeOwnerCurrent();
@@ -462,7 +465,6 @@ export function createHandleSetModel(bindPorts: () => SessionRuntimeSelectionPor
             .where(eq(sessions.id, sessionId))
             .limit(1);
           persistedProviderId = row?.providerId?.trim() || null;
-          hydrateSessionProvider(sessionId, persistedProviderId);
         } catch (err) {
           persistedProviderKnown = false;
           log.debug('set-model persisted provider lookup failed (non-fatal)', {
@@ -470,6 +472,7 @@ export function createHandleSetModel(bindPorts: () => SessionRuntimeSelectionPor
             error: err instanceof Error ? err.message : String(err),
           });
         }
+        if (persistedProviderKnown) await hydrateSessionProviderAfterFence(sessionId, persistedProviderId);
       }
       const currentProviderId = internalOptions.previousPiRoute
         ? internalOptions.previousPiRoute.providerId
@@ -729,7 +732,7 @@ export function createHandleSetModel(bindPorts: () => SessionRuntimeSelectionPor
       if (internalOptions.previousPiRoute && !maker.getSession(sessionId)) {
         // Renderer may have persisted the deferred target before a Pi turn exited.
         // Restore the captured source identity for the cold window transaction.
-        setSessionProvider(sessionId, internalOptions.previousPiRoute.providerId);
+        await setSessionProviderAfterFence(sessionId, internalOptions.previousPiRoute.providerId);
       }
       const previousRuntime = {
         hadProviderRoute: hasSessionProvider(sessionId),
@@ -758,11 +761,11 @@ export function createHandleSetModel(bindPorts: () => SessionRuntimeSelectionPor
         runtimeStatus.orcaRole === 'worker' &&
         liveSessionBeforeRouteChange !== undefined &&
         (liveSessionBeforeRouteChange.model !== model || currentProviderId !== targetProviderId);
-      const restoreControlStores = () => {
+      const restoreControlStores = async () => {
         if (previousRuntime.hadProviderRoute) {
-          setSessionProvider(sessionId, previousRuntime.providerId);
+          await setSessionProviderAfterFence(sessionId, previousRuntime.providerId);
         } else {
-          clearSessionProvider(sessionId);
+          await clearSessionProviderAfterFence(sessionId);
         }
         setSessionEffort(sessionId, previousRuntime.effort);
         setSessionFastMode(sessionId, previousRuntime.fastMode);
@@ -1078,6 +1081,9 @@ export function createHandleSetModel(bindPorts: () => SessionRuntimeSelectionPor
           let confirmationContextTokens: number | undefined;
           let preparation: ModelWindowSwitchPreparationResult;
           try {
+            await fenceSessionRouteChange(sessionId, { model, providerId: targetRouteProviderId });
+            assertRuntimeOwnerCurrent();
+            assertSharedTaskCurrent.admit();
             preparation = await contextOverflowRolloverHolder.prepareModelWindowSwitch(sessionId, {
               contextWindow: targetContextWindow!,
               verifiedHandoffWindow: runtimeAgentKind ? resolveConfiguredContextWindow(
@@ -1120,7 +1126,7 @@ export function createHandleSetModel(bindPorts: () => SessionRuntimeSelectionPor
             if (!previousRuntime.hadLiveSession && maker.getSession(sessionId)) {
               await withRehydrateCloseSuppressed(sessionId, () => maker.closeSession(sessionId));
             }
-            restoreControlStores();
+            await restoreControlStores();
             if (isDeviceLinkInvoke()) {
               throwIpcError(
                 'PRECONDITION_FAILED',
@@ -1234,7 +1240,7 @@ export function createHandleSetModel(bindPorts: () => SessionRuntimeSelectionPor
           fastMode: retainedSession.getFastMode() ?? previousRuntime.fastMode,
         };
         if (effectiveProviderId !== undefined) {
-          setSessionProvider(sessionId, retainedProfile.providerId);
+          await setSessionProviderAfterFence(sessionId, retainedProfile.providerId);
         }
         setSessionEffort(sessionId, retainedProfile.effort);
         setSessionFastMode(sessionId, retainedProfile.fastMode);
@@ -1456,7 +1462,7 @@ export function createHandleSetModel(bindPorts: () => SessionRuntimeSelectionPor
         }
         const piSessionAfterRouteChange = maker.getSession(sessionId);
         if (ownerPiFinalWindow && result.status === 'applied' && result.retiredRuntime) {
-          restoreControlStores();
+          await restoreControlStores();
           throwIpcError('PRECONDITION_FAILED', 'Pi final context window could not be verified; runtime selection was not changed');
         }
         if (
@@ -1468,7 +1474,7 @@ export function createHandleSetModel(bindPorts: () => SessionRuntimeSelectionPor
           !coldPiRouteWithoutLiveWindowCheck
         ) {
           if (!piSessionAfterRouteChange) {
-            restoreControlStores();
+            await restoreControlStores();
             throwIpcError(
               localModelWindowSwitchErrorCode('MODEL_WINDOW_TARGET_CONTEXT_UNKNOWN'),
               'Pi target runtime could not be verified; runtime selection was not accepted',
@@ -1634,6 +1640,9 @@ export function createHandleSetModel(bindPorts: () => SessionRuntimeSelectionPor
           }
           const routeProjectionOwnerScope = captureDataOwnerBroadcastScope();
           try {
+            await fenceSessionRouteChange(sessionId, {
+              model, ...(effectiveProviderId !== undefined ? { providerId: normalizeSessionProviderId(effectiveProviderId) ?? null } : {}),
+            });
             assertRuntimeOwnerCurrent();
             assertSharedTaskCurrent.admit();
             await persistSessionFields(sessionId, patch);
@@ -1644,7 +1653,7 @@ export function createHandleSetModel(bindPorts: () => SessionRuntimeSelectionPor
             // in-memory side effect while generation/effectiveOverride still
             // describe the old profile.
             if (!internalOptions.applyingPiCredentialPending) pendingCredentialSwitchHolder?.clear(sessionId);
-            restoreControlStores();
+            await restoreControlStores();
             let recoveryError: unknown;
             const shouldCloseRuntimeAfterPersistenceFailure =
               (result.status !== 'deferred' && previousRuntime.hadLiveSession) ||

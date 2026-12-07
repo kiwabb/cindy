@@ -85,9 +85,9 @@ describe('Codex proxy guard for shared-provider guests', () => {
   // A missing MIME header must not drop the only token source in receipt mode.
   // The actual guest binding/receipt parser must also count a duplicate terminal
   // frame only once, and reject a response belonging to a replaced binding.
-  it('meters an untyped Codex SSE response once and isolates replaced guest bindings', () => {
+  it('meters an untyped Codex SSE response once and isolates replaced guest bindings', async () => {
     const record = vi.fn();
-    const binding = registerGuestProviderRoute('guest-session', 'shared-a', undefined, undefined, undefined, record);
+    const binding = await registerGuestProviderRoute('guest-session', 'shared-a', undefined, undefined, undefined, record);
     const receipt = captureGuestRequestUsage('guest-session', 'shared-model')!;
     const sink = createUsagePricingObserver('', receipt);
     const wire = 'event: response.completed\ndata: ' + JSON.stringify({ type: 'response.completed', response: {
@@ -100,15 +100,15 @@ describe('Codex proxy guard for shared-provider guests', () => {
     sink.onEnd?.();
     expect(record).toHaveBeenCalledTimes(1);
     const late = createUsagePricingObserver('', captureGuestRequestUsage('guest-session', 'shared-model')!);
-    registerGuestProviderRoute('guest-session', 'shared-a', undefined, undefined, undefined, record);
-    binding.release();
+    await registerGuestProviderRoute('guest-session', 'shared-a', undefined, undefined, undefined, record);
+    await binding.release();
     late.onData?.(Buffer.from(wire));
     late.onEnd?.();
     expect(record).toHaveBeenCalledTimes(1);
   });
   it('returns an identifiable member-budget refusal and never meters unbound owner requests', async () => {
     const code = 'REMOTE_AGENT_MEMBER_BUDGET_PAUSED';
-    registerGuestProviderRoute('budget-guest', 'openai', () => false, () => true, () => ({ code, message: `[${code}] Choose another model.` }));
+    await registerGuestProviderRoute('budget-guest', 'openai', () => false, () => true, () => ({ code, message: `[${code}] Choose another model.` }));
     const guard = createCodexGuestRoutingGuard('openai', 'oauth-bearer', 'budget-guest');
     const decision = await guard({ model: 'astra' }, ctx('/responses'));
     let body = '';
@@ -118,14 +118,14 @@ describe('Codex proxy guard for shared-provider guests', () => {
     expect(JSON.parse(body).error.code).toBe(code);
     expect(captureGuestRequestUsage('owner-local', 'astra')).toBeUndefined();
   });
-  beforeEach(() => {
+  beforeEach(async () => {
     const provider = (id: string, model: string) => buildUserProvider({
       id,
       name: id,
       runtimes: { codex: { baseUrl: `https://${id}.example/v1`, wireProtocol: 'openai-responses', models: [{ id: model, name: model }] } },
     });
     setCustomProviders([provider('shared-a', 'shared-model'), provider('other-b', 'other-model')]);
-    registerGuestProviderRoute('guest-session', 'shared-a');
+    await registerGuestProviderRoute('guest-session', 'shared-a');
     registerComposed('guest-session', 'guest-thread', 'prompt');
   });
 
@@ -173,7 +173,7 @@ describe('Codex proxy guard for shared-provider guests', () => {
     let allowed = true;
     setDiscoveredCodexModels([]);
     const authorize = vi.fn((candidate: string) => allowed && candidate === model.id);
-    registerGuestProviderRoute('guest-session', 'openai', authorize, () => true);
+    await registerGuestProviderRoute('guest-session', 'openai', authorize, () => true);
     const guard = createCodexGuestRoutingGuard('openai', 'oauth-bearer', 'guest-session');
     const request = () => guard({ model: model.id }, ctx('/responses', { 'thread-id': 'guest-thread' }));
 
@@ -209,7 +209,7 @@ describe('Codex proxy guard for shared-provider guests', () => {
   // A member allowlist must also guard the frozen custom path and take effect without restarting the task.
   it('rechecks model grants for custom routes and refuses requests without a task identity', async () => {
     let allowed = true;
-    registerGuestProviderRoute('guest-session', 'shared-a', (model) => allowed && model === 'shared-model', () => true);
+    await registerGuestProviderRoute('guest-session', 'shared-a', (model) => allowed && model === 'shared-model', () => true);
     const guard = createCodexGuestRoutingGuard('shared-a', 'env-key');
     const path = `${CODEX_CUSTOM_PROVIDER_ROUTE_ROOT}/0123456789abcdef0123/responses`;
     const request = () => guard({ model: 'shared-model' }, ctx(path, { 'thread-id': 'guest-thread' }));
@@ -262,7 +262,7 @@ describe('Codex proxy guard for shared-provider guests', () => {
   ])('authorizes Guardian by its parent model on %s %s', async (providerId, path) => {
     const model = providerId === 'openai' ? 'gpt-5.5' : 'shared-model';
     let allowed = true;
-    registerGuestProviderRoute('guest-session', providerId, candidate => allowed && candidate === model, () => true);
+    await registerGuestProviderRoute('guest-session', providerId, candidate => allowed && candidate === model, () => true);
     registerReviewerRouteContext('guest-session', 'guest-thread', model);
     const guard = createCodexGuestRoutingGuard(providerId, providerId === 'openai' ? 'oauth-bearer' : 'env-key', 'guest-session');
     const body = { model: 'codex-auto-review' };

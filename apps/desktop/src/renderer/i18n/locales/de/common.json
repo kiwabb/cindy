@@ -18178,6 +18178,11 @@
       "invalid": "Gültiges Datum und gültige Uhrzeit eingeben",
       "expired": "Abgelaufen"
     },
+    "personalFollowUpNotice": {
+      "title": "Persönliche Nachverfolgung",
+      "busy": "Eine andere persönliche Version hält die Nachverfolgung, oder sie wird gerade sicher übernommen. Normale Aufgaben bleiben verfügbar.",
+      "unavailable": "Auf die persönliche Nachverfolgung konnte nicht zugegriffen werden. Normale Aufgaben bleiben verfügbar."
+    },
     "webhook": {
       "title": "Webhook-Auslöser",
       "url": "Empfangsadresse",

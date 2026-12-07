@@ -84,6 +84,10 @@ export interface MakerMemoryManagerDeps {
    * the global active-workdir projection/reset directory.
    */
   isIndependentScope?: (scopeKey: string) => boolean;
+  /** Host security boundary covering bot store initialization and every asynchronous operation. */
+  withLegacyMemoryAccess?: <T>(scopeKey: string, work: () => Promise<T>) => Promise<T>;
+  /** Host may route bot stores into an isolated, owner-fenced process. */
+  resolveRemoteBotStore?: (botId: string) => Promise<MakerMemoryStore | null>;
   /** SQLite open 工厂, host 注入 (better-sqlite3 是 native module, 不能在 maker-core require) */
   sqliteFactory: SqliteFactory;
   /** Agent 引用 — 强联动 setMemory(false) 关原生时用 */
@@ -547,7 +551,18 @@ export class MakerMemoryManager {
    * 后仍需能清空已有记忆, 重置入口按「不论 makerEnabled 值都能清」语义工作
    * (review #2388 Codex 10th P2)。
    */
-  async getStore(
+  async getStore(absWorkdir: string, opts?: { skipDisabledCheck?: boolean }): Promise<MakerMemoryStore> {
+    const botId = parseBotMemoryScopeKey(absWorkdir);
+    if (botId && this.deps.resolveRemoteBotStore) {
+      const remote = await this.deps.resolveRemoteBotStore(botId);
+      if (remote) return remote;
+    }
+    if (this.deps.withLegacyMemoryAccess && parseBotMemoryScopeKey(absWorkdir) !== null)
+      return this.deps.withLegacyMemoryAccess(absWorkdir, () => this.getStoreUnlocked(absWorkdir, opts));
+    return this.getStoreUnlocked(absWorkdir, opts);
+  }
+
+  private async getStoreUnlocked(
     absWorkdir: string,
     opts?: { skipDisabledCheck?: boolean },
   ): Promise<MakerMemoryStore> {
@@ -661,6 +676,9 @@ export class MakerMemoryManager {
       nativeFileEdits: this.getProjectMemoryDirectory(absWorkdir) !== undefined,
       db,
       logger: this.logger.child(`memory:${sanitized}`),
+      ...(this.deps.withLegacyMemoryAccess && parseBotMemoryScopeKey(absWorkdir) !== null
+        ? { withAccess: <T>(work: () => Promise<T>) => this.deps.withLegacyMemoryAccess!(absWorkdir, work) }
+        : {}),
       ...(this.deps.config ? { config: this.deps.config } : {}),
       // store 级 mutation 前置守卫 (review #2388 Codex 5th P1): 裸 store 在
       // manager 守卫之外被调用方使用 (withStore fn / agent prompt 注入路径),

@@ -1307,7 +1307,7 @@ describe('Bot canonical Session lifecycle', () => {
           profile: expect.objectContaining({ [field === 'identitySource' ? 'soul' : 'user']: source }) }));
         expect(state.isDemoted(actor.externalId)).toBe(false);
         expect(runtime.profileFailure(actor.externalId)).toBeUndefined();
-      } finally { runtime.dispose(); companionHomes.reset(); }
+      } finally { runtime.dispose(); await companionHomes.reset(); }
     });
 
     // #9960: the runtime preflight and the real host/SQLite creation must agree. The old
@@ -1336,7 +1336,7 @@ describe('Bot canonical Session lifecycle', () => {
         if (route.includes('/messages?')) return [];
         return {};
       });
-      publish();
+      await publish();
       const runtime = startCompanionCloud({ api, host, endpoint: 'https://synthetic.invalid', humanActorId: 'human', selfDeviceId: 'self',
         current: () => true, bots: () => [], actors: () => actors, publish, initialKick: false });
       try {
@@ -1361,7 +1361,7 @@ describe('Bot canonical Session lifecycle', () => {
         }
         expect(await invoke('local-db:bots:get', 'bot-1')).toEqual(original);
         expect(state.isDemoted('bot-1')).toBe(location !== 'unregistered');
-      } finally { runtime.dispose(); companionHomes.reset(); }
+      } finally { runtime.dispose(); await companionHomes.reset(); }
     });
 
     // Regression (cloud-companions.md §6): the actual host + SQLite singleton must distinguish

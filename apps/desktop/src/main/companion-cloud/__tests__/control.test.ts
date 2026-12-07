@@ -7,6 +7,7 @@ import { readTranscriptPage } from '../room.js';
 import { startCompanionCloud, type CompanionCloudHost, type CompanionCloudRuntime, type CompanionRuntimeActor } from '../runtime.js';
 import type { CompanionApi } from '../types.js';
 import { fakeApi, fakeLocal, memoryState, rejection, type ApiHandler } from './fakes.js';
+vi.mock('../memoryCloudGate.js', () => ({ withMemoryCloudGate: <T>(_botId: string, work: () => Promise<T>) => work() }));
 
 const ROOM = '10000000-0000-4000-8000-000000000001';
 const device = (deviceId: string, extra: Partial<DeviceLinkDeviceView> = {}): DeviceLinkDeviceView => ({

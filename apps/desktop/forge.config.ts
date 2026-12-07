@@ -836,6 +836,12 @@ function stageRipgrep(targetPlatform: string, targetArch: string): void {
 }
 
 function extraResourcesForTarget(targetPlatform: string): string[] {
+  const migrationBase = process.env.XDT_MIGRATION_BASE_REF;
+  const staged = process.env.XDT_PERSONAL_MIGRATION_STAGE;
+  if (migrationBase && (!/^[a-f0-9]{40}$/.test(migrationBase) || !staged || !path.isAbsolute(staged))) {
+    throw new Error('Personal migration base requires a validated staging directory from package-desktop');
+  }
+  if (!migrationBase && staged) throw new Error('Unexpected personal migration staging directory');
   const base = [
     'resources/icon.png',
     'resources/cindy-source.json',
@@ -850,7 +856,7 @@ function extraResourcesForTarget(targetPlatform: string): string[] {
     // Bundled Bot Market teammate packages; packaged builds read them from process.resourcesPath (bot-import/host.ts).
     'resources/bot-packages',
     'resources/tools',
-    'drizzle',
+    ...(staged ? [path.join(staged, 'drizzle'), path.join(staged, 'personal-drizzle')] : ['drizzle']),
     'resources/cc-manager',
     'resources/anthropic-compat-proxy',
     'resources/remote-file-service',
@@ -2255,6 +2261,21 @@ const config: ForgeConfig = {
         },
         {
           entry: 'src/main/localDb/worker/opHandlers/protectedMemoryRpc.ts',
+          config: 'vite.db-worker.config.ts',
+          target: 'preload',
+        },
+        {
+          entry: 'src/main/scheduler-host/personalFollowUpWorker.ts',
+          config: 'vite.db-worker.config.ts',
+          target: 'preload',
+        },
+        {
+          entry: 'src/main/companion-state/personalLegacyMemoryProcess.ts',
+          config: 'vite.db-worker.config.ts',
+          target: 'preload',
+        },
+        {
+          entry: 'src/main/cindy-make/personalOriginalPreflightWorker.ts',
           config: 'vite.db-worker.config.ts',
           target: 'preload',
         },

@@ -29,12 +29,17 @@ import { localDbHostUi } from './hostUi.js';
 import { userDataPath } from '../userDataPath.js';
 import { isHostClientMode } from '../host-client-mode.js';
 import { isCindyPersonalRuntime } from '../cindy-make/versionRuntimeIdentity.js';
+import { assertPersonalSchema } from './worker/opHandlers/personalSchemaVerifier.js';
+import { setPersonalSharedSchema155Owner } from '../cindy-make/personalSharedSchema.js';
 import fs from 'node:fs';
+import path from 'node:path';
+import { createHash } from 'node:crypto';
 
 import { createBetterSqliteDatabase } from './betterSqliteFactory';
 import { ensureCjkFtsTempTriggersInstalled } from './registerCjkSeg';
 import {
   getDrizzleDir,
+  setPersonalDrizzleDir,
   prepareBackupDiskSpace,
   pruneMigrationBackupsToBudget,
   runMigrations,
@@ -52,6 +57,7 @@ import * as schema from './schema';
 import { loadSqliteVec, resetSqliteVecState } from './sqliteVecLoader';
 import {
   checkMigrationCompatibility,
+  createMigrationRuntimeManifest,
   prepareMigrationRuntimeManifest,
   readSchemaVersion,
 } from './migrationRunner';
@@ -79,6 +85,7 @@ let _db: Database.Database | null = null;
 let _drizzle: BetterSQLite3Database<typeof schema> | null = null;
 let _currentUserId: string | null = null;
 let _currentDbPath: string | null = null;
+let personalSchemaVersion: 155 | 157 | null = null;
 let _optimizeTimer: NodeJS.Timeout | null = null;
 // A worker can report corruption after main released its handle. Keep the
 // quarantine by owner-resolved file until explicit recovery closes that owner.
@@ -161,6 +168,16 @@ export async function ensureReady(userId: string): Promise<EnsureReadyResult> {
   assertRuntimeDbAvailable(filePath);
 
   if (_currentUserId === userId && _db) {
+    if (isCindyPersonalRuntime()) {
+      try {
+        if (!personalSchemaVersion) throw new Error('Personal database schema is not verified');
+        assertPersonalSchema(_db, filePath, getDrizzleDir(), personalSchemaVersion);
+        setPersonalSharedSchema155Owner(userId, personalSchemaVersion);
+      } catch (error) {
+        setPersonalSharedSchema155Owner(null);
+        return { ready: false, error: { code: 'MIGRATE_FAILED', message: error instanceof Error ? error.message : String(error) } };
+      }
+    }
     log.info(
       JSON.stringify({ event: 'localDb.ensureReady.already', userId, dbPath: _currentDbPath }),
     );
@@ -178,7 +195,16 @@ export async function ensureReady(userId: string): Promise<EnsureReadyResult> {
     closeDb();
   }
 
-  const passiveSharedUserData = (isCindyPersonalRuntime() && fs.existsSync(filePath)) || (!localDbHostUi().isPackaged() && process.env.XDT_PASSIVE_SHARED_USER_DATA === '1');
+  const personalShared = isCindyPersonalRuntime();
+  if (personalShared) {
+    setPersonalSharedSchema155Owner(null);
+    personalSchemaVersion = null;
+    setPersonalDrizzleDir(null);
+  }
+  if (personalShared && !fs.existsSync(filePath)) {
+    return { ready: false, error: { code: 'MIGRATE_FAILED', message: 'The original owner database is unavailable.' } };
+  }
+  const passiveSharedUserData = personalShared || (!localDbHostUi().isPackaged() && process.env.XDT_PASSIVE_SHARED_USER_DATA === '1');
   // A packaged release may be launched while a shared passive dev instance is still
   // open.  The passive reader lease must continue to block schema writes, but an
   // already-compatible database does not need any startup DDL; let the release use
@@ -360,10 +386,31 @@ export async function ensureReady(userId: string): Promise<EnsureReadyResult> {
     return work();
   };
   try {
+    if (personalShared) {
+      const originalDir = getDrizzleDir();
+      const personalDir = path.join(path.dirname(originalDir), 'personal-drizzle');
+      const original = checkMigrationCompatibility(db, originalDir, filePath);
+      if (original.compatible && original.databaseVersion === 155 && original.checkoutVersion === 155) {
+        assertPersonalSchema(db, filePath, originalDir, 155);
+        personalSchemaVersion = 155;
+      } else {
+        const expectedHash = process.env.XDT_PERSONAL_MIGRATION_HASH;
+        const actualHash = createHash('sha256').update(JSON.stringify(createMigrationRuntimeManifest(personalDir).migrations)).digest('hex');
+        if (!expectedHash || expectedHash !== actualHash) throw new Error('Personal migration resources do not match the packaged application');
+        assertPersonalSchema(db, filePath, personalDir, 157);
+        personalSchemaVersion = 157;
+        setPersonalDrizzleDir(personalDir);
+      }
+    }
     const schemaStartup = await runSchemaStartupPolicy({
       sharedPassive: passiveSharedUserData,
       readOnly: schemaMaintenanceReadOnly,
-      checkCompatibility: () => whileAvailable(() => checkMigrationCompatibility(db, getDrizzleDir(), filePath)),
+      checkCompatibility: () => whileAvailable(() => {
+        const result = checkMigrationCompatibility(db, getDrizzleDir(), filePath);
+        return personalShared && (result.databaseVersion !== personalSchemaVersion || result.checkoutVersion !== personalSchemaVersion)
+          ? { ...result, compatible: false }
+          : result;
+      }),
       checkReadOnlyInvariants: () => whileAvailable(() => ({ compatible: !hasStaleOrcaLeadIndex(db) })),
       prepareRuntimeManifest: () => {
         assertRuntimeDbAvailable(filePath);
@@ -387,6 +434,7 @@ export async function ensureReady(userId: string): Promise<EnsureReadyResult> {
       cleanupSchemaDdl: () => whileAvailable(() => cleanupStaleOrcaLeadIndex(db)),
     });
     assertRuntimeDbAvailable(filePath);
+    if (personalShared && schemaStartup.ready && personalSchemaVersion) assertPersonalSchema(db, filePath, getDrizzleDir(), personalSchemaVersion);
     if (!schemaStartup.ready) {
       const compatibility = schemaStartup.compatibility;
       const message = schemaMaintenanceReadOnly
@@ -501,6 +549,7 @@ export async function ensureReady(userId: string): Promise<EnsureReadyResult> {
   // 之后挂 24h 周期任务按需更新统计。详见 runOptimize 注释。
   runOptimize(0x10002);
   startOptimizeSchedule();
+  if (personalShared && personalSchemaVersion) setPersonalSharedSchema155Owner(userId, personalSchemaVersion);
 
   log.info(JSON.stringify({ event: 'localDb.ensureReady.ok', userId, dbPath: filePath }));
   return { ready: true };
@@ -548,7 +597,7 @@ function openWithPragmas(filePath: string): Database.Database {
  * 失败仅记日志, 不影响业务。
  */
 function runOptimize(mask?: number): void {
-  if (!_db || (_currentDbPath && runtimeCorruptFiles.has(_currentDbPath))) return;
+  if (isCindyPersonalRuntime() || !_db || (_currentDbPath && runtimeCorruptFiles.has(_currentDbPath))) return;
   const t0 = performance.now();
   try {
     _db.pragma(mask !== undefined ? `optimize=${mask}` : 'optimize');
@@ -581,6 +630,7 @@ function stopOptimizeSchedule(): void {
 /** Stop main-owned maintenance as soon as its live client reports corruption. */
 export function markRuntimeDbCorrupt(userId = _currentUserId, error?: Error): void {
   if (!userId) return;
+  if (isCindyPersonalRuntime()) setPersonalSharedSchema155Owner(null);
   const filePath = dbPath(userId);
   if (!runtimeCorruptFiles.has(filePath)) {
     runtimeCorruptFiles.set(filePath, error ?? Object.assign(new Error('Database access stopped after SQLite corruption.'), { code: 'SQLITE_CORRUPT' }));
@@ -607,6 +657,11 @@ export function closeDb(options: CloseDbOptions = {}): void {
       runtimeCorruptFiles.delete(filePath);
       return;
     }
+  }
+  if (!options.preserveSchemaMigrationLease) {
+    setPersonalSharedSchema155Owner(null);
+    if (personalSchemaVersion) setPersonalDrizzleDir(null);
+    personalSchemaVersion = null;
   }
   // 关连接前再跑一次 optimize, 把会话期内积累的统计变化落盘 (官方推荐)
   stopOptimizeSchedule();

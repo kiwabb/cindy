@@ -16,6 +16,7 @@ import { createAgentHandoffPendingRegistry } from '../agentHandoff';
 import { MAKER_INVOKE } from '../channels';
 import { remoteAgentLinkError } from '../../remote-agent/controller/runClient';
 import { IpcHarness } from './helpers/ipcHarness';
+import { registerSessionProviderChangeFence } from '../../maker-host/session-provider-store.js';
 import { getDeviceLinkInvokeContext, runDeviceLinkInvokeContext } from '../../device-link/invoke-context';
 import {
   applyScheduledModelSelection,
@@ -87,6 +88,40 @@ const validParams = {
   model: 'gpt-5.5',
   providerId: null,
 };
+it('drains the live session before committing an agent and device replacement', async () => {
+  const drain = Promise.withResolvers<void>();
+  let admitted = true;
+  const live = { isTurnRunning: () => false, fenceRouteChange: vi.fn(() => { admitted = false; return drain.promise; }) };
+  const { deps, calls } = makeDeps({ getLiveSession: () => live });
+  const switching = performSessionAgentSwitch(deps, { ...validParams, agentDeviceId: 'remote-device',
+    applyNow: true, skipBootstrap: true });
+  await vi.waitFor(() => expect(live.fenceRouteChange).toHaveBeenCalledWith({
+    agentKind: 'codex', model: 'gpt-5.5', providerId: null, agentDeviceId: 'remote-device',
+  }));
+  expect(admitted).toBe(false);
+  expect(calls).not.toContain('close');
+  expect(calls).not.toContain('db');
+  drain.resolve();
+  await switching;
+  expect(calls).toContain('close');
+  expect(calls).toContain('db');
+});
+it('fences a registered old session even when the runtime lookup has already disappeared', async () => {
+  const drain = Promise.withResolvers<void>();
+  const fence = vi.fn(() => drain.promise);
+  const unregister = registerSessionProviderChangeFence('s1', fence);
+  const { deps, calls } = makeDeps({ getLiveSession: () => undefined });
+  try {
+    const switching = performSessionAgentSwitch(deps, { ...validParams, applyNow: true, skipBootstrap: true });
+    await vi.waitFor(() => expect(fence).toHaveBeenCalledOnce());
+    expect(calls).not.toContain('db');
+    unregister();
+    drain.resolve();
+    await switching;
+    expect(calls).toContain('db');
+  } finally { unregister(); drain.resolve(); }
+});
+
 
 // #10893, unit: same-device group members are distinct provider connections.
 // The old same-engine no-op retained the old provider/native session. Exercise

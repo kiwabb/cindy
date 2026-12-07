@@ -6,7 +6,7 @@ import {
   getSessionProvider,
   hasSessionProvider,
   normalizeSessionProviderId,
-  setSessionProvider,
+  setSessionProviderAfterFence,
 } from '../maker-host/session-provider-store.js';
 // type-only import:编译期擦除,不会把 codex-proxy-host 的运行时依赖拖进本模块/单测。
 import type { CodexProxyAuthInjection } from '../maker-host/codex-proxy-host.desktop.js';
@@ -25,6 +25,8 @@ interface RuntimeSetModelSession {
   codexThreadModelProviderId?: string | null;
   codexCindyRemoteCompactionCompatible?: boolean | null;
   model: string;
+  fenceRouteChange?: (next: { model?: string; providerId?: string | null }) => Promise<void>;
+  hasRouteChangeFence?: () => boolean;
   setModel: (
     model: string,
     opts?: { providerId?: string | null; effort?: Effort; contextWindowBudget?: number | null; thinkingEnabled?: boolean },
@@ -147,7 +149,7 @@ export type ApplyRuntimeSetModelChangeResult =
 
 export async function closeRejectedRuntimeAndRestoreControlStores(input: {
   closeRuntime: () => Promise<void>;
-  restoreControlStores: () => void;
+  restoreControlStores: () => void | Promise<void>;
   reportCloseError: (error: unknown) => void;
   assertRuntimeClosed: () => void;
 }): Promise<void> {
@@ -158,7 +160,7 @@ export async function closeRejectedRuntimeAndRestoreControlStores(input: {
   } finally {
     // The old control route must match the unchanged persistent route even when
     // teardown rejects. The caller then verifies that no rejected handle remains.
-    input.restoreControlStores();
+    await input.restoreControlStores();
   }
   input.assertRuntimeClosed();
 }
@@ -291,7 +293,7 @@ export async function applyRuntimeSetModelChange(
     if (input.beforeMutation) await input.beforeMutation();
     input.admit?.();
     await input.relinkCodexThread?.();
-    if (providerId !== undefined) setSessionProvider(sessionId, nextProviderId);
+    if (providerId !== undefined) await setSessionProviderAfterFence(sessionId, nextProviderId);
     input.wakeSessionInputQueue?.(sessionId);
     return { status: 'applied', persistedRoute: true };
   }
@@ -333,8 +335,8 @@ export async function applyRuntimeSetModelChange(
   if (sess && (shouldCloseSession || requiresCodexThreadRelink)) {
     input.assertSessionCloseSupported?.();
     if (input.beforeMutation) await input.beforeMutation();
-    input.admit?.();
     if (isSelfBusy() && input.registerPendingCredentialSwitch) {
+      input.admit?.();
       // A required credential rebuild must also survive close failure: keeping
       // the old process alive cannot be treated as applying the new account.
       await input.registerPendingCredentialSwitch(sessionId, {
@@ -357,6 +359,14 @@ export async function applyRuntimeSetModelChange(
       });
       return { status: 'deferred' };
     }
+    const hasRouteFence = !!sess.fenceRouteChange && (sess.hasRouteChangeFence?.() ?? true);
+    if (hasRouteFence && sess.fenceRouteChange) {
+      await sess.fenceRouteChange({ model, providerId: nextProviderId });
+      if (input.beforeMutation) await input.beforeMutation();
+    }
+    input.admit?.();
+    if (hasRouteFence && maker.getSession(sessionId) !== sess)
+      throw new Error('Session runtime changed during model route fence');
     // 关会话前先清可能存在的 stale pending(后选覆盖先选):close 会触发宿主的
     // onSessionClosed 钩子,pending 若还在会被它以**旧目标**抢先 finalize 并广播,
     // 与本次显式选择打架(review P1 2026-07-04 第三轮);先清让两条 apply 路径读到
@@ -419,7 +429,7 @@ export async function applyRuntimeSetModelChange(
       }
       throw error;
     }
-    if (providerId !== undefined) setSessionProvider(sessionId, nextProviderId);
+    if (providerId !== undefined) await setSessionProviderAfterFence(sessionId, nextProviderId);
     // close + route 都落定后再唤醒队列:排队消息按新凭证形态 lazy-create 派发。
     input.wakeSessionInputQueue?.(sessionId);
     logger?.info('set-model: closed live session for route rebuild', {
@@ -443,9 +453,16 @@ export async function applyRuntimeSetModelChange(
   }
 
   if (input.beforeMutation) await input.beforeMutation();
+  const hasRouteFence = !!sess?.fenceRouteChange && (sess.hasRouteChangeFence?.() ?? true);
+  if (hasRouteFence && sess?.fenceRouteChange) {
+    await sess.fenceRouteChange({ model, providerId: nextProviderId });
+    if (input.beforeMutation) await input.beforeMutation();
+  }
   input.admit?.();
+  if (hasRouteFence && maker.getSession(sessionId) !== sess)
+    throw new Error('Session runtime changed during model route fence');
   if (providerId !== undefined) {
-    setSessionProvider(sessionId, nextProviderId);
+    await setSessionProviderAfterFence(sessionId, nextProviderId);
     // 显式选源且无需切换 → 取消尚未兑现的 pending(后选覆盖先选)。
     input.clearPendingCredentialSwitch?.(sessionId);
   } else if (pendingTarget !== undefined) {
@@ -480,7 +497,7 @@ export async function applyRuntimeSetModelChange(
     });
   } catch (err) {
     if (providerId !== undefined) {
-      setSessionProvider(sessionId, currentProviderId);
+      await setSessionProviderAfterFence(sessionId, currentProviderId);
     }
     // 热切失败:仅 model-only 分支(pendingTarget)恢复 pending —— 显式选源
     // (providerId !== undefined)时旧 pending 已被本次明确选择覆盖,恢复它会静默

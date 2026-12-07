@@ -1,4 +1,4 @@
-import { promises as fs, lstatSync, realpathSync } from 'node:fs';
+import { promises as fs, lstatSync, realpathSync, mkdtempSync, mkdirSync, linkSync, unlinkSync, rmdirSync } from 'node:fs';
 import path from 'node:path';
 import { createHash, randomUUID } from 'node:crypto';
 import type Database from 'better-sqlite3';
@@ -8,10 +8,16 @@ import { ownerScopedPath } from '../../../dataOwnerPath.js';
 import { ownerDatabasePath } from '../../modelDefaultsProfile.js';
 import { projectProtectedMemoryReview } from '../../../maker-ipc/protectedMemoryProjection.js';
 import { createProtectedMemoryHost } from './protectedMemoryHost.js';
+import { assertPersonalSchemaSnapshot, personalSchemaSnapshotFor, type PersonalSchemaSnapshot } from './personalSchemaVerifier.js';
+export { assertPersonalSchema, assertPersonalSharedSchema155, assertPersonalSchemaSnapshot, personalSchemaSnapshotFor } from './personalSchemaVerifier.js';
+export { capturePersonalSqlGuard, type PersonalSqlGuard } from './personalSqlGuard.js';
+import { createPersonalMarkerStore, type AttachedPersonalMarkers, type PersonalMarkerStore } from './personalMarkerStore.js';
 import { readNightlyMemoryAuthorization, revokeNightlyMemoryAuthorization,
   type NightlyMemoryConfiguration, type NightlyMemoryTicket } from '../../../companion-state/nightlyMemoryAuthorization.js';
+import { createPersonalLegacySelectionStore } from '../../../companion-state/personalLegacySelection.js';
 
-interface OwnerEnvelope { botId:string; ownerId:string; ownerEpoch:string; clientEpoch:number }
+interface OwnerEnvelope { botId:string; ownerId:string; ownerEpoch:string; clientEpoch:number; privateSelectionGeneration?:string;
+  nightlyIndependent?:boolean; nightlyGeneration?:string }
 export type ProtectedMemoryWorkerRequest = OwnerEnvelope & (
   | { op:'markerStatus' }
   | { op:'selectionStatus' }
@@ -58,16 +64,73 @@ export type ProtectedMemoryWorkerRequest = OwnerEnvelope & (
 );
 
 type DatabaseConstructor = new (filename:string,options?:Database.Options) => Database.Database;
+/**
+ * Verify the protected 155 authority while the caller holds the owner database's
+ * write transaction. This is evidence for the private selection ledger only;
+ * it does not establish any cross-database atomic commit.
+ */
+export function assertProtectedSelectionAuthority(ownerDb:Database.Database, scope:{
+  userDataDir:string; ownerId:string; botId:string; canonicalSessionId:string|null; drizzleDir:string; allowRetired?:boolean;
+}, openDatabase?: (filename:string, options:Database.Options) => Database.Database):void {
+  if (!ownerDb.inTransaction) throw new Error('COMPANION_OWNER_TRANSACTION_REQUIRED');
+  const databasePath = ownerDatabasePath(scope.userDataDir,scope.ownerId);
+  const actual = (ownerDb.pragma('database_list') as Array<{name:string;file:string}>).find(item => item.name === 'main')?.file;
+  if (actual !== databasePath) throw new Error('COMPANION_OWNER_MISMATCH');
+  const snapshot = personalSchemaSnapshotFor(ownerDb,databasePath,scope.drizzleDir,155);
+  const before = lstatSync(databasePath);
+  const checkOwner = () => {
+    const now = lstatSync(databasePath);
+    if (!ownerDb.inTransaction || !now.isFile() || now.isSymbolicLink() || now.nlink !== 1 ||
+        now.dev !== before.dev || now.ino !== before.ino || realpathSync(databasePath) !== databasePath)
+      throw new Error('COMPANION_OWNER_DATABASE_CHANGED');
+    assertPersonalSchemaSnapshot(ownerDb,snapshot);
+    if (!ownerDb.prepare('SELECT 1 FROM bot_profiles WHERE id=?').get(scope.botId))
+      throw new Error('COMPANION_CANONICAL_CHANGED');
+  };
+  checkOwner();
+  const DatabaseCtor = ownerDb.constructor as DatabaseConstructor;
+  const open = openDatabase ?? ((filename:string,options:Database.Options) => new DatabaseCtor(filename,options));
+  const markers = createPersonalMarkerStore({userDataDir:scope.userDataDir,
+    scope:{ownerId:scope.ownerId,botId:scope.botId,assertCurrent:checkOwner},
+    openDatabase:(filename,options) => open(filename,options)});
+  try {
+    const marker = markers.read();
+    if (marker.kind !== 'marker' || (marker.marker.state !== 'protected' && !(scope.allowRetired && marker.marker.state === 'retired')))
+      throw new Error('COMPANION_PROTECTED_AUTHORITY_REQUIRED');
+    const authorityPath = path.join(ownerScopedPath(scope.userDataDir,scope.ownerId),'bots',scope.botId,'private-memory','authority.db');
+    const authorityBefore = lstatSync(authorityPath);
+    if (!authorityBefore.isFile() || authorityBefore.isSymbolicLink() || authorityBefore.nlink !== 1 ||
+        realpathSync(authorityPath) !== authorityPath) throw new Error('COMPANION_PRIVATE_STORE_REQUIRED');
+    const authority = open(authorityPath,{fileMustExist:true,readonly:true,timeout:0});
+    try {
+      const control = authority.prepare('SELECT scope,authority_id,migrated FROM protected_memory_control WHERE id=1').get() as
+        {scope:string;authority_id:string;migrated:number} | undefined;
+      const authorityAfter = lstatSync(authorityPath);
+      if (!authorityAfter.isFile() || authorityAfter.isSymbolicLink() || authorityAfter.nlink !== 1 ||
+          authorityAfter.dev !== authorityBefore.dev || authorityAfter.ino !== authorityBefore.ino ||
+          realpathSync(authorityPath) !== authorityPath || !control ||
+          control.scope !== JSON.stringify([scope.ownerId,scope.botId]) ||
+          control.authority_id !== marker.marker.authorityId || control.migrated !== 1)
+        throw new Error('COMPANION_AUTHORITY_MARKER_CHANGED');
+      checkOwner();
+      const current = markers.read();
+      if (current.kind !== 'marker' || current.marker.state !== marker.marker.state ||
+          current.marker.authorityId !== marker.marker.authorityId || current.marker.revision !== marker.marker.revision)
+        throw new Error('COMPANION_AUTHORITY_MARKER_CHANGED');
+    } finally { authority.close(); }
+  } finally { markers.close(); }
+}
 const protectedLanes = new WeakMap<Database.Database,Map<string,Promise<unknown>>>();
 
 /** Serializes each bot's worker operations, including asynchronous backups and restart. */
-export function runProtectedMemoryRpc(ownerDb:Database.Database,raw:unknown):Promise<unknown> {
+export function runProtectedMemoryRpc(ownerDb:Database.Database,raw:unknown,personalSharedSchema155 = false,drizzleDir?:string,
+  openDatabase?: (filename:string,options:Database.Options) => Database.Database):Promise<unknown> {
   const key = raw && typeof raw === 'object' && typeof (raw as {botId?:unknown}).botId === 'string'
     ? (raw as {botId:string}).botId : '';
   let lanes = protectedLanes.get(ownerDb);
   if (!lanes) { lanes = new Map(); protectedLanes.set(ownerDb,lanes); }
   const previous = lanes.get(key) ?? Promise.resolve();
-  const task = previous.catch(() => {}).then(() => runProtectedMemoryRpcInLane(ownerDb,raw));
+  const task = previous.catch(() => {}).then(() => runProtectedMemoryRpcInLane(ownerDb,raw,personalSharedSchema155,drizzleDir,openDatabase));
   lanes.set(key,task);
   void task.finally(() => { if (lanes!.get(key) === task) lanes!.delete(key); }).catch(() => {});
   return task;
@@ -75,7 +138,8 @@ export function runProtectedMemoryRpc(ownerDb:Database.Database,raw:unknown):Pro
 
 
 /** Runs only in the existing DbClient worker, never on Electron Main. */
-async function runProtectedMemoryRpcInLane(ownerDb:Database.Database, raw:unknown): Promise<unknown> {
+async function runProtectedMemoryRpcInLane(ownerDb:Database.Database, raw:unknown, personalSharedSchema155:boolean, drizzleDir?:string,
+  openDatabase?: (filename:string,options:Database.Options) => Database.Database): Promise<unknown> {
   if (!raw || typeof raw !== 'object') throw new Error('COMPANION_REQUEST_INVALID');
   const input = raw as ProtectedMemoryWorkerRequest;
   if (typeof input.botId !== 'string' || !input.botId || path.basename(input.botId) !== input.botId ||
@@ -85,9 +149,64 @@ async function runProtectedMemoryRpcInLane(ownerDb:Database.Database, raw:unknow
   const dbs = ownerDb.pragma('database_list') as Array<{name:string;file:string}>;
   const databasePath = dbs.find(item => item.name === 'main')?.file;
   if (!databasePath || !path.isAbsolute(databasePath)) throw new Error('COMPANION_OWNER_DATABASE_REQUIRED');
+  if (personalSharedSchema155 && !drizzleDir) throw new Error('COMPANION_SHARED_SCHEMA_UNVERIFIED');
   const userDataDir = path.dirname(databasePath);
   if (ownerDatabasePath(userDataDir,input.ownerId) !== databasePath) throw new Error('COMPANION_OWNER_MISMATCH');
+  const schemaSnapshot = personalSharedSchema155 ? personalSchemaSnapshotFor(ownerDb,databasePath,drizzleDir!,155) : undefined;
+  const ownerStat = lstatSync(databasePath);
+  if (!ownerStat.isFile() || ownerStat.isSymbolicLink() || ownerStat.nlink !== 1 || realpathSync(databasePath) !== databasePath)
+    throw new Error('COMPANION_OWNER_DATABASE_CHANGED');
+  const assertOwnerFile = () => {
+    const now = lstatSync(databasePath);
+    if (!ownerDb.open || !now.isFile() || now.isSymbolicLink() || now.nlink !== 1 || now.dev !== ownerStat.dev ||
+        now.ino !== ownerStat.ino || realpathSync(databasePath) !== databasePath) throw new Error('COMPANION_OWNER_DATABASE_CHANGED');
+    if (schemaSnapshot && ownerDb.inTransaction) assertPersonalSchemaSnapshot(ownerDb,schemaSnapshot);
+  };
+  const DatabaseCtor = ownerDb.constructor as DatabaseConstructor;
+  const open = openDatabase ?? ((filename:string,options:Database.Options) => new DatabaseCtor(filename,options));
+  const sidecar = createPersonalMarkerStore({userDataDir,scope:{ownerId:input.ownerId,botId:input.botId,assertCurrent:assertOwnerFile},
+    openDatabase:(filename,options) => open(filename,options)});
+  try {
+    return await runProtectedMemoryRpcWithMarker(ownerDb,input,personalSharedSchema155,sidecar,assertOwnerFile,open,drizzleDir,schemaSnapshot);
+  } finally { sidecar.close(); }
+}
+
+type MarkerRow = {state:'migrating'|'protected'|'retired';authority_id:string;revision:number};
+interface MarkerBinding { read(): MarkerRow | undefined; close(): void }
+async function runProtectedMemoryRpcWithMarker(ownerDb:Database.Database, input:ProtectedMemoryWorkerRequest, personalSharedSchema155:boolean,
+  sidecar:PersonalMarkerStore, assertOwnerFile:()=>void, openDatabase:(filename:string,options:Database.Options)=>Database.Database,
+  drizzleDir?:string, schemaSnapshot?:PersonalSchemaSnapshot): Promise<unknown> {
+  const databasePath = (ownerDb.pragma('database_list') as Array<{name:string;file:string}>).find(item => item.name === 'main')!.file;
+  const userDataDir = path.dirname(databasePath);
   const ownerRoot = ownerScopedPath(userDataDir,input.ownerId);
+  function readMarker(connection:Database.Database = ownerDb, attached?:AttachedPersonalMarkers): MarkerRow | undefined {
+    assertOwnerFile();
+    const prefix = connection === ownerDb ? 'main' : 'canonical_owner';
+    const table = connection.prepare(`SELECT 1 FROM ${prefix}.sqlite_master WHERE type='table' AND name='protected_memory_markers'`).get();
+    if (personalSharedSchema155 ? !!table : !table) throw new Error('COMPANION_SHARED_SCHEMA_UNVERIFIED');
+    const published = table ? connection.prepare(`SELECT state,authority_id,revision FROM ${prefix}.protected_memory_markers WHERE bot_id=?`)
+      .get(input.botId) as MarkerRow | undefined : undefined;
+    const local = attached ? attached.read() : sidecar.read();
+    const privateRow = local.kind === 'marker' ? local.marker : undefined;
+    if (published && (!['migrating','protected','retired'].includes(published.state) ||
+        typeof published.authority_id !== 'string' || !published.authority_id || !Number.isSafeInteger(published.revision) || published.revision < 0))
+      throw new Error('COMPANION_MARKER_INVALID');
+    if (!personalSharedSchema155 && privateRow)
+      throw new Error('COMPANION_MARKER_RECONCILIATION_REQUIRED');
+    if (personalSharedSchema155 && privateRow) return {state:privateRow.state,authority_id:privateRow.authorityId,revision:privateRow.revision};
+    return published;
+  }
+  function bindMarker(connection:Database.Database): MarkerBinding {
+    const current = sidecar.read();
+    const attachment = current.kind === 'store-missing' ? undefined : sidecar.attach(connection);
+    return {
+      read() {
+        if (!attachment && sidecar.read().kind !== 'store-missing') throw new Error('COMPANION_AUTHORITY_MARKER_CHANGED');
+        return readMarker(connection,attachment);
+      },
+      close() { attachment?.close(); },
+    };
+  }
   const authorityPath = path.join(ownerRoot,'bots',input.botId,'private-memory','authority.db');
   const assertNoOrphanAuthority = async () => {
     const exists = await fs.lstat(authorityPath).then(() => true,error => {
@@ -97,8 +216,8 @@ async function runProtectedMemoryRpcInLane(ownerDb:Database.Database, raw:unknow
     if (exists) throw new Error('COMPANION_AUTHORITY_MARKER_MISSING');
   };
   if (input.op === 'markerStatus') {
-    const row = ownerDb.prepare('SELECT state,authority_id FROM protected_memory_markers WHERE bot_id=?').get(input.botId) as {state:string;authority_id:string} | undefined;
-    if (!row) await assertNoOrphanAuthority();
+    let row = readMarker();
+    if (!row) { await assertNoOrphanAuthority(); row = readMarker(); }
     if (row && !['migrating','protected','retired'].includes(row.state)) throw new Error('COMPANION_MARKER_INVALID');
     const restart = row?.state === 'migrating' ? /^restart:[0-9a-f-]+:[0-9a-f]{64}:(\d+):([0-9a-f]{64})$/.exec(row.authority_id) : null;
     return {marked:!!row,state:row?.state ?? null,
@@ -112,8 +231,8 @@ async function runProtectedMemoryRpcInLane(ownerDb:Database.Database, raw:unknow
     const before = await fs.lstat(authorityPath);
     if (!before.isFile() || before.isSymbolicLink() || before.nlink !== 1 || await fs.realpath(authorityPath) !== authorityPath)
       throw new Error('COMPANION_PRIVATE_STORE_REQUIRED');
-    const DatabaseCtor = ownerDb.constructor as DatabaseConstructor;
-    const authority = new DatabaseCtor(authorityPath,{fileMustExist:true});
+    let markerBinding: MarkerBinding | undefined;
+    const authority = openDatabase(authorityPath,{fileMustExist:true});
     const assertOwner = () => {
       const now = lstatSync(authorityPath);
       const ownerNow = lstatSync(databasePath);
@@ -123,13 +242,15 @@ async function runProtectedMemoryRpcInLane(ownerDb:Database.Database, raw:unknow
       if (!now.isFile() || now.isSymbolicLink() || now.nlink !== 1 || now.dev !== before.dev || now.ino !== before.ino ||
           realpathSync(authorityPath) !== authorityPath || !ownerDb.open)
         throw new Error('COMPANION_OWNER_CHANGED');
-      const marker = authority.prepare('SELECT state,authority_id FROM canonical_owner.protected_memory_markers WHERE bot_id=?').get(input.botId) as {state:string;authority_id:string} | undefined;
+      if (schemaSnapshot) assertPersonalSchemaSnapshot(authority,schemaSnapshot,'canonical_owner');
+      const marker = markerBinding?.read();
       const control = authority.prepare('SELECT authority_id FROM protected_memory_control WHERE id=1').get() as {authority_id:string} | undefined;
       if (!marker || !control || marker.authority_id !== control.authority_id || !['migrating','protected','retired'].includes(marker.state))
         throw new Error('COMPANION_AUTHORITY_MARKER_CHANGED');
     };
     try {
       authority.prepare('ATTACH DATABASE ? AS canonical_owner').run(databasePath);
+      markerBinding = bindMarker(authority);
       const scope = {ownerId:input.ownerId,botId:input.botId};
       if (input.op === 'selectionStatus') return getProtectedSelection(authority,scope,assertOwner);
       if (input.op === 'revokeSelection') {
@@ -140,7 +261,7 @@ async function runProtectedMemoryRpcInLane(ownerDb:Database.Database, raw:unknow
       return input.op === 'nightlyStatus'
         ? readNightlyMemoryAuthorization(authority,scope,assertOwner)
         : revokeNightlyMemoryAuthorization(authority,scope,input.expectedRevision,assertOwner);
-    } finally { authority.close(); }
+    } finally { markerBinding?.close(); authority.close(); }
   }
   if (!('canonicalSessionId' in input) || typeof input.canonicalSessionId !== 'string' || !input.canonicalSessionId)
     throw new Error('COMPANION_CANONICAL_REQUIRED');
@@ -161,28 +282,65 @@ async function runProtectedMemoryRpcInLane(ownerDb:Database.Database, raw:unknow
     } catch (error) { if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error; }
   }
   const assertCurrent = () => {
+    assertOwnerFile();
     const canonical = ownerDb.prepare(`SELECT s.id FROM bot_session_links l JOIN sessions s ON s.id=l.session_id
       JOIN bot_profiles b ON b.id=l.bot_id WHERE l.bot_id=? AND l.role='canonical' AND l.archived_at IS NULL
       AND s.id=? AND s.source='bot' AND s.status='active' AND b.status='active' AND b.canonical_session_id=s.id`)
       .get(input.botId,input.canonicalSessionId);
     if (!canonical) throw new Error('COMPANION_CANONICAL_CHANGED');
   };
+  async function withLegacyCaptureFence<T>(work:()=>Promise<T>): Promise<T> {
+    assertCurrent();
+    const fence = openDatabase(databasePath,{fileMustExist:true,timeout:0});
+    try {
+      fence.exec('BEGIN IMMEDIATE');
+      assertCurrent();
+      assertPersonalSchemaSnapshot(fence,schemaSnapshot!);
+      const result = await work();
+      assertCurrent();
+      assertPersonalSchemaSnapshot(fence,schemaSnapshot!);
+      return result;
+    } finally {
+      try { if (fence.inTransaction) fence.exec('ROLLBACK'); }
+      finally { fence.close(); }
+    }
+  }
   assertCurrent();
-  let marker = ownerDb.prepare('SELECT state,authority_id,revision FROM protected_memory_markers WHERE bot_id=?').get(input.botId) as
-    {state:'migrating'|'protected'|'retired';authority_id:string;revision:number} | undefined;
+  let marker = readMarker();
+  const statOrMissing = (filename:string) => {
+    try { return lstatSync(filename); }
+    catch (error) { if ((error as NodeJS.ErrnoException).code === 'ENOENT') return null; throw error; }
+  };
   if (!marker) await assertNoOrphanAuthority();
   if (!marker && input.op === 'stage') {
-    marker = ownerDb.transaction(() => {
-      assertCurrent();
-      const existing = ownerDb.prepare('SELECT state,authority_id,revision FROM protected_memory_markers WHERE bot_id=?').get(input.botId) as typeof marker;
-      if (existing) return existing;
-      const now = Date.now();
-      const authorityId = randomUUID();
-      ownerDb.prepare("INSERT INTO protected_memory_markers(bot_id,state,authority_id,revision,created_at,updated_at) VALUES(?,'migrating',?,0,?,?)")
-        .run(input.botId,authorityId,now,now);
-      assertCurrent();
-      return {state:'migrating' as const,authority_id:authorityId,revision:0};
-    }).immediate();
+    if (personalSharedSchema155) {
+      sidecar.ensureStore();
+      const attached = sidecar.attach(ownerDb);
+      try {
+        marker = ownerDb.transaction(() => {
+          assertCurrent();
+          const existing = attached.read();
+          if (existing.kind === 'marker') return {state:existing.marker.state,authority_id:existing.marker.authorityId,revision:existing.marker.revision};
+          const now = Date.now();
+          const initial = {state:'migrating' as const,authorityId:randomUUID(),revision:0,createdAt:now,updatedAt:now};
+          attached.initialize(initial);
+          assertCurrent();
+          return {state:initial.state,authority_id:initial.authorityId,revision:0};
+        }).immediate();
+      } finally { attached.close(); }
+    } else {
+      marker = ownerDb.transaction(() => {
+        assertCurrent();
+        const existing = readMarker();
+        if (existing) return existing;
+        const now = Date.now();
+        const authorityId = randomUUID();
+        ownerDb.prepare("INSERT INTO protected_memory_markers(bot_id,state,authority_id,revision,created_at,updated_at) VALUES(?,'migrating',?,0,?,?)")
+          .run(input.botId,authorityId,now,now);
+        assertCurrent();
+        return {state:'migrating' as const,authority_id:authorityId,revision:0};
+      }).immediate();
+    }
   }
   if (!marker) {
     if (input.op === 'status') return {state:'not-staged'};
@@ -201,18 +359,18 @@ async function runProtectedMemoryRpcInLane(ownerDb:Database.Database, raw:unknow
     let restart = markerPattern.exec(marker.authority_id);
     if (restart && (restart[3] !== String(input.expectedRevision) || restart[4] !== input.expectedManifest)) restart = null;
     const preserveInterrupted = async () => {
-      const failed = await fs.mkdtemp(path.join(directory,'interrupted-review-'));
-      for (const suffix of ['', '-wal', '-shm', '-journal']) {
-        const source = authorityPath + suffix;
-        const stat = await fs.lstat(source).catch(error => {
-          if ((error as NodeJS.ErrnoException).code === 'ENOENT') return null;
-          throw error;
-        });
-        if (!stat) continue;
-        if (!stat.isFile() || stat.isSymbolicLink()) throw new Error('COMPANION_PRIVATE_STORE_REQUIRED');
-        await fs.link(source,path.join(failed,`authority.db${suffix}`));
-        await fs.unlink(source);
-      }
+      const preserve = async () => {
+        const failed = mkdtempSync(path.join(directory,'interrupted-review-'));
+        for (const suffix of ['', '-wal', '-shm', '-journal']) {
+          const source = authorityPath + suffix;
+          const stat = statOrMissing(source);
+          if (!stat) continue;
+          if (!stat.isFile() || stat.isSymbolicLink()) throw new Error('COMPANION_PRIVATE_STORE_REQUIRED');
+          linkSync(source,path.join(failed,`authority.db${suffix}`));
+          unlinkSync(source);
+        }
+      };
+      if (personalSharedSchema155) await withLegacyCaptureFence(preserve); else await preserve();
     };
     const existing = await fs.lstat(authorityPath).catch(error => {
       if ((error as NodeJS.ErrnoException).code === 'ENOENT') return null;
@@ -222,11 +380,10 @@ async function runProtectedMemoryRpcInLane(ownerDb:Database.Database, raw:unknow
       throw new Error('COMPANION_PRIVATE_STORE_REQUIRED');
     let oldId:string | null = null;
     if (existing) {
-      const DatabaseCtor = ownerDb.constructor as DatabaseConstructor;
       let old:Database.Database | undefined;
       let interrupted = false;
       try {
-        old = new DatabaseCtor(authorityPath,{fileMustExist:true});
+        old = openDatabase(authorityPath,{fileMustExist:true});
         const control = old.prepare('SELECT scope,authority_id,migrated,revision FROM protected_memory_control WHERE id=1').get() as
           {scope:string;authority_id:string;migrated:number;revision:number} | undefined;
         const migration = old.prepare('SELECT manifest FROM protected_migration WHERE id=1').get() as {manifest:string} | undefined;
@@ -234,7 +391,7 @@ async function runProtectedMemoryRpcInLane(ownerDb:Database.Database, raw:unknow
             (!restart && (control.authority_id !== marker.authority_id || control.revision !== input.expectedRevision || migration.manifest !== input.expectedManifest)))
           throw new Error('COMPANION_MIGRATION_REVIEW_CHANGED');
         if (restart && control.authority_id === marker.authority_id)
-          return await runProtectedMemoryRpcInLane(ownerDb,{...input,op:'status'});
+          return await runProtectedMemoryRpcInLane(ownerDb,{...input,op:'status'},personalSharedSchema155,drizzleDir,openDatabase);
         oldId = control.authority_id;
         if (restart && createHash('sha256').update(oldId).digest('hex') !== restart[2])
           throw new Error('COMPANION_MIGRATION_REVIEW_CHANGED');
@@ -249,15 +406,19 @@ async function runProtectedMemoryRpcInLane(ownerDb:Database.Database, raw:unknow
       } finally { old?.close(); }
       if (interrupted) {
         await preserveInterrupted();
-        return await runProtectedMemoryRpcInLane(ownerDb,input);
+        return await runProtectedMemoryRpcInLane(ownerDb,input,personalSharedSchema155,drizzleDir,openDatabase);
       }
     }
     if (!restart) {
       if (!oldId) throw new Error('COMPANION_AUTHORITY_MISSING');
       const archiveKey = createHash('sha256').update(oldId).digest('hex');
       const nextId = `restart:${randomUUID()}:${archiveKey}:${input.expectedRevision}:${input.expectedManifest}`;
-      ownerDb.prepare('ATTACH DATABASE ? AS protected_restart').run(authorityPath);
+      let attached: AttachedPersonalMarkers | undefined;
+      let restartAttached = false;
       try {
+        if (personalSharedSchema155) attached = sidecar.attach(ownerDb);
+        ownerDb.prepare('ATTACH DATABASE ? AS protected_restart').run(authorityPath);
+        restartAttached = true;
         ownerDb.transaction(() => {
           assertCurrent();
           const now = lstatSync(authorityPath);
@@ -269,42 +430,50 @@ async function runProtectedMemoryRpcInLane(ownerDb:Database.Database, raw:unknow
           if (!staged || staged.scope !== JSON.stringify([input.ownerId,input.botId]) || staged.authority_id !== oldId ||
               staged.migrated !== 0 || staged.revision !== input.expectedRevision || staged.manifest !== input.expectedManifest)
             throw new Error('COMPANION_MIGRATION_REVIEW_CHANGED');
-          const changed = ownerDb.prepare("UPDATE protected_memory_markers SET authority_id=?,revision=revision+1,updated_at=? WHERE bot_id=? AND state='migrating' AND authority_id=? AND revision=?")
-            .run(nextId,Date.now(),input.botId,marker!.authority_id,marker!.revision);
-          if (changed.changes !== 1) throw new Error('COMPANION_MIGRATION_REVIEW_CHANGED');
+          if (personalSharedSchema155) {
+            attached!.compareAndSwap({authorityId:marker!.authority_id,revision:marker!.revision},
+              {state:'migrating',authorityId:nextId,updatedAt:Date.now()});
+          } else {
+            const changed = ownerDb.prepare("UPDATE protected_memory_markers SET authority_id=?,revision=revision+1,updated_at=? WHERE bot_id=? AND state='migrating' AND authority_id=? AND revision=?")
+              .run(nextId,Date.now(),input.botId,marker!.authority_id,marker!.revision);
+            if (changed.changes !== 1) throw new Error('COMPANION_MIGRATION_REVIEW_CHANGED');
+          }
           assertCurrent();
         }).immediate();
-      } finally { ownerDb.exec('DETACH DATABASE protected_restart'); }
+      } finally {
+        try { if (restartAttached) ownerDb.exec('DETACH DATABASE protected_restart'); }
+        finally { attached?.close(); }
+      }
       restart = markerPattern.exec(nextId)!;
     }
     const archiveDir = path.join(directory,`review-${restart[2]}`);
-    try { await fs.mkdir(archiveDir,{mode:0o700}); }
-    catch (error) { if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error; }
-    const archiveStat = await fs.lstat(archiveDir);
-    if (!archiveStat.isDirectory() || archiveStat.isSymbolicLink() || await fs.realpath(archiveDir) !== archiveDir ||
-        (process.platform !== 'win32' && (archiveStat.mode & 0o077) !== 0)) throw new Error('COMPANION_PRIVATE_STORE_REQUIRED');
-    for (const suffix of ['', '-wal', '-shm', '-journal']) {
-      const source = authorityPath + suffix;
-      const target = path.join(archiveDir,`authority.db${suffix}`);
-      const stat = await fs.lstat(source).catch(error => {
-        if ((error as NodeJS.ErrnoException).code === 'ENOENT') return null;
-        throw error;
-      });
-      if (!stat) continue;
-      if (!stat.isFile() || stat.isSymbolicLink()) throw new Error('COMPANION_PRIVATE_STORE_REQUIRED');
-      try { await fs.link(source,target); }
-      catch (error) {
-        if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error;
-        const archived = await fs.lstat(target);
-        if (archived.dev !== stat.dev || archived.ino !== stat.ino) throw new Error('COMPANION_MIGRATION_ARCHIVE_EXISTS');
+    const archive = async () => {
+      try { mkdirSync(archiveDir,{mode:0o700}); }
+      catch (error) { if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error; }
+      const archiveStat = lstatSync(archiveDir);
+      if (!archiveStat.isDirectory() || archiveStat.isSymbolicLink() || realpathSync(archiveDir) !== archiveDir ||
+          (process.platform !== 'win32' && (archiveStat.mode & 0o077) !== 0)) throw new Error('COMPANION_PRIVATE_STORE_REQUIRED');
+      for (const suffix of ['', '-wal', '-shm', '-journal']) {
+        const source = authorityPath + suffix;
+        const target = path.join(archiveDir,`authority.db${suffix}`);
+        const stat = statOrMissing(source);
+        if (!stat) continue;
+        if (!stat.isFile() || stat.isSymbolicLink()) throw new Error('COMPANION_PRIVATE_STORE_REQUIRED');
+        try { linkSync(source,target); }
+        catch (error) {
+          if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error;
+          const archived = lstatSync(target);
+          if (archived.dev !== stat.dev || archived.ino !== stat.ino) throw new Error('COMPANION_MIGRATION_ARCHIVE_EXISTS');
+        }
+        unlinkSync(source);
       }
-      await fs.unlink(source);
-    }
-    if (!(await fs.lstat(path.join(archiveDir,'authority.db')).catch(() => null)))
-      throw new Error('COMPANION_MIGRATION_ARCHIVE_MISSING');
-    assertCurrent();
+      if (!statOrMissing(path.join(archiveDir,'authority.db')))
+        throw new Error('COMPANION_MIGRATION_ARCHIVE_MISSING');
+      assertCurrent();
+    };
+    if (personalSharedSchema155) await withLegacyCaptureFence(archive); else await archive();
     try {
-      return await runProtectedMemoryRpcInLane(ownerDb,{...input,op:'stage'});
+      return await runProtectedMemoryRpcInLane(ownerDb,{...input,op:'stage'},personalSharedSchema155,drizzleDir,openDatabase);
     } catch (error) {
       const partial = await fs.lstat(authorityPath).catch(cause => {
         if ((cause as NodeJS.ErrnoException).code === 'ENOENT') return null;
@@ -321,22 +490,51 @@ async function runProtectedMemoryRpcInLane(ownerDb:Database.Database, raw:unknow
   if (input.op === 'stage' && marker.state !== 'migrating') throw new Error('COMPANION_MIGRATION_ALREADY_STAGED');
   if (!['status','stagedStatus','stage','confirm','resolve','reviewLedger'].includes(input.op) && marker.state !== 'protected')
     throw new Error('COMPANION_MIGRATION_NOT_CONFIRMED');
-  const DatabaseCtor = ownerDb.constructor as DatabaseConstructor;
+  const nightlyIndependent = input.nightlyIndependent === true;
+  if (nightlyIndependent && (!personalSharedSchema155 || input.privateSelectionGeneration ||
+      !['nightlySet','scanPage','commit','nightlyReserve','nightlyClaim','nightlyVerify'].includes(input.op)))
+    throw new Error('NIGHTLY_REQUEST_INVALID');
+  if (nightlyIndependent && input.op !== 'nightlySet' &&
+      (typeof input.nightlyGeneration !== 'string' || !input.nightlyGeneration))
+    throw new Error('NIGHTLY_AUTHORIZATION_CHANGED');
+  const needsPrivateSelection = personalSharedSchema155 && !nightlyIndependent &&
+    (('selectionGeneration' in input) || (input.op === 'setSelection' && input.active));
+  if (needsPrivateSelection && (typeof input.privateSelectionGeneration !== 'string' || !input.privateSelectionGeneration))
+    throw new Error('COMPANION_SELECTION_REQUIRED');
+  const privateSelection = needsPrivateSelection ? createPersonalLegacySelectionStore({
+    ownerRoot,ownerId:input.ownerId,allowCompanionState:true,assertCurrent,
+    openDatabase,
+  }) : undefined;
+  const verifyPrivateSelection = privateSelection ? () => {
+    if (privateSelection.assertActive(input.botId,input.canonicalSessionId) !== input.privateSelectionGeneration)
+      throw new Error('COMPANION_SELECTION_CHANGED');
+  } : undefined;
+  const verifyNightly = nightlyIndependent && input.op !== 'nightlySet' ? (db:Database.Database) => {
+    const row = db.prepare('SELECT scope,generation,enabled FROM protected_nightly_authorization WHERE id=1').get() as
+      {scope:string;generation:string;enabled:number} | undefined;
+    if (!row || row.scope !== JSON.stringify([input.ownerId,input.botId]) || row.enabled !== 1 ||
+        row.generation !== input.nightlyGeneration) throw new Error('NIGHTLY_AUTHORIZATION_CHANGED');
+  } : undefined;
   const host = createProtectedMemoryHost({
     resolve:async botId => {
       if (botId !== input.botId) throw new Error('COMPANION_SCOPE_MISMATCH');
       assertCurrent();
       return {ownerId:input.ownerId,ownerEpoch:input.ownerEpoch,clientEpoch:input.clientEpoch,botId,ownerRoot,ownerDatabasePath:databasePath,
-        canonicalSessionId:input.canonicalSessionId,authorityId:marker!.authority_id,legacyDatabasePaths:databases,legacyDirectories:roots,assertCurrent};
+        canonicalSessionId:input.canonicalSessionId,authorityId:marker!.authority_id,legacyDatabasePaths:databases,legacyDirectories:roots,assertCurrent,bindMarker,
+        verifySchema:schemaSnapshot ? connection => assertPersonalSchemaSnapshot(connection,schemaSnapshot,'canonical_owner') : undefined,
+        verifySelection:verifyPrivateSelection,
+        verifyNightly,
+        withLegacyCaptureFence:personalSharedSchema155 ? withLegacyCaptureFence : undefined};
     },
-    openDatabase:(filename,options) => new DatabaseCtor(filename,options),
+    openDatabase,
     logger:createConsoleLogger('protected-memory-worker'),
   });
+  const nightlyOpen = async () => { await host.nightlyAuthorization(input.botId); return host.openUser(input.botId); };
   const archivePattern = /^(?:review-[a-f0-9]{64}|interrupted-review-[A-Za-z0-9]{6})$/;
   const privateDir = path.join(ownerRoot,'bots',input.botId,'private-memory');
   const assertArchiveOwner = () => {
     assertCurrent();
-    const current = ownerDb.prepare('SELECT state,authority_id FROM protected_memory_markers WHERE bot_id=?').get(input.botId) as {state:string;authority_id:string} | undefined;
+    const current = readMarker();
     if (!current || current.state !== 'protected' || current.authority_id !== marker!.authority_id)
       throw new Error('COMPANION_AUTHORITY_MARKER_CHANGED');
   };
@@ -376,15 +574,18 @@ async function runProtectedMemoryRpcInLane(ownerDb:Database.Database, raw:unknow
           if (!/^authority\.db(?:-wal|-shm|-journal)?$/.test(entry.name) || !entry.isFile() || entry.isSymbolicLink())
             throw new Error('COMPANION_STAGING_ARCHIVE_INVALID');
         }
-        for (const entry of entries) {
+        const remove = async () => {
+          for (const entry of entries) {
+            assertArchiveOwner();
+            const current = lstatSync(archiveDir);
+            if (!current.isDirectory() || current.isSymbolicLink() || current.dev !== directoryStat.dev || current.ino !== directoryStat.ino ||
+                realpathSync(archiveDir) !== archiveDir) throw new Error('COMPANION_STAGING_ARCHIVE_INVALID');
+            unlinkSync(path.join(archiveDir,entry.name));
+          }
           assertArchiveOwner();
-          const current = await fs.lstat(archiveDir);
-          if (!current.isDirectory() || current.isSymbolicLink() || current.dev !== directoryStat.dev || current.ino !== directoryStat.ino ||
-              await fs.realpath(archiveDir) !== archiveDir) throw new Error('COMPANION_STAGING_ARCHIVE_INVALID');
-          await fs.unlink(path.join(archiveDir,entry.name));
-        }
-        assertArchiveOwner();
-        await fs.rmdir(archiveDir);
+          rmdirSync(archiveDir);
+        };
+        if (personalSharedSchema155) await withLegacyCaptureFence(remove); else await remove();
         return null;
       }
       case 'stagedStatus': {
@@ -403,17 +604,30 @@ async function runProtectedMemoryRpcInLane(ownerDb:Database.Database, raw:unknow
         if (current.state === 'not-staged') throw new Error('COMPANION_AUTHORITY_MISSING');
         const status = current.state === 'ready' ? current : await host.confirm(input.botId,input.manifest);
         if (status.manifest !== input.manifest || status.conflicts.length || status.ledgers.some(ledger => ledger.state === 'pending')) throw new Error('COMPANION_MIGRATION_REVIEW_REQUIRED');
-        ownerDb.transaction(() => {
-          assertCurrent();
-          const result = ownerDb.prepare("UPDATE protected_memory_markers SET state='protected',revision=revision+1,updated_at=? WHERE bot_id=? AND authority_id=? AND state='migrating' AND revision=?")
-            .run(Date.now(),input.botId,marker!.authority_id,marker!.revision);
-          if (!result.changes) {
-            const existing = ownerDb.prepare("SELECT 1 FROM protected_memory_markers WHERE bot_id=? AND authority_id=? AND state='protected' AND revision=?")
-              .get(input.botId,marker!.authority_id,marker!.revision);
-            if (!existing || marker!.state !== 'protected') throw new Error('COMPANION_MARKER_CHANGED');
-          }
-          assertCurrent();
-        }).immediate();
+        if (personalSharedSchema155) {
+          const attached = sidecar.attach(ownerDb);
+          try {
+            ownerDb.transaction(() => {
+              assertCurrent();
+              if (marker!.state === 'migrating') attached.compareAndSwap({authorityId:marker!.authority_id,revision:marker!.revision},
+                {state:'protected',authorityId:marker!.authority_id,updatedAt:Date.now()});
+              else if (marker!.state !== 'protected') throw new Error('COMPANION_MARKER_CHANGED');
+              assertCurrent();
+            }).immediate();
+          } finally { attached.close(); }
+        } else {
+          ownerDb.transaction(() => {
+            assertCurrent();
+            const result = ownerDb.prepare("UPDATE protected_memory_markers SET state='protected',revision=revision+1,updated_at=? WHERE bot_id=? AND authority_id=? AND state='migrating' AND revision=?")
+              .run(Date.now(),input.botId,marker!.authority_id,marker!.revision);
+            if (!result.changes) {
+              const existing = ownerDb.prepare("SELECT 1 FROM protected_memory_markers WHERE bot_id=? AND authority_id=? AND state='protected' AND revision=?")
+                .get(input.botId,marker!.authority_id,marker!.revision);
+              if (!existing || marker!.state !== 'protected') throw new Error('COMPANION_MARKER_CHANGED');
+            }
+            assertCurrent();
+          }).immediate();
+        }
         return projectProtectedMemoryReview(status);
       }
       case 'resolve': {
@@ -457,13 +671,13 @@ async function runProtectedMemoryRpcInLane(ownerDb:Database.Database, raw:unknow
         return await (await host.open(input.botId,input.selectionGeneration)).delete(input.filename,input.expectedUpdatedAt);
       }
       case 'search': return await (await host.open(input.botId,input.selectionGeneration)).search(input.query,input.options);
-      case 'scanPage': return (await host.open(input.botId,input.selectionGeneration)).protectedScanPage(input.maxBytes);
+      case 'scanPage': return (await (nightlyIndependent ? nightlyOpen() : host.open(input.botId,input.selectionGeneration))).protectedScanPage(input.maxBytes);
       case 'archived': return (await host.open(input.botId,input.selectionGeneration)).protectedArchived();
       case 'restoreArchive': {
         await requireClearedArchives();
         return (await host.open(input.botId,input.selectionGeneration)).restoreProtectedArchive(input.filename,input.expectedRevision,input.operationId);
       }
-      case 'commit': return (await host.open(input.botId,input.selectionGeneration)).commitProtectedBatch(input.batch);
+      case 'commit': return (await (nightlyIndependent ? nightlyOpen() : host.open(input.botId,input.selectionGeneration))).commitProtectedBatch(input.batch);
       case 'userCommit': {
         if (input.mutations.some(mutation => mutation.action === 'delete' || mutation.action === 'put')) await requireClearedArchives();
         const facade = await host.open(input.botId,input.selectionGeneration);
@@ -478,14 +692,14 @@ async function runProtectedMemoryRpcInLane(ownerDb:Database.Database, raw:unknow
         return null;
       }
       case 'factFail': (await host.open(input.botId,input.selectionGeneration)).failFact(input.jobId,input.reason); return null;
-      case 'nightlySet': return (await host.authorization(input.botId,input.selectionGeneration)).set(input.expectedRevision,input.configuration);
-      case 'nightlyReserve': return (await host.authorization(input.botId,input.selectionGeneration)).reserve(input.jobId);
-      case 'nightlyClaim': (await host.authorization(input.botId,input.selectionGeneration)).claim(input.ticket); return null;
+      case 'nightlySet': return (await (nightlyIndependent ? host.nightlyAuthorization(input.botId) : host.authorization(input.botId,input.selectionGeneration))).set(input.expectedRevision,input.configuration);
+      case 'nightlyReserve': return (await (nightlyIndependent ? host.nightlyAuthorization(input.botId) : host.authorization(input.botId,input.selectionGeneration))).reserve(input.jobId);
+      case 'nightlyClaim': (await (nightlyIndependent ? host.nightlyAuthorization(input.botId) : host.authorization(input.botId,input.selectionGeneration))).claim(input.ticket); return null;
       case 'nightlyVerify': {
-        (await host.authorization(input.botId,input.selectionGeneration)).verify(input.ticket);
+        (await (nightlyIndependent ? host.nightlyAuthorization(input.botId) : host.authorization(input.botId,input.selectionGeneration))).verify(input.ticket);
         return null;
       }
       default: throw new Error('COMPANION_REQUEST_INVALID');
     }
-  } finally { host.dispose(); }
+  } finally { try { host.dispose(); } finally { privateSelection?.close(); } }
 }

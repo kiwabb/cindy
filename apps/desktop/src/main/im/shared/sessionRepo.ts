@@ -21,13 +21,14 @@ import type { AgentKind, Effort, PermissionMode } from '@cindy/maker-core';
 import type { ProviderView } from '@cindy/model-providers';
 import { permissionModeOrAsk } from '@cindy/maker-shared/permission-mode';
 
+import { activeOwnerScopeKey, isAppSessionBoundaryPending } from '../../appSessionState.js';
 import { getDbClient } from '../../localDb/client/current';
 import { normalizeDbAgentKind } from '../../../shared/agentKindConversion';
 import { sessions } from '../../localDb/schema';
 import { withSessionRouteLock } from '../../localDb/sessionRouteLock';
 import { retireDeletedPiSubagentState } from '../../localDb/ipc/piSubagentDeletion';
 import { createLogger, maskPath } from '../../logger';
-import { setSessionProvider } from '../../maker-host/session-provider-store';
+import { fenceSessionRouteChange, setSessionProviderAfterFence } from '../../maker-host/session-provider-store';
 import {
   getImDefaultEffortFor,
   resolveImSessionDefaults,
@@ -643,7 +644,7 @@ export function createImSessionRepo(
             },
             now,
           });
-          if (fresh.providerId) setSessionProvider(fresh.id, fresh.providerId);
+          if (fresh.providerId) await setSessionProviderAfterFence(fresh.id, fresh.providerId);
           log.info(
             `created fresh ${ns.source} session id=${fresh.id} workingDir=${maskPath(fresh.workingDir)} ` +
               `agent=${fresh.agentKind} model=${fresh.model} effort=${fresh.effort} ` +
@@ -748,10 +749,16 @@ export async function resetSessionToDefaults(
   prepared?: ImSessionRow,
   channel?: ImSessionNamespace['source'],
 ): Promise<void> {
+  const ownerScope = activeOwnerScopeKey();
+  const db = getDbClient().drizzle;
   const defaults =
     prepared ??
     rowFromDefaults(sessionId, '', await resolveImSessionDefaults(config, undefined, channel));
-  const db = getDbClient().drizzle;
+  await fenceSessionRouteChange(sessionId, { model: defaults.model, providerId: defaults.providerId,
+    agentKind: defaults.agentKind, agentDeviceId: defaults.agentDeviceId ?? null });
+  if (isAppSessionBoundaryPending() || activeOwnerScopeKey() !== ownerScope) {
+    throw new Error('app session owner changed before IM route reset');
+  }
   await db
     .update(sessions)
     .set({
@@ -774,7 +781,10 @@ export async function resetSessionToDefaults(
       listPreviewRole: null,
     })
     .where(eq(sessions.id, sessionId));
-  setSessionProvider(sessionId, defaults.providerId);
+  if (isAppSessionBoundaryPending() || activeOwnerScopeKey() !== ownerScope) {
+    throw new Error('app session owner changed after IM route reset');
+  }
+  await setSessionProviderAfterFence(sessionId, defaults.providerId);
 }
 
 /**
@@ -849,6 +859,11 @@ export async function updateModelEffort(
   providerId?: string | null,
 ): Promise<void> {
   const db = getDbClient().drizzle;
+  const ownerScope = activeOwnerScopeKey();
+  await fenceSessionRouteChange(sessionId, { model, providerId });
+  if (isAppSessionBoundaryPending() || activeOwnerScopeKey() !== ownerScope) {
+    throw new Error('app session owner changed before IM route update');
+  }
   await db
     .update(sessions)
     .set({

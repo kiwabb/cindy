@@ -8,10 +8,13 @@ import type { ProtectedMemoryWorkerRequest } from '../localDb/worker/opHandlers/
 import { assertExclusiveBotWorkspace } from './botMemoryAccess.js';
 import { readTeammateProjectMode } from './botWorkspaceRuntime.js';
 import { companionHomes } from '../companion-cloud/homes.js';
+import { withMemoryCloudGate } from '../companion-cloud/memoryCloudGate.js';
 import { assertProtectedOwnerFence } from '../companion-state/protectedOwnerFence.js';
 import { isPassiveSharedUserDataInstance } from '../authManager.js';
 import { isHostClientMode } from '../host-client-mode.js';
 import { createProtectedMemoryWorkerService } from './protectedMemoryWorkerService.js';
+import { isPersonalSharedSchema155 } from '../cindy-make/personalSharedSchema.js';
+import { capturePersonalLegacyMemoryScope, executePersonalLegacyMemory } from '../companion-state/personalLegacyMemoryClient.desktop.js';
 
 async function resolveOwner(botId: string) {
   if (!/^[a-zA-Z0-9_-]{1,128}$/.test(botId)) throw Error('COMPANION_PRIVATE_STORE_REQUIRED');
@@ -28,7 +31,16 @@ async function resolveOwner(botId: string) {
   };
   assertCurrent();
   return { ownerId: owner, ownerEpoch, root, snapshot, clientEpoch: snapshot.clientEpoch, assertCurrent,
-    tx: (name: 'protectedMemory.execute', request: ProtectedMemoryWorkerRequest) => snapshot.client.tx(name, request) };
+    tx: (name: 'protectedMemory.execute', request: ProtectedMemoryWorkerRequest) =>
+      withMemoryCloudGate(botId, async () => {
+        assertCurrent();
+        const result = isPersonalSharedSchema155()
+          ? await executePersonalLegacyMemory(capturePersonalLegacyMemoryScope(), botId,
+              'canonicalSessionId' in request ? request.canonicalSessionId : null, { op: 'protectedExecute', request })
+          : await snapshot.client.tx(name, request);
+        assertCurrent();
+        return result;
+      }) };
 }
 
 /** Resolve the owner and canonical task without opening the legacy memory manager. */
@@ -37,7 +49,7 @@ export const protectedMemoryWorker = createProtectedMemoryWorkerService(async bo
   const assertCurrent = () => {
     context.assertCurrent();
     if (isPassiveSharedUserDataInstance() || isHostClientMode()) throw Error('COMPANION_LOCAL_HOME_REQUIRED');
-    assertProtectedOwnerFence();
+    if (!isPersonalSharedSchema155()) assertProtectedOwnerFence();
     if (companionHomes.isShadowed(botId) || !companionHomes.isHomeHere(botId)) throw Error('COMPANION_LOCAL_HOME_REQUIRED');
   };
   const { root, snapshot } = context;

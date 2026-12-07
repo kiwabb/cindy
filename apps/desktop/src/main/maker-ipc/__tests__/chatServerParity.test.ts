@@ -98,7 +98,7 @@ describe('server group feature parity', () => {
       [execution.id, 'needs_input', null], ['40000000-0000-4000-8000-000000000002', 'stopping', null],
     ]);
   });
-  afterEach(() => { service.dispose(); vi.useRealTimers(); vi.unstubAllEnvs(); fixture.config = ''; vi.clearAllMocks(); });
+  afterEach(async () => { await service.dispose(); vi.useRealTimers(); vi.unstubAllEnvs(); fixture.config = ''; vi.clearAllMocks(); });
   const secondBotId = '20000000-0000-4000-8000-000000000002';
   const planId = '70000000-0000-4000-8000-000000000001';
   const members = [botId, secondBotId].map(id => ({ id, kind: 'bot', name: id === botId ? 'Bot' : 'Peer',

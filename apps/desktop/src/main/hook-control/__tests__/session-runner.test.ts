@@ -209,8 +209,8 @@ vi.mock('../../localDb/ipc/sessions.js', () => ({
 vi.mock('../../maker-host/session-provider-store.js', async (importOriginal) => ({
   ...await importOriginal<typeof import('../../maker-host/session-provider-store.js')>(),
   getSessionProvider: () => null,
-  setSessionProvider: h.setSessionProvider,
-  hydrateSessionProvider: h.hydrateSessionProvider,
+  setSessionProviderAfterFence: h.setSessionProvider,
+  hydrateSessionProviderAfterFence: h.hydrateSessionProvider,
 }));
 vi.mock('../../maker-host/anthropic-responses-bridge-host.js', () => ({
   getResponsesBridgeHandler: () => ({ handle: h.bridgeHandle }),
@@ -3862,6 +3862,23 @@ describe('providerId(来源/供应商)贯通 —— issue #854 回归', () => {
     expect(h.setSessionProviderIdInDb).toHaveBeenCalledWith('sess-new', 'owner-provider');
     expect(fakeMaker.createSession).not.toHaveBeenCalled();
   });
+  it('waits for provider route revocation before persisting a new shared task', async () => {
+    h.getWorkspaceProviderSource.mockReturnValue('owner-provider');
+    h.agentDeviceId = 'share:owner';
+    h.readRemoteRoute.mockResolvedValue({ model: catalogModel('test-model') });
+    const reached = Promise.withResolvers<void>();
+    const release = Promise.withResolvers<void>();
+    h.setSessionProvider.mockImplementationOnce(async () => { reached.resolve(); await release.promise; });
+    const run = createMakerHookSessionRunner({ log }).run(baseReq({
+      workspaceAlias: 'chat', source: { im: 'telegram' }, createOnly: true,
+    }));
+    await Promise.race([reached.promise, run.then(() => { throw new Error('run completed before route fence'); })]);
+    expect(h.setSessionProviderIdInDb).not.toHaveBeenCalled();
+    release.resolve();
+    expect((await run).status).toBe('ok');
+    expect(h.setSessionProviderIdInDb).toHaveBeenCalledWith('sess-new', 'owner-provider');
+  });
+
 
   it('rejects an unavailable shared workspace route without trying a local provider', async () => {
     h.getWorkspaceProviderSource.mockReturnValue('owner-provider');

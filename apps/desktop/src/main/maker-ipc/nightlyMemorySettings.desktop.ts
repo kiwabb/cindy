@@ -1,4 +1,5 @@
 import { getActiveCatalog } from '../maker-host/active-catalog.js';
+import { isPersonalSharedSchema155 } from '../cindy-make/personalSharedSchema.js';
 import { getDesktopProviderService } from '../maker-host/createDesktopProviderService.js';
 import { createNightlyMemorySettings } from './nightlyMemorySettings.js';
 import { protectedMemoryWorker } from './protectedMemoryWorker.desktop.js';
@@ -13,4 +14,4 @@ export async function listNightlySubscriptionModels() {
   return (provider.models.codex ?? []).map(model => ({ id: model.id, label: model.name || model.id }));
 }
 
-export const nightlyMemorySettings = createNightlyMemorySettings(protectedMemoryWorker, listNightlySubscriptionModels);
+export const nightlyMemorySettings = createNightlyMemorySettings(protectedMemoryWorker, listNightlySubscriptionModels, isPersonalSharedSchema155);

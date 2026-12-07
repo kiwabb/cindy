@@ -526,7 +526,7 @@ export interface OrcaTeamServiceDeps {
   /** Strict restore gate for atomic merge; false means no mutation is allowed. */
   ensureWorkerQueueRestored(sessionId: string): Promise<boolean>;
   /** 从队列移除一条排队消息;实现方必须走 coordinator.remove(带 discard settle)。返回是否真的移除。 */
-  removeQueuedMessage(sessionId: string, clientId: string, expected?: AgentInputQueuedMessage): boolean;
+  removeQueuedMessage(sessionId: string, clientId: string, expected?: AgentInputQueuedMessage): boolean | Promise<boolean>;
   /** 整条替换一条排队消息(同 clientId 原位替换);steering / 已派发返回 false。 */
   replaceQueuedMessage(sessionId: string, clientId: string, next: AgentInputQueuedMessage, expected?: AgentInputQueuedMessage): boolean;
   steerStoredQueuedMessage(sessionId: string, clientId: string): Promise<QueuedSteerOutcome>;
@@ -983,7 +983,7 @@ export function createOrcaTeamService(deps: OrcaTeamServiceDeps): OrcaTeamServic
       const candidates = only ?? await listQueuedFailureNotices(leadSessionId, workerSessionId);
       const withdrawn: WithdrawnFailureNotice[] = [];
       for (const item of candidates) {
-        if (!deps.removeQueuedMessage(leadSessionId, item.clientId, item)) continue;
+        if (!await deps.removeQueuedMessage(leadSessionId, item.clientId, item)) continue;
         withdrawn.push({
           queuedMessageId: item.clientId,
           text: ((item.origin?.kind === 'orca' ? item.origin.displayText : undefined) ?? item.text)

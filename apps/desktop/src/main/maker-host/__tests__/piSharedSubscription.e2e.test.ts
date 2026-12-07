@@ -68,7 +68,7 @@ it.skipIf(!existsSync(binary)).each(['guest', 'owner'])('replies through the rea
   const directory = await mkdtemp(path.join(tmpdir(), 'cindy-pi-shared-codec-'));
   let allowed = true;
   const binding = trust === 'guest'
-    ? registerGuestProviderRoute('codec-runtime', providerId, model => allowed && model === catalogModel)
+    ? await registerGuestProviderRoute('codec-runtime', providerId, model => allowed && model === catalogModel)
     : bindHostedSessionProvider('codec-runtime', providerId, (provider, model) => allowed && provider === providerId && model === catalogModel);
   const disposeToken = registerPiProxySession('codec-runtime', 'fixture-route-token', () => providerId);
   setCustomProviders([buildUserProvider({ id: providerId, name: 'Native codec fixture', auth: { method: 'oauth', native: 'codex' },
@@ -115,7 +115,7 @@ it.skipIf(!existsSync(binary)).each(['guest', 'owner'])('replies through the rea
     expect(denied.stderr).toContain('not available');
     expect(fixture.fetch).toHaveBeenCalledTimes(1);
   } finally {
-    child?.kill(); await proxy?.dispose(); disposeToken(); binding.release(); setCustomProviders([]);
+    child?.kill(); await proxy?.dispose(); disposeToken(); await binding.release(); setCustomProviders([]);
     await rm(directory, { recursive: true, force: true });
   }
 }, 30000);

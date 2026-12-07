@@ -1,18 +1,25 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { createHash } from 'node:crypto';
 import Database from 'better-sqlite3';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
-const fixture = vi.hoisted(() => ({ root: '', packaged: true }));
+const fixture = vi.hoisted(() => ({ root: '', packaged: true, personal: false, owner: 'synthetic-owner' as string | null, generation: 1, pending: false, drizzle: null as string | null }));
 vi.mock('../../logger', () => ({ createLogger: () => ({ info: vi.fn(), warn: vi.fn(), error: vi.fn() }) }));
 vi.mock('../../userDataPath.js', () => ({ userDataPath: () => fixture.root }));
 vi.mock('../../host-client-mode.js', () => ({ isHostClientMode: () => false }));
-vi.mock('../../cindy-make/versionRuntimeIdentity.js', () => ({ isCindyPersonalRuntime: () => false }));
+vi.mock('../../cindy-make/versionRuntimeIdentity.js', () => ({ isCindyPersonalRuntime: () => fixture.personal }));
+vi.mock('../../appSessionState.js', async importOriginal => ({
+  ...await importOriginal<Record<string, unknown>>(),
+  getActiveDataOwnerPushStamp: () => ({ dataOwnerId: fixture.owner, ownerGeneration: fixture.generation }),
+  isAppSessionBoundaryPending: () => fixture.pending,
+}));
+vi.mock('../worker/opHandlers/personalSchemaVerifier.js', () => ({ assertPersonalSchema: vi.fn() }));
 vi.mock('../hostUi.js', () => ({ localDbHostUi: () => ({ isPackaged: () => fixture.packaged, showMessageBoxSync: () => 1 }) }));
 vi.mock('../betterSqliteFactory', () => ({ createBetterSqliteDatabase: vi.fn((file: string) => new Database(file)) }));
 vi.mock('../registerCjkSeg', () => ({ ensureCjkFtsTempTriggersInstalled: () => undefined }));
-vi.mock('../migrate', () => ({ getDrizzleDir: () => fixture.root, prepareBackupDiskSpace: vi.fn(), pruneMigrationBackupsToBudget: vi.fn(), runMigrations: vi.fn() }));
+vi.mock('../migrate', () => ({ getDrizzleDir: () => fixture.drizzle ?? fixture.root, setPersonalDrizzleDir: (directory: string | null) => { fixture.drizzle = directory; }, prepareBackupDiskSpace: vi.fn(), pruneMigrationBackupsToBudget: vi.fn(), runMigrations: vi.fn() }));
 vi.mock('../backup', () => ({ tryRestoreWithFallback: vi.fn(), backupDb: vi.fn(), restrictLegacyBackupPermissions: vi.fn(), estimateDbSizeBytes: () => 0, getFreeDiskBytes: () => null, isoBackupTotalBudgetBytes: () => 0, pruneIsoBackupsToBudget: () => [] }));
 vi.mock('../schemaDriftDetector', () => ({ detectSchemaDrift: vi.fn() }));
 vi.mock('../schemaDriftRepair', () => ({ repairSchemaDriftWithBackup: vi.fn() }));
@@ -23,7 +30,7 @@ vi.mock('../codexHistoryPromptInit', () => ({ initializeCodexHistoryPromptState:
 vi.mock('../dialogueWorkspace', () => ({ dialogueWorkspaceRoots: () => [] }));
 vi.mock('../managedDialogueWorkspaceRepair', () => ({ repairManagedDialogueWorkspaceSessions: vi.fn() }));
 vi.mock('../sqliteVecLoader', () => ({ loadSqliteVec: () => ({ loaded: true }), resetSqliteVecState: vi.fn() }));
-vi.mock('../migrationRunner', async importOriginal => ({ ...await importOriginal<typeof import('../migrationRunner')>(), checkMigrationCompatibility: vi.fn(), prepareMigrationRuntimeManifest: vi.fn() }));
+vi.mock('../migrationRunner', async importOriginal => ({ ...await importOriginal<typeof import('../migrationRunner')>(), checkMigrationCompatibility: vi.fn(), createMigrationRuntimeManifest: vi.fn(() => ({ version: 1, legacyBaselineVersion: -1, migrations: [] })), prepareMigrationRuntimeManifest: vi.fn() }));
 vi.mock('../schemaMigrationLease', () => ({
   acquireSchemaStartupLease: vi.fn(async () => ({ acquired: true, kind: 'writer', lease: { release: vi.fn() } })),
   SchemaMigrationReaderLeaseLifecycle: class { release() {} closeConnection() {} },
@@ -43,6 +50,9 @@ import { createBetterSqliteDatabase } from '../betterSqliteFactory';
 import { runSchemaStartupPolicy } from '../schemaStartupPolicy';
 import { cleanupStaleOrcaLeadIndex } from '../orcaStaleIndexCleanup';
 import { acquireSchemaStartupLease } from '../schemaMigrationLease';
+import { checkMigrationCompatibility } from '../migrationRunner';
+import { isPersonalSharedSchema155, personalVerifiedSchemaVersion } from '../../cindy-make/personalSharedSchema';
+import { assertPersonalSchema } from '../worker/opHandlers/personalSchemaVerifier';
 import type { CreateDbClientOptions, DbClient } from '../client/DbClient';
 
 // #11401 / standard unit: actual index.ensureReady/native pragma/timer/close.
@@ -54,14 +64,62 @@ import type { CreateDbClientOptions, DbClient } from '../client/DbClient';
 describe('main native connection quarantine', () => {
   beforeEach(() => {
     fixture.packaged = true;
+    Object.assign(fixture, { personal: false, owner: 'synthetic-owner', generation: 1, pending: false });
     fixture.root = fs.mkdtempSync(path.join(os.tmpdir(), 'cindy-optimize-quarantine-'));
+    vi.stubEnv('XDT_PERSONAL_MIGRATION_HASH', createHash('sha256').update('[]').digest('hex'));
     vi.useFakeTimers();
   });
   afterEach(() => {
     runtime.closeDb();
     vi.restoreAllMocks();
     vi.useRealTimers();
+    vi.unstubAllEnvs();
     fs.rmSync(fixture.root, { recursive: true, force: true });
+  });
+  it('revalidates a pre-commit owner database before publishing the committed generation', async () => {
+    fixture.personal = true;
+    fixture.owner = 'previous-owner';
+    fixture.pending = true;
+    const dbFile = path.join(fixture.root, 'next-owner.db');
+    new Database(dbFile).close();
+    vi.mocked(checkMigrationCompatibility).mockReturnValue({
+      compatible: false, databaseVersion: 157, checkoutVersion: 155, issues: [],
+    });
+    await expect(runtime.ensureReady('next-owner')).resolves.toEqual({ ready: true });
+    expect(isPersonalSharedSchema155()).toBe(false);
+    fixture.owner = 'next-owner';
+    fixture.generation++;
+    fixture.pending = false;
+    expect(isPersonalSharedSchema155()).toBe(false);
+    vi.mocked(assertPersonalSchema).mockClear();
+    await expect(runtime.ensureReady('next-owner')).resolves.toEqual({ ready: true });
+    expect(assertPersonalSchema).toHaveBeenCalledOnce();
+    expect(personalVerifiedSchemaVersion()).toBe(157);
+  });
+  it('opens verified shared 0155 without migrating and binds the active owner', async () => {
+    fixture.personal = true;
+    const owner = 'synthetic-owner';
+    new Database(path.join(fixture.root, `${owner}.db`)).close();
+    vi.mocked(checkMigrationCompatibility).mockReturnValue({
+      compatible: true, databaseVersion: 155, checkoutVersion: 155, issues: [],
+    });
+    await expect(runtime.ensureReady(owner)).resolves.toEqual({ ready: true });
+    expect(assertPersonalSchema).toHaveBeenCalledWith(expect.anything(), path.join(fixture.root, `${owner}.db`), fixture.root, 155);
+    expect(isPersonalSharedSchema155()).toBe(true);
+  });
+  it('uses personal history for a previously upgraded 0157 owner without enabling shared 0155', async () => {
+    fixture.personal = true;
+    const owner = 'synthetic-owner';
+    new Database(path.join(fixture.root, `${owner}.db`)).close();
+    vi.mocked(checkMigrationCompatibility).mockReturnValue({
+      compatible: false, databaseVersion: 157, checkoutVersion: 155, issues: [],
+    });
+    await expect(runtime.ensureReady(owner)).resolves.toEqual({ ready: true });
+    expect(assertPersonalSchema).toHaveBeenCalledWith(
+      expect.anything(), path.join(fixture.root, `${owner}.db`),
+      path.join(path.dirname(fixture.root), 'personal-drizzle'), 157,
+    );
+    expect(isPersonalSharedSchema155()).toBe(false);
   });
   it.each([false, true])('stops maintenance SQL after quarantine, preserving healthy optimize (corrupt=%s)', async corrupt => {
     await expect(runtime.ensureReady('synthetic-owner')).resolves.toEqual({ ready: true });

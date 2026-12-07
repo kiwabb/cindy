@@ -178,6 +178,29 @@ function harness<S extends Pick<Session, 'id' | 'onStatusChange' | 'setInteracti
 }
 
 describe('Desktop Session binding lifecycle', () => {
+  it('defers the closed status and teardown while publication is in flight', () => {
+    const h = harness<TestSession>();
+    const held: Array<() => void> = [];
+    const lifecycle = createSessionBindingLifecycle({
+      ...h.deps,
+      bufferStatus: (_session: TestSession, _status: Parameters<SessionStatusListener>[0], deliver: () => void) => {
+        held.push(deliver);
+        return true;
+      },
+    });
+    const session = new TestSession();
+    const registration = lifecycle.beginBinding(session)!;
+    lifecycle.attachStatusListener(registration);
+    session.emitStatus('closed');
+    expect(h.deps.broadcastStatus).not.toHaveBeenCalled();
+    expect(h.deps.captureCloseContext).not.toHaveBeenCalled();
+    expect(lifecycle.getSession(session.id)).toBe(session);
+    held.shift()!();
+    expect(h.deps.broadcastStatus).toHaveBeenCalledWith(session, 'closed');
+    expect(h.deps.captureCloseContext).toHaveBeenCalledOnce();
+    expect(lifecycle.getSession(session.id)).toBeUndefined();
+  });
+
   it('deduplicates the same instance and detaches the old instance before publishing its replacement', () => {
     const h = harness<TestSession>();
     const old = new TestSession();

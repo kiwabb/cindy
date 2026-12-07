@@ -85,8 +85,9 @@ import type {
 
 import {
   getSessionProvider,
-  setSessionProvider,
-  hydrateSessionProvider,
+  setSessionProviderAfterFence,
+  hydrateSessionProviderAfterFence,
+  fenceSessionRouteChange,
 } from '../maker-host/session-provider-store.js';
 import { setSessionEffort, setSessionFastMode } from '../maker-host/session-effort-store.js';
 import {
@@ -287,7 +288,7 @@ export interface SchedulerQueueDeps {
     onAcceptedRollback?: (reason?: 'cancelled-before-dispatch') => void | Promise<void>;
     onDiscarded?: () => void;
   }): Promise<{ clientId: string } | { duplicate: true } | { retry: true }>;
-  removeQueuedPrompt(sessionId: string, clientId: string): void;
+  removeQueuedPrompt(sessionId: string, clientId: string): void | Promise<void>;
   releasePrompt?(sessionId: string, clientId: string): void;
   /**
    * 排队项(含派发中 / 可重试 recovery)是否仍被 coordinator 跟踪。派发等待的
@@ -1687,6 +1688,9 @@ export class MakerScheduleRunner implements ScheduleRunner {
         reroutedProviderId ??
         materializedDefaultProviderId ??
         currentProviderId;
+      await fenceSessionRouteChange(sessionId, { model, providerId: nextProviderId,
+        agentKind: effectiveAgentKind, agentDeviceId });
+      holder.assertOwner?.();
       const credentialSwitchInput = liveSession && !agentDeviceId
         ? {
             agentKind: liveSession.agentKind,
@@ -1907,6 +1911,9 @@ export class MakerScheduleRunner implements ScheduleRunner {
     const mustSyncReusedPiRoute = !resolvedSelection && reusedLiveSession && effectiveAgentKind === 'pi';
     let modelSwitchApplied = true;
     if ((heartbeatModelChanged && effectiveAgentKind !== 'pi') || mustSyncReusedPiRoute) {
+      await fenceSessionRouteChange(session.id, { model,
+        ...(mustSyncReusedPiRoute ? { providerId: reusedPiRouteProviderId } : {}) });
+      holder.assertOwner?.();
       try {
         if (mustSyncReusedPiRoute) {
           if (!this.deps.applyPiModelSelectionUnderLock) {
@@ -2026,20 +2033,21 @@ export class MakerScheduleRunner implements ScheduleRunner {
     //     误判成凭证切换；不把本轮默认来源回写到自动化偏好。
     //   - 其它非 heartbeat 且留空 → 保持既有默认路由语义。
     if (!isHeartbeat && resolvedSelection) {
-      setSessionProvider(session.id, resolvedSelection.providerId);
+      await setSessionProviderAfterFence(session.id, resolvedSelection.providerId);
     } else if (explicitProviderId) {
-      setSessionProvider(session.id, explicitProviderId);
+      await setSessionProviderAfterFence(session.id, explicitProviderId);
     } else if (reroutedProviderId) {
       // 停用轴 reroute:隐式默认落点被停用,fire 前已裁决出启用替代 —— 复用的 live
       // 会话 createSession 忽略 opts.providerId,只有显式写 provider store 才对本次
       // 心跳生效,否则照旧经停用的隐式默认派发(PR #744 review 第十四轮)。fresh
       // spawn 时与 opts.providerId 幂等。
-      setSessionProvider(session.id, reroutedProviderId);
+      await setSessionProviderAfterFence(session.id, reroutedProviderId);
     } else if (materializedDefaultProviderId) {
-      setSessionProvider(session.id, materializedDefaultProviderId);
+      await setSessionProviderAfterFence(session.id, materializedDefaultProviderId);
     } else if (isHeartbeat) {
-      hydrateSessionProvider(session.id, heartbeatProviderId);
+      await hydrateSessionProviderAfterFence(session.id, heartbeatProviderId);
     }
+    holder.assertOwner?.();
 
     // Pi 的 ChatGPT Fast 由 compat bridge 的 per-session store 读取，Pi handle 本身
     // 不消费 createSession.fastMode。每次派发前都写 true/false：fresh session 才能
@@ -2184,6 +2192,8 @@ export class MakerScheduleRunner implements ScheduleRunner {
         throw new Error(`schedule route unavailable: ${describeModelRouteRejection(verdict.reason, runtimeModel, currentProviderId)} (${verdict.reason})`);
       }
       if (verdict.kind === 'reroute' && this.runtime.shouldApplyExclusiveProviderRerouteLive(currentProviderId)) {
+        await fenceSessionRouteChange(session.id, { model: runtimeModel, providerId: verdict.providerId });
+        holder.assertOwner?.();
         if (!this.deps.applyPiModelSelectionUnderLock) {
           throw new Error('Scheduled Pi model selection is not available');
         }
@@ -2202,7 +2212,8 @@ export class MakerScheduleRunner implements ScheduleRunner {
             resumeSessionId: latest?.sdkSessionId ?? undefined,
           }, ctx.signal, holder.assertOwner);
         }
-        setSessionProvider(session.id, verdict.providerId);
+        await setSessionProviderAfterFence(session.id, verdict.providerId);
+        holder.assertOwner?.();
       }
     }
 
@@ -2343,7 +2354,8 @@ export class MakerScheduleRunner implements ScheduleRunner {
           if (effectiveAgentKind === 'pi') {
             throw new Error('schedule Pi route changed after pre-dispatch preparation');
           }
-          setSessionProvider(session.id, verdict.providerId);
+          await setSessionProviderAfterFence(session.id, verdict.providerId);
+          holder.assertOwner?.();
         }
       }
       throwIfFireAborted(ctx.signal, 'agent turn dispatch');
@@ -3159,12 +3171,23 @@ export class MakerScheduleRunner implements ScheduleRunner {
     // removeQueuedPrompt 触发 onDiscarded(项若已转入 activeTurn/recovery,remove
     // 是 no-op,不会有回调);已派发则中断 live turn(与直发路径语义一致)。
     // failDispatch 对已 settle 的 promise 是 no-op,双通道安全。
+    let removal: Promise<void> | undefined;
+    const removeQueued = () => {
+      if (removal) return;
+      try {
+        removal = Promise.resolve(sq.removeQueuedPrompt(sessionId, clientId));
+      } catch (error) {
+        removal = Promise.reject(error);
+      }
+      // The terminal runner path awaits this; attach immediately for event callbacks.
+      void removal.catch(() => {});
+    };
     const onAbort = (): void => {
       const abortError = new Error('queued heartbeat aborted by schedule pause/delete');
       this.deps.logger.info?.(
         `[runner] ctx.signal aborted while heartbeat queued, cleaning up for ${sessionId}`,
       );
-      sq.removeQueuedPrompt(sessionId, clientId);
+      removeQueued();
       // 这两个 promise 分别覆盖 accept 前与 accept 后；重复 reject 安全。不能只等
       // vendor terminal event：退避期没有活动 turn，Session.abort() 不会产生终态。
       failDispatch(abortError);
@@ -3248,7 +3271,7 @@ export class MakerScheduleRunner implements ScheduleRunner {
           `queued heartbeat was not dispatched within ${Math.round(QUEUED_DISPATCH_MAX_WAIT_MS / 60_000)}min`,
         ),
       );
-      sq.removeQueuedPrompt(sessionId, clientId);
+      removeQueued();
     }, QUEUED_DISPATCH_TRACK_POLL_MS);
     trackPoll.unref?.();
 
@@ -3263,6 +3286,7 @@ export class MakerScheduleRunner implements ScheduleRunner {
       sq.releasePrompt?.(sessionId, clientId);
       ctx.signal.removeEventListener('abort', onAbort);
       endQueueWait(false);
+      await removal;
       // 排队超时 / 拿不到执行槽都不是"这轮失败了",是"这轮没轮到" —— 与撞忙顺延
       // 同语义:撤销预插的 running run、不通知不亮红点,下次到点重新排队(会话届时
       // 若空闲就直发,槽位届时也可能腾出来)。
@@ -3316,10 +3340,12 @@ export class MakerScheduleRunner implements ScheduleRunner {
       } catch (err) {
         if (err instanceof ScheduledDispatchStoppedError) {
           ctx.signal.removeEventListener('abort', onAbort);
+          await removal;
           return this.settleStoppedDispatch(schedule, ctx, sessionId, holder, err);
         }
         if (err instanceof RoutineDispatchDeferredError) {
           ctx.signal.removeEventListener('abort', onAbort);
+          await removal;
           return this.deferFire(schedule, sessionId, 'routine-dispatch-invalidated');
         }
         runError = err instanceof Error ? err.message : String(err);
@@ -3329,6 +3355,7 @@ export class MakerScheduleRunner implements ScheduleRunner {
       assistantText = activeWaiter.getAssistantText();
     }
     ctx.signal.removeEventListener('abort', onAbort);
+    await removal;
     return this.finalizeRun(
       schedule,
       ctx,
@@ -3412,6 +3439,7 @@ export class MakerScheduleRunner implements ScheduleRunner {
     if (!this.deps.applyPiModelSelectionUnderLock) {
       throw new QueuedPiRouteSyncError('Scheduled Pi model selection is not available');
     }
+    await fenceSessionRouteChange(sessionId, { model, providerId, agentKind: 'pi' });
     const applied = await this.deps.applyPiModelSelectionUnderLock(
       sessionId, model, providerId,
       { model: live?.model ?? baseline.model ?? model, providerId: currentProviderId },
@@ -3606,6 +3634,7 @@ export class MakerScheduleRunner implements ScheduleRunner {
     }
     let modelApplied = true;
     if (live.agentKind !== 'pi' && (modelChanged || mustSyncPiNativeRoute)) {
+      await fenceSessionRouteChange(live.id, { model: targetModel, providerId: nextProviderId });
       try {
         if (mustSyncPiNativeRoute) {
           await live.setModel(targetModel, { providerId: nextProviderId });
@@ -3704,7 +3733,7 @@ export class MakerScheduleRunner implements ScheduleRunner {
     // applyProviderId = 裁决后的落地来源:显式来源(通过裁决)或隐式默认被停用时的
     // 替代来源(reject 已在上方抛错中止,走不到这里)。
     if (applyProviderId) {
-      setSessionProvider(live.id, applyProviderId);
+      await setSessionProviderAfterFence(live.id, applyProviderId);
     }
     if (live.agentKind === 'pi') {
       setSessionFastMode(live.id, baseline.fastMode ?? false);

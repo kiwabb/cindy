@@ -26,6 +26,7 @@ import {
   type PermissionMode,
 } from '@cindy/maker-core';
 
+import { activeOwnerScopeKey, isAppSessionBoundaryPending } from '../../appSessionState.js';
 import { createLogger } from '../../logger';
 import { readImRemoteProviderRoute } from '../remoteProviderRoute';
 import { getMaker } from '../../maker-host';
@@ -37,7 +38,8 @@ import {
 import {
   getSessionProvider,
   normalizeSessionProviderId,
-  setSessionProvider,
+  setSessionProviderAfterFence,
+  fenceSessionRouteChange,
 } from '../../maker-host/session-provider-store';
 import {
   applyPiImModelSelectionUnderLock,
@@ -344,6 +346,10 @@ export function createCardActionHandler(
     };
 
     const failureReason = await withSendToSessionLock(sessionId, async () => {
+      const ownerScope = activeOwnerScopeKey();
+      const assertOwner = () => {
+        if (isAppSessionBoundaryPending() || activeOwnerScopeKey() !== ownerScope) throw new Error('app session owner changed');
+      };
       let previousRoute: Awaited<ReturnType<typeof readModelRouteSnapshot>> = null;
       try {
         previousRoute = await readModelRouteSnapshot(sessionId);
@@ -373,8 +379,17 @@ export function createCardActionHandler(
           return error instanceof Error ? error.message : String(error);
         }
       }
+      try {
+        await fenceSessionRouteChange(sessionId, { model: modelId, providerId });
+        assertOwner();
+      } catch (error) {
+        return error instanceof Error ? error.message : String(error);
+      }
       const restorePersistentRoute = async (reason: string): Promise<void> => {
         if (!previousRoute) return;
+        await fenceSessionRouteChange(sessionId, { model: previousRoute.model,
+          ...(providerId !== undefined ? { providerId: previousRoute.providerId } : {}) });
+        assertOwner();
         try {
           await updateModelEffort(
             sessionId,
@@ -388,7 +403,7 @@ export function createCardActionHandler(
         }
       };
       const rollbackRuntimeChange = async (reason: string): Promise<void> => {
-        setSessionProvider(sessionId, previousProviderId);
+        await setSessionProviderAfterFence(sessionId, previousProviderId);
         const liveForRollback = turnRunner.getMakerSessionById(sessionId);
         if (!previousRoute) return;
         try {
@@ -1071,13 +1086,17 @@ export function createCardActionHandler(
       id: string;
       model: string;
     }): Promise<void> => {
+      const ownerScope = activeOwnerScopeKey();
+      await fenceSessionRouteChange(session.id, { model: route.model ?? session.model, providerId: route.providerId });
+      if (isAppSessionBoundaryPending() || activeOwnerScopeKey() !== ownerScope) throw new Error('app session owner changed');
       await updateModelEffort(
         session.id,
         route.model ?? session.model,
         routeEffort ?? ('medium' as Effort),
         route.providerId,
       );
-      setSessionProvider(session.id, route.providerId);
+      if (isAppSessionBoundaryPending() || activeOwnerScopeKey() !== ownerScope) throw new Error('app session owner changed');
+      await setSessionProviderAfterFence(session.id, route.providerId);
     };
 
     // ── threadScoped: 新建 + 接管 → 顶层 root 卡 + thread ────────────────────

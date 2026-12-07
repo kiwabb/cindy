@@ -21,7 +21,7 @@ import { getDbClient } from '../localDb/client/current.js';
 import { persistableSessionEffort } from '../localDb/mapper.js';
 import { sessions } from '../localDb/schema.js';
 import { getActiveCatalog } from '../maker-host/active-catalog.js';
-import { setSessionProvider } from '../maker-host/session-provider-store.js';
+import { fenceSessionRouteChange, prepareSessionProviderChange } from '../maker-host/session-provider-store.js';
 import { setSessionEffort, setSessionFastMode } from '../maker-host/session-effort-store.js';
 import type { Logger } from '../logger.js';
 import type { AgentInputCoordinator } from './agent-input-coordinator.desktop.js';
@@ -182,12 +182,13 @@ export function createPendingCredentialSwitchService(ports: PendingCredentialSwi
         );
         if (verifiedWindow) patch.contextWindow = verifiedWindow;
       }
+      await fenceSessionRouteChange(sessionId, { providerId: route.providerId, ...(route.model ? { model: route.model } : {}) });
+      const commitProvider = ports.settlementPermit ? await prepareSessionProviderChange(sessionId, route.providerId) : undefined;
       assertPendingOwner();
       if (ports.settlementPermit) {
         // Host owns an in-process SQLite handle. Keep the last permit check, UPDATE
         // and provider mirror in the same synchronous turn.
-        pendingDb.drizzle.update(sessions).set(patch).where(eq(sessions.id, sessionId)).run();
-        setSessionProvider(sessionId, route.providerId);
+        commitProvider!(() => pendingDb.drizzle.update(sessions).set(patch).where(eq(sessions.id, sessionId)).run());
       } else {
         await pendingDb.drizzle.update(sessions).set(patch).where(eq(sessions.id, sessionId));
       }

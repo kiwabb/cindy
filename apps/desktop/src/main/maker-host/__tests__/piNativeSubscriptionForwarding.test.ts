@@ -239,7 +239,7 @@ describe('PI native subscription forwarding', () => {
       })]);
       let allowedModel = 'chatgpt/gpt-6.1-sol';
       const binding = trust === 'guest'
-        ? registerGuestProviderRoute('pi-codec-grant', providerId, model => model === allowedModel)
+        ? await registerGuestProviderRoute('pi-codec-grant', providerId, model => model === allowedModel)
         : bindHostedSessionProvider('pi-codec-grant', providerId, (provider, model) => provider === providerId && model === allowedModel);
       const injected = deps();
       const handler = getPiNativeSubscriptionHandler(providerId, 'pi-codec-grant', injected);
@@ -272,14 +272,14 @@ describe('PI native subscription forwarding', () => {
         expect((await request('gpt-6.1-sol[1m]')).status).toBe(200);
         vi.mocked(injected.fetch).mockClear();
         vi.mocked(injected.getChatgptAuth).mockImplementationOnce(async () => {
-          binding.release();
+          await binding.release();
           return { accessToken: 'fixture-token', accountId: 'fixture-account' };
         });
         // Removing the hosted binding during an async auth read must not turn
         // the in-flight request into an unrestricted local request.
         expect((await request('gpt-6.1-sol[1m]')).status).toBe(403);
         expect(injected.fetch).not.toHaveBeenCalled();
-      } finally { binding.release(); }
+      } finally { await binding.release(); }
     },
   );
 
@@ -292,7 +292,7 @@ describe('PI native subscription forwarding', () => {
     { providerId: 'xai', compressed: false },
   ])('stops group recovery for a foreign $providerId native route (zstd: $compressed)', async ({ providerId, compressed }) => {
     const modelDenial = vi.fn(() => ({ code: 'fixture-model-denial', message: 'Fixture model limit.' }));
-    const binding = registerGuestProviderRoute('pi-scope-guest', 'shared-a', undefined, undefined, modelDenial);
+    const binding = await registerGuestProviderRoute('pi-scope-guest', 'shared-a', undefined, undefined, modelDenial);
     const injected = deps();
     const body = { model: 'fixture-private-model', input: [] };
     const raw = Buffer.from(JSON.stringify(body));
@@ -317,7 +317,7 @@ describe('PI native subscription forwarding', () => {
       expect(injected.getChatgptAuth).not.toHaveBeenCalled();
       expect(injected.getGrokToken).not.toHaveBeenCalled();
       expect(modelDenial).not.toHaveBeenCalled();
-    } finally { binding.release(); }
+    } finally { await binding.release(); }
   });
 
   afterEach(() => {
@@ -395,7 +395,7 @@ describe('PI native subscription forwarding', () => {
         runtimes: { codex: { baseUrl: 'https://chatgpt.example', wireProtocol: 'openai-responses',
           models: [{ id: 'gpt-6.1-sol', name: 'Fixture' }] } } })]);
       let authRead = false;
-      const binding = registerGuestProviderRoute('pi-fast-race', providerId, async () => {
+      const binding = await registerGuestProviderRoute('pi-fast-race', providerId, async () => {
         if (authRead && timing === 'final-grant') ownerState.fastAllowed = false;
         return true;
       });
@@ -422,7 +422,7 @@ describe('PI native subscription forwarding', () => {
           .toEqual({ ...payload, service_tier: 'default' });
         expect(zstdDecompress).toHaveBeenCalledTimes(compressed ? 1 : 0);
         expect(zstdCompress).toHaveBeenCalledTimes(compressed ? 1 : 0);
-      } finally { binding.release(); }
+      } finally { await binding.release(); }
     },
   );
 
@@ -1379,7 +1379,7 @@ it('records a shared native request once by its requested model and preserves st
     runtimes: { codex: { baseUrl: 'https://chatgpt.example', wireProtocol: 'openai-responses', models: [{ id: 'astra', name: 'Astra' }] },
       pi: { baseUrl: 'https://chatgpt.example', wireProtocol: 'openai-responses', models: [{ id: 'chatgpt/astra', name: 'Astra' }] } },
   })]);
-  const binding = registerGuestProviderRoute('guest-meter', providerId, undefined, undefined, undefined, record);
+  const binding = await registerGuestProviderRoute('guest-meter', providerId, undefined, undefined, undefined, record);
   const frame = { type: 'response.completed', response: { usage: { input_tokens: 120, output_tokens: 8, input_tokens_details: { cached_tokens: 100 } } } };
   const wire = `data: ${JSON.stringify(frame)}\n\ndata: ${JSON.stringify(frame)}\n\n`;
   const injected = deps({ fetch: vi.fn(async () => new Response(wire, { headers: { 'content-type': 'text/event-stream' } })) });
@@ -1390,5 +1390,5 @@ it('records a shared native request once by its requested model and preserves st
       ctx: { method: 'POST', url: '/codex/responses', headers: { 'content-type': 'application/json' } }, res } as never);
     expect(Buffer.concat(res.chunks).toString()).toBe(wire);
     expect(record).toHaveBeenCalledExactlyOnceWith({ model: 'astra', inputTokens: 20, outputTokens: 8, cacheReadTokens: 100, cacheCreateTokens: 0 });
-  } finally { binding.release(); setCustomProviders([]); }
+  } finally { await binding.release(); setCustomProviders([]); }
 });

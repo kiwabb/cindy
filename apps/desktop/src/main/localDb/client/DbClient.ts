@@ -2,6 +2,10 @@ import type { BetterSQLite3Database } from 'drizzle-orm/better-sqlite3';
 
 import { createLogger } from '../../logger.js';
 import { ensureReady, getDrizzle, getRawDb } from '../index.js';
+import { getDbPathForUser } from '../index.js';
+import { personalVerifiedSchemaVersion } from '../../cindy-make/personalSharedSchema.js';
+import { isCindyPersonalRuntime } from '../../cindy-make/versionRuntimeIdentity.js';
+import { getActiveDataOwnerPushStamp } from '../../appSessionState.js';
 import type * as schema from '../schema.js';
 import { DbErrorBoundary } from './DbErrorBoundary.js';
 import type { DbTransport } from './DbTransport.js';
@@ -52,13 +56,19 @@ export interface CreateDbClientOptions {
 }
 
 export async function createDbClient(opts: CreateDbClientOptions = {}): Promise<DbClient> {
+  const personalSchemaVersion = personalVerifiedSchemaVersion();
+  const personalSharedSchema155 = personalSchemaVersion === 155;
+  if (isCindyPersonalRuntime() && (!personalSchemaVersion || !opts.userId ||
+      getActiveDataOwnerPushStamp().dataOwnerId !== opts.userId || opts.dbPath !== getDbPathForUser(opts.userId))) {
+    throw new Error('Personal shared database has not been verified for the current owner');
+  }
   if (process.env.XDT_DB_INPROC === 'true') {
     return createInprocDbClient(opts);
   }
 
   const kind = resolveTransportKind(opts.transport);
   const boundary = new DbErrorBoundary({ onCorruption: opts.onCorruption });
-  const transportOptions = { ...opts, onCorruption: (error: Error) => boundary.observeError(error) };
+  const transportOptions = { ...opts, personalSharedSchema155, personalSchemaVersion, onCorruption: (error: Error) => boundary.observeError(error) };
   let transport = createTransport(kind, transportOptions);
   let disposed = false;
   let disposalPromise: Promise<void> | null = null;
@@ -157,6 +167,11 @@ export async function createInprocDbClient(opts: CreateDbClientOptions = {}): Pr
 function createInprocClient(
   opts: Pick<CreateDbClientOptions, 'nativeBinding' | 'onCorruption'>,
 ): DbClient {
+  if (isCindyPersonalRuntime() && personalVerifiedSchemaVersion() !== 157) {
+    throw Object.assign(new Error('Personal shared database requires a verified worker transport'), {
+      code: 'PERSONAL_SHARED_REQUIRES_WORKER',
+    });
+  }
   // Lazy getters keep the legacy handle resolution (and its readiness error)
   // identical to the previous inline implementation.
   return createDbClientForHandle({
@@ -181,7 +196,7 @@ function resolveTransportKind(explicit?: DbTransportKind): DbTransportKind {
   return 'worker-thread';
 }
 
-function createTransport(kind: DbTransportKind, opts: CreateDbClientOptions): DbTransport {
+function createTransport(kind: DbTransportKind, opts: CreateDbClientOptions & { personalSharedSchema155: boolean; personalSchemaVersion: 155 | 157 | null }): DbTransport {
   if (kind === 'utility-process') {
     return new UtilityProcessTransport({ userId: opts.userId });
   }
@@ -194,6 +209,9 @@ function createTransport(kind: DbTransportKind, opts: CreateDbClientOptions): Db
     betterSqliteModulePath: opts.betterSqliteModulePath,
     workerScriptPath: opts.workerScriptPath,
     useInlineWorker: opts.useInlineWorker,
+    personalSharedSchema155: opts.personalSharedSchema155,
+    personalMigrationHash: opts.personalSchemaVersion === 157 ? process.env.XDT_PERSONAL_MIGRATION_HASH : undefined,
+    personalSchemaVersion: opts.personalSchemaVersion ?? undefined,
     onCorruption: opts.onCorruption,
   });
 }

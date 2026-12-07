@@ -7,8 +7,11 @@ import { bindNativeMemoryTurn } from './nativeMemoryTurn.js';
 import { bindNativeFactMemory } from './nativeFactMemory.js';
 import type { CompanionStateAssemblyInput, bindDesktopCompanionState } from './companionStateAssembly.js';
 import type { createProtectedMemoryRuntimeBinding } from './protectedMemoryRuntimeBinding.js';
+import { isPersonalSharedSchema155 } from '../cindy-make/personalSharedSchema.js';
+import { registerPersonalMemorySession } from '../companion-state/personalMemorySessionFence.js';
+import { registerSessionProviderChangeFence } from '../maker-host/session-provider-store.js';
 
-export interface CompanionMemorySelection { ownerId: string; botId: string; sessionId: string; route: FactRoute; companionState?: boolean }
+export interface CompanionMemorySelection { ownerId: string; botId: string; sessionId: string; route: FactRoute; companionState?: boolean; authorizationGeneration?: string }
 export interface CompanionMemoryRuntimeDeps {
   owner(): { id: string; epoch: string; root: string } | null;
   session(id: string): Session | undefined;
@@ -16,15 +19,16 @@ export interface CompanionMemoryRuntimeDeps {
   store(botId: string): Promise<MakerMemoryStore>;
   provider(sessionId: string): string | null;
   analysis(sessionId: string, route: FactRoute, assertCurrent: () => void): FactAnalysisPort;
-  protectedBinding?(input: { botId: string; route: FactRoute; analysis: FactAnalysisPort; assertCurrent(): void; onCommitted(): void }): Promise<Awaited<ReturnType<typeof createProtectedMemoryRuntimeBinding>> | null>;
+  protectedBinding?(input: { botId: string; route: FactRoute; authorizationGeneration?: string; analysis: FactAnalysisPort; assertCurrent(): void; onCommitted(): void }): Promise<Awaited<ReturnType<typeof createProtectedMemoryRuntimeBinding>> | null>;
   state?(input: CompanionStateAssemblyInput): ReturnType<typeof bindDesktopCompanionState>;
   refresh(sessionId: string): Promise<unknown>;
+  revokeRoute?(selection: CompanionMemorySelection): Promise<void>;
   reportFailure(): void;
 }
 /** Only explicit Main activation populates selections. No startup configuration scan or model calls. */
 export class CompanionMemoryRuntime {
   private readonly selections = new Map<string, { selection: CompanionMemorySelection; epoch: string }>();
-  private readonly bindings = new Map<string, { instanceId: string; routeKey: string; dispose(): void; authorizationEpoch: string; assertCurrent(): void }>();
+  private readonly bindings = new Map<string, { instanceId: string; routeKey: string; isQuiescing(): boolean; dispose(): void; revoke(): Promise<void>; authorizationEpoch: string; assertCurrent(): void }>();
   private readonly preparing = new Map<string, Promise<void>>();
   constructor(private readonly deps: CompanionMemoryRuntimeDeps) {}
   async activate(input: CompanionMemorySelection): Promise<void> {
@@ -76,9 +80,10 @@ export class CompanionMemoryRuntime {
     const independentAnalysis = selection.route.protocol === 'cindy-subscription' && !selection.route.agentDeviceId;
     let boundStore: MakerMemoryStore | undefined;
     let disposed = false;
+    let quiescing = false;
     const current = () => {
       const live = this.deps.owner();
-      if (disposed || !session || !owner || this.selections.get(sessionId) !== config || live?.id !== selection.ownerId
+      if (disposed || quiescing || !session || !owner || this.selections.get(sessionId) !== config || live?.id !== selection.ownerId
         || live.epoch !== epoch || this.deps.session(sessionId) !== session || session.getStatus() !== 'active'
         || !chat || session.remoteHostId || !['codex', 'pi'].includes(session.agentKind)
         || session.agentKind !== chat.engine || session.model !== chat.model
@@ -105,12 +110,38 @@ export class CompanionMemoryRuntime {
     await verifyCanonicalSession();
     const binding = this.bindings.get(sessionId);
     const routeKey = JSON.stringify(chat);
-    if (binding?.instanceId === session!.instanceId && binding.routeKey === routeKey) return;
+    if (binding?.instanceId === session!.instanceId && binding.routeKey === routeKey && !binding.isQuiescing()) return;
     binding?.dispose();
+    const sessionFence = isPersonalSharedSchema155() ? registerPersonalMemorySession(sessionId) : undefined;
+    let unregisterQuiesce: (() => void) | undefined;
+    let unregisterRoute: (() => void) | undefined;
+    let unregisterProvider: (() => void) | undefined;
+    let routeRevocation: Promise<void> | undefined;
+    try {
+      if (sessionFence) unregisterQuiesce = session!.registerStatusQuiesce(() => {
+        quiescing = true;
+        return sessionFence.quiesce();
+      });
+      if (sessionFence) {
+        if (!this.deps.revokeRoute) throw new Error('COMPANION_ROUTE_FENCE_REQUIRED');
+        unregisterRoute = session!.registerRouteChangeFence(next => {
+          if ((next.model === undefined || next.model === chat!.model) &&
+              (next.providerId === undefined || next.providerId === chat!.providerId) &&
+              (next.agentKind === undefined || next.agentKind === chat!.engine) &&
+              (next.agentDeviceId === undefined || next.agentDeviceId === chat!.device)) return Promise.resolve();
+          quiescing = true;
+          routeRevocation ??= sessionFence.quiesce().then(() => this.deps.revokeRoute!(selection));
+          return routeRevocation;
+        });
+        unregisterProvider = registerSessionProviderChangeFence(sessionId, next => session!.fenceRouteChange(next));
+      }
+    } catch (error) { unregisterQuiesce?.(); unregisterRoute?.(); unregisterProvider?.(); sessionFence?.close(); throw error; }
+    let installed = false;
+    try {
     let refreshing = false;
     const analysis = this.deps.analysis(sessionId, selection.route, current);
-    const protectedBinding = await this.deps.protectedBinding?.({ botId: selection.botId, route: selection.route, analysis,
-      assertCurrent: current, onCommitted: () => { refreshing = chat?.engine === 'codex'; } });
+    const protectedBinding = await this.deps.protectedBinding?.({ botId: selection.botId, route: selection.route,
+      authorizationGeneration: selection.authorizationGeneration, analysis, assertCurrent: current, onCommitted: () => { refreshing = chat?.engine === 'codex'; } });
     current();
     const store = protectedBinding ? undefined : await this.deps.store(selection.botId);
     if (store) { boundStore = store; current(); }
@@ -128,6 +159,8 @@ export class CompanionMemoryRuntime {
       },
       assertCurrentScope: current,
       onCommitted: () => { refreshing = chat?.engine === 'codex'; },
+      selectionGeneration: selection.authorizationGeneration,
+      reportFailure: this.deps.reportFailure,
     });
     const key = (value: string) => createHash('sha256').update(value).digest('hex');
     let unbindHidden: (() => void) | undefined;
@@ -136,8 +169,13 @@ export class CompanionMemoryRuntime {
     let unsubscribe = () => {};
     const dispose = () => {
       if (disposed) return; disposed = true;
-      state?.dispose(); unbindFacts?.(); unbindHidden?.(); queue.dispose(); protectedBinding?.dispose(); unsubscribe();
+      state?.dispose(); unbindFacts?.(); unbindHidden?.(); queue.dispose(); protectedBinding?.dispose(); unsubscribe(); unregisterQuiesce?.(); unregisterRoute?.(); unregisterProvider?.(); sessionFence?.close();
       if (this.bindings.get(sessionId)?.instanceId === session!.instanceId) this.bindings.delete(sessionId);
+    };
+    const revoke = async () => {
+      quiescing = true;
+      if ('revoke' in queue && typeof queue.revoke === 'function') await queue.revoke();
+      dispose();
     };
     try {
       current();
@@ -157,13 +195,24 @@ export class CompanionMemoryRuntime {
       });
       unsubscribe = session!.onStatusChange(status => { if (status !== 'active') dispose(); });
       current();
-      this.bindings.set(sessionId, { instanceId: session!.instanceId, routeKey, dispose,
+      this.bindings.set(sessionId, { instanceId: session!.instanceId, routeKey, isQuiescing: () => quiescing, dispose, revoke,
         authorizationEpoch: randomUUID(), assertCurrent: current });
+      installed = true;
     } catch (error) { dispose(); throw error; }
+    } finally {
+      if (!installed) { unregisterQuiesce?.(); unregisterRoute?.(); unregisterProvider?.(); sessionFence?.close(); }
+    }
   }
-  deactivate(sessionId: string): void { this.selections.delete(sessionId); this.bindings.get(sessionId)?.dispose(); }
-  deleteBot(botId: string): void {
-    for (const [id, entry] of this.selections) if (entry.selection.botId === botId) this.deactivate(id);
+  async deactivate(sessionId: string, revoke = false): Promise<void> {
+    const binding = this.bindings.get(sessionId);
+    if (revoke && binding) await binding.revoke();
+    this.selections.delete(sessionId);
+    binding?.dispose();
   }
-  dispose(): void { for (const id of [...this.selections.keys()]) this.deactivate(id); }
+  async deleteBot(botId: string): Promise<void> {
+    for (const [id, entry] of this.selections) if (entry.selection.botId === botId) await this.deactivate(id);
+  }
+  dispose(): void {
+    for (const id of [...this.selections.keys()]) { this.selections.delete(id); this.bindings.get(id)?.dispose(); }
+  }
 }

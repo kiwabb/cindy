@@ -128,7 +128,7 @@ describe('guest proxy binding for direct shares and same-account group relays', 
       grants.delete(id);
       expect(await binding?.allowsModel?.(id)).toBe(false);
       grants.add(id);
-      binding?.release();
+      await binding?.release();
     }
   });
   // Unit integration: native receipt metering zeroes terminal counters. A
@@ -148,7 +148,7 @@ describe('guest proxy binding for direct shares and same-account group relays', 
       providerId: 'openai', controller: providerShareGuestPeer('share', 'alice', 'phone'), isCurrent: () => true });
     expect(route?.receiptMetering).toBe(!delegated);
     expect(typeof captureGuestRequestUsage('metered-host', 'gpt')).toBe(delegated ? 'undefined' : 'function');
-    route?.release();
+    await route?.release();
   });
 
   it('enforces a changed member budget on the next request and exempts same-account callers', async () => {
@@ -204,8 +204,8 @@ describe('guest proxy binding for direct shares and same-account group relays', 
     taskProviders.set('task-spark', 'xd');
     expect(await spark!.allowsModel?.('opus')).toBe(false);
     expect(await xd!.allowsModel?.('haiku')).toBe(true);
-    spark!.release();
-    xd!.release();
+    await spark!.release();
+    await xd!.release();
   });
 
   it('lists future switch models while the delegated task executes only its currently granted model', async () => {
@@ -227,7 +227,7 @@ describe('guest proxy binding for direct shares and same-account group relays', 
     grantedModel = 'sonnet';
     expect(await binding?.allowsModel?.('opus')).toBe(false);
     expect(await binding?.allowsModel?.('sonnet')).toBe(true);
-    binding?.release();
+    await binding?.release();
   });
   // Unit: an async authorization response must not resurrect a replaced binding.
   it('rejects a failed grant query or one arriving after the task binding was released', async () => {
@@ -244,7 +244,7 @@ describe('guest proxy binding for direct shares and same-account group relays', 
     expect(await guestProviderModelAllowed('spark', 'opus', 'late')).toBe(false);
     unavailable = false;
     const request = guestProviderModelAllowed('spark', 'opus', 'late');
-    binding!.release();
+    await binding!.release();
     finish(true);
     expect(await request).toBe(false);
   });
@@ -282,7 +282,7 @@ describe('guest proxy binding for direct shares and same-account group relays', 
     active = false;
     expect(await allows('opus')).toBe(false);
     expect(await binder(input)).toBeNull();
-    binding!.release();
+    await binding!.release();
     expect(guestProviderRouteForToken(binding!.routeToken)).toBeNull();
   });
 });
@@ -343,7 +343,7 @@ async function setup(allowed: Set<string>, guest?: { sharedProviderId: string },
     ...(guest ? {
       bindGuestProviderRoute: async ({ hostSessionId, providerId }: { hostSessionId: string; providerId: string }) => {
         binds.push({ hostSessionId, providerId });
-        return { routeToken: 'route-token', modelIds: ['opus', 'sonnet'], release: () => { releases.count += 1; } };
+        return { routeToken: 'route-token', modelIds: ['opus', 'sonnet'], release: async () => { releases.count += 1; } };
       },
     } : {}),
     captureOwner: () => 'owner',

@@ -10,10 +10,10 @@ export async function runSessionExecutionAction(params: {
 }, deps: {
   coordinator: {
     ensureQueueRestored(id: string): Promise<void>;
-    setExecutionPaused(id: string, paused: boolean): void;
+    setExecutionPausedFenced(id: string, paused: boolean, beforeMutation?: () => void | Promise<void>): void | Promise<void>;
     isExecutionPaused(id: string): boolean;
     isQueuePaused(id: string): boolean;
-    resume(id: string): unknown;
+    resumeFenced(id: string): unknown | Promise<unknown>;
     retryLastError(id: string, expectedQueueHeadClientId?: string, expectedSwitchRevision?: number,
       guards?: { beforeMutation: () => Promise<void>; beforeDelivery: () => Promise<void> }): Promise<unknown>;
   };
@@ -44,7 +44,7 @@ export async function runSessionExecutionAction(params: {
   }
   if (action === 'pause' || action === 'resume') {
     const paused = action === 'pause';
-    coordinator.setExecutionPaused(id, paused);
+    await coordinator.setExecutionPausedFenced(id, paused, beforeMutation);
     for (const [requestId, entry] of deps.interactions?.pending ?? []) {
       if (entry.sessionId !== id) continue;
       if (paused) {
@@ -58,7 +58,7 @@ export async function runSessionExecutionAction(params: {
         deps.interactions!.resolve(requestId, decision);
       } else deps.interactions!.resumeTimeout(requestId);
     }
-    if (!paused) coordinator.resume(id);
+    if (!paused) await coordinator.resumeFenced(id);
   } else await coordinator.retryLastError(id, undefined, undefined, { beforeMutation, beforeDelivery });
   await deps.persist(id);
   await beforeMutation();

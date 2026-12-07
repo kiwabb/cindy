@@ -67,6 +67,32 @@ function trackingSqlite() {
 }
 
 describe('MakerMemoryManager · owner scope guard (#2341)', () => {
+  it('rechecks bot access after a store was resolved and before opening its files', async () => {
+    let allowed = false;
+    const scope = buildBotMemoryScopeKey('teammate');
+    const manager = new MakerMemoryManager({
+      basePath: rootA, sqliteFactory: trackingSqlite().factory, agents: {}, logger: noopLogger, initialEnabled: true,
+      withLegacyMemoryAccess: async (_scope, work) => {
+        if (!allowed) throw new Error('protected');
+        return work();
+      },
+    });
+    try {
+      await expect(manager.getStore(scope)).rejects.toThrow('protected');
+      expect(existsSync(path.join(rootA, 'maker-memory', memoryScopeDirName(scope)))).toBe(false);
+      allowed = true;
+      const store = await manager.getStore(scope);
+      await store.write({ type: 'user', name: 'tea', title: 'Tea', description: 'Tea', body: 'oolong' });
+      allowed = false;
+      await expect(store.read('user_tea.md')).rejects.toThrow('protected');
+      await expect(store.write({ type: 'user', name: 'coffee', title: 'Coffee', description: 'Coffee', body: 'espresso' }))
+        .rejects.toThrow('protected');
+      allowed = true;
+      expect((await store.read('user_tea.md')).body).toBe('oolong');
+      await expect(store.read('user_coffee.md')).rejects.toMatchObject({ code: 'not-found' });
+    } finally { manager.dispose(); }
+  });
+
   // PR #10294 / discussion_r4559490483: existing native-edit coverage bypassed store
   // mutations. Minimal real-SQLite unit: search A, mutate its index, restore identical bytes;
   // the same open store must find A again (as after Git restore), without stale search hits.

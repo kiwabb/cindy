@@ -656,7 +656,7 @@ describe('provider catalog realm reload', () => {
         controller: providerShareGuestPeer('share', 'member', 'device'), isCurrent: () => true,
         relayModelAccess: { models: ['healthy-model', 'unshared-model', 'disabled-model'], allows: async () => true } });
       try { expect(route?.modelIds).toEqual(['healthy-model']); }
-      finally { route?.release(); }
+      finally { await route?.release(); }
       h.poolModels = [model('recovered-default'), model('healthy-model')];
       expect(getDesktopSelectableCatalog().providers.find(p => p.id === 'openai')?.models.codex?.map(m => m.id))
         .toEqual(['recovered-default', 'healthy-model']);

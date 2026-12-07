@@ -1,4 +1,5 @@
 import { HostConnectionNotice } from '@/components/HostConnectionNotice';
+import { PersonalFollowUpLeaseNotice } from '@/components/PersonalFollowUpLeaseNotice';
 import { AppPreferenceControl } from './components/AppPreferenceControl';
 import { AppWindowSync } from './components/layout/AppWindowSync';
 import { readLocalWorkerCreationSelection } from './state/workerCreationPrefs';
@@ -496,6 +497,7 @@ export function App() {
               <EnvCheckProvider>
                 <AuthProvider>
                   <HostConnectionNotice />
+                  <PersonalFollowUpLeaseNotice />
                   <PluginReviewUpdatesProvider>
                   <AppShellCoverProvider>
                     <WorktreeProvider>

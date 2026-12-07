@@ -1,5 +1,8 @@
 import { describe, expect, it, vi } from 'vitest';
 import { companionSnapshot, createCompanionHomeRegistry, inactiveCompanionCopyIds, registerCompanionHomes } from '../homes.js';
+import { blockPersonalOutreachPublications, confirmPersonalOutreachOwnerWorkerTerminated,
+  drainPersonalOutreachPublications, installPersonalOutreachPublicationGate,
+  withPersonalOutreachPublication } from '../../scheduler-host/personalOutreachPublicationGate.js';
 import { fakeApi, rejection } from './fakes.js';
 
 const bot = (id: string, externalId: string, homeDeviceId: string | null) =>
@@ -17,12 +20,12 @@ describe('companion home registry', () => {
     expect(inactiveCompanionCopyIds({ ...view, enabled: false })).toEqual([]);
     expect(inactiveCompanionCopyIds({ ...view, selfDeviceId: null })).toEqual([]);
   });
-  it('treats disabled, unhomed and own companions as home here', () => {
+  it('treats disabled, unhomed and own companions as home here', async () => {
     const homes = createCompanionHomeRegistry();
     expect(homes.isHomeHere('a')).toBe(true);
     const listener = vi.fn();
     homes.onChange(listener);
-    homes.update(companionSnapshot({ enabled: true, selfDeviceId: 'me', humanActorId: 'human', actors: [
+    await homes.update(companionSnapshot({ enabled: true, selfDeviceId: 'me', humanActorId: 'human', actors: [
       bot('actor-a', 'a', 'me'), bot('actor-b', 'b', 'other'), bot('actor-c', 'c', null),
     ] }));
     expect(listener).toHaveBeenCalledOnce();
@@ -32,11 +35,123 @@ describe('companion home registry', () => {
     expect(homes.homeOf('unknown')).toBeUndefined();
     expect(homes.actorIdFor('c')).toBe('actor-c');
     // Same content does not notify again; disabling makes everything local again.
-    homes.update(homes.snapshot());
+    await homes.update(homes.snapshot());
     expect(listener).toHaveBeenCalledOnce();
-    homes.reset();
+    await homes.reset();
     expect(homes.isEnabled()).toBe(false);
     expect(homes.isHomeHere('b')).toBe(true);
+  });
+
+  it('blocks new publication until accepted work drains and the home update commits', async () => {
+    const homes = createCompanionHomeRegistry();
+    homes.bindOwner(() => 'home-test-owner', () => []);
+    const releaseGate = installPersonalOutreachPublicationGate('home-test-owner', 'owner');
+    const { promise, resolve: finish } = Promise.withResolvers<void>();
+    const pending = withPersonalOutreachPublication('home-test-owner', () => promise);
+    const listener = vi.fn();
+    homes.onChange(listener);
+    try {
+      const update = homes.update(companionSnapshot({ enabled: true, selfDeviceId: 'me', humanActorId: 'human', actors: [bot('a', 'a', 'other')] }));
+      await expect(withPersonalOutreachPublication('home-test-owner', async () => {})).rejects.toThrow('admission is closed');
+      expect(listener).not.toHaveBeenCalled();
+      finish();
+      await pending;
+      await update;
+      expect(listener).toHaveBeenCalledOnce();
+      expect(homes.isHomeHere('a')).toBe(false);
+    } finally {
+      finish();
+      await pending;
+      blockPersonalOutreachPublications();
+      confirmPersonalOutreachOwnerWorkerTerminated();
+      await drainPersonalOutreachPublications();
+      releaseGate();
+    }
+  });
+
+  it('does not publish a delayed old-owner home after the owner changes', async () => {
+    const homes = createCompanionHomeRegistry();
+    let owner = 'old-home-owner';
+    homes.bindOwner(() => owner, () => owner === 'new-home-owner' ? ['new-shadow'] : []);
+    const releaseGate = installPersonalOutreachPublicationGate(owner, 'owner');
+    const { promise, resolve: finish } = Promise.withResolvers<void>();
+    const pending = withPersonalOutreachPublication(owner, () => promise);
+    const listener = vi.fn();
+    homes.onChange(listener);
+    try {
+      const update = homes.update(companionSnapshot({ enabled: true, selfDeviceId: 'me', humanActorId: 'old', actors: [bot('a', 'a', 'me')] }));
+      owner = 'new-home-owner';
+      finish();
+      await pending;
+      await update;
+      expect(listener).not.toHaveBeenCalled();
+      expect(homes.isShadowed('new-shadow')).toBe(true);
+      await homes.settled();
+      expect(homes.snapshot()).toMatchObject({ enabled: false, demotedBotIds: ['new-shadow'] });
+    } finally {
+      finish();
+      await pending;
+      blockPersonalOutreachPublications();
+      confirmPersonalOutreachOwnerWorkerTerminated();
+      await drainPersonalOutreachPublications();
+      releaseGate();
+    }
+  });
+
+  it('discards a drained update from a disposed same-owner service', async () => {
+    const homes = createCompanionHomeRegistry();
+    const owner = 'old-service-owner';
+    homes.bindOwner(() => owner, () => []);
+    const releaseGate = installPersonalOutreachPublicationGate(owner, 'owner');
+    const { promise, resolve: finish } = Promise.withResolvers<void>();
+    const pending = withPersonalOutreachPublication(owner, () => promise);
+    const listener = vi.fn();
+    homes.onChange(listener);
+    let current = true;
+    try {
+      const update = homes.update(companionSnapshot({ enabled: true, selfDeviceId: 'me', humanActorId: 'old', actors: [bot('a', 'a', 'me')] }), owner, () => current);
+      current = false;
+      finish();
+      await pending;
+      await update;
+      expect(listener).not.toHaveBeenCalled();
+      expect(homes.isEnabled()).toBe(false);
+    } finally {
+      finish();
+      await pending;
+      blockPersonalOutreachPublications();
+      confirmPersonalOutreachOwnerWorkerTerminated();
+      await drainPersonalOutreachPublications();
+      releaseGate();
+    }
+  });
+
+  it('keeps a demotion blocked after an unknown outcome until worker termination', async () => {
+    const homes = createCompanionHomeRegistry();
+    const owner = 'unknown-home-owner';
+    homes.bindOwner(() => owner, () => []);
+    const releaseGate = installPersonalOutreachPublicationGate(owner, 'owner');
+    const { promise, reject } = Promise.withResolvers<void>();
+    const pending = withPersonalOutreachPublication(owner, () => promise);
+    const demoted = companionSnapshot({ enabled: true, selfDeviceId: 'me', humanActorId: 'human', actors: [bot('a', 'a', 'other')] });
+    try {
+      const update = homes.update(demoted);
+      reject(Object.assign(new Error('unknown'), { code: 'DB_TRANSPORT_OUTCOME_UNKNOWN' }));
+      await expect(pending).rejects.toThrow('unknown');
+      await expect(update).rejects.toThrow();
+      expect(homes.isEnabled()).toBe(false);
+      await expect(withPersonalOutreachPublication(owner, async () => {})).rejects.toThrow('admission is closed');
+      blockPersonalOutreachPublications();
+      confirmPersonalOutreachOwnerWorkerTerminated();
+      await drainPersonalOutreachPublications();
+      await homes.update(demoted);
+      expect(homes.isHomeHere('a')).toBe(false);
+    } finally {
+      blockPersonalOutreachPublications();
+      confirmPersonalOutreachOwnerWorkerTerminated();
+      await drainPersonalOutreachPublications();
+      releaseGate();
+    }
   });
 });
 
@@ -78,32 +193,33 @@ describe('retired actors', () => {
 });
 
 describe('owner scoping', () => {
-  it('drops the previous owner\'s homes and loads the new owner\'s persisted shadows on first read', () => {
+  it('drops the previous owner\'s homes and loads the new owner\'s persisted shadows on first read', async () => {
     const homes = createCompanionHomeRegistry();
     let owner = 'a';
     const persisted: Record<string, string[]> = { a: [], b: ['mia'] };
     homes.bindOwner(() => owner, () => persisted[owner]!);
-    homes.update(companionSnapshot({ enabled: true, selfDeviceId: 'me', humanActorId: 'human', actors: [bot('actor-a', 'mia', 'me')] }));
+    await homes.update(companionSnapshot({ enabled: true, selfDeviceId: 'me', humanActorId: 'human', actors: [bot('actor-a', 'mia', 'me')] }));
     expect(homes.isShadowed('mia')).toBe(false);
     expect(homes.snapshot().actors).toHaveLength(1);
     owner = 'b';
     expect(homes.isShadowed('mia')).toBe(true);
+    await homes.settled();
     expect(homes.snapshot()).toMatchObject({ enabled: false, actors: [], demotedBotIds: ['mia'] });
   });
 });
 
 describe('persisted shadows', () => {
-  it('keep a demoted copy shadowed while the server is unknown or the feature is off', () => {
+  it('keep a demoted copy shadowed while the server is unknown or the feature is off', async () => {
     const homes = createCompanionHomeRegistry();
     const listener = vi.fn();
     homes.onChange(listener);
-    homes.setPersistedShadows(['mia']);
+    await homes.setPersistedShadows(['mia']);
     expect(homes.isShadowed('mia')).toBe(true);
     expect(homes.snapshot()).toMatchObject({ enabled: false, demotedBotIds: ['mia'] });
     expect(listener).toHaveBeenCalledOnce();
-    homes.update(companionSnapshot({ enabled: false, selfDeviceId: null, humanActorId: null, actors: [] }));
+    await homes.update(companionSnapshot({ enabled: false, selfDeviceId: null, humanActorId: null, actors: [] }));
     expect(homes.isShadowed('mia')).toBe(true);
-    homes.reset();
+    await homes.reset();
     expect(homes.isShadowed('mia')).toBe(false);
   });
 });

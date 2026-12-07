@@ -670,7 +670,7 @@ describe.skipIf(!available || process.platform === 'win32')('shared account hand
       isAgentAvailable: kind => kind === 'claude-code', startHosted: input => nativeAgent.startSession(hostedStartOptions(input)),
       isControllerAuthorized: controller => controller === guest, controllerTrust: () => 'guest',
       providerAccess: { resolve: async () => published, isAllowed: (provider, _controller, model) => provider === published && subscriptionRouteAllowsModel(provider, model, { remote: true }) },
-      bindGuestProviderRoute: async () => ({ routeToken: 'fixture-guest-route', modelIds: [MODEL], release() {} }),
+      bindGuestProviderRoute: async () => ({ routeToken: 'fixture-guest-route', modelIds: [MODEL], async release() {} }),
       captureOwner: activeOwnerScopeKey, isOwnerCurrent: owner => owner === activeOwnerScopeKey(),
       canSwitchLocalAccount: input => canSwitchHostedSubscriptionAccount(input.providerId, input.hostSessionId, input.model),
       groupRelay: createProviderGroupGuestRelay({ readGroup: () => null, scope: () => ({ router, externalLoad, isCurrent: () => true }),

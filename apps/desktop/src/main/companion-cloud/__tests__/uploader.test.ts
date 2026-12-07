@@ -3,6 +3,7 @@ import { resolveCompanionSkillFiles } from '../skillFiles.js';
 import { canonicalJson, COMPANION_VALUE_MAX_BYTES, createCompanionUploader, valueHash as canonicalHash, type CompanionPreferenceValue } from '../uploader.js';
 import { createCompanionStore, readCompanionRows, readCompanionValue, STORE_INLINE_MAX_BYTES } from '../store.js';
 import { fakeApi, memoryState, rejection } from './fakes.js';
+vi.mock('../memoryCloudGate.js', () => ({ withMemoryCloudGate: <T>(_botId: string, work: () => Promise<T>) => work() }));
 
 const profile = (soul: string): CompanionPreferenceValue =>
   ({ key: 'companion.profile.v1', value: { name: 'Mia', description: '', soul, systemPrompt: '', user: '' } });

@@ -39,7 +39,7 @@ export type SessionQueueMoveResult =
 export interface SessionQueueControlDeps {
   getSnapshot(sessionId: string): Promise<SessionQueueControlSnapshot>;
   replaceQueuedMessage(sessionId: string, clientId: string, next: AgentInputQueuedMessage, expected?: AgentInputQueuedMessage): boolean;
-  removeQueuedMessage(sessionId: string, clientId: string, expected?: AgentInputQueuedMessage): boolean;
+  removeQueuedMessage(sessionId: string, clientId: string, expected?: AgentInputQueuedMessage): boolean | Promise<boolean>;
   steerQueuedMessage(sessionId: string, clientId: string): Promise<QueuedSteerOutcome>;
   /**
    * Moves among waiting rows; returns the final waiting-row index, null when it is gone,
@@ -137,7 +137,7 @@ export function createSessionQueueControlService(deps: SessionQueueControlDeps) 
       const resolved = await resolve(params);
       if (!resolved.ok) return resolved;
       await params.beforeMutation?.();
-      if (!deps.removeQueuedMessage(params.sessionId, params.queuedMessageId, resolved.item)) {
+      if (!(await deps.removeQueuedMessage(params.sessionId, params.queuedMessageId, resolved.item))) {
         return classifyLostRace(params.sessionId, params.queuedMessageId);
       }
       return { ok: true, queuedMessageId: params.queuedMessageId };

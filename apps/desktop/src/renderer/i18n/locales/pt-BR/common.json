@@ -18340,6 +18340,11 @@
       "invalid": "Insira uma data e hora válidas",
       "expired": "Expirado"
     },
+    "personalFollowUpNotice": {
+      "title": "Acompanhamentos pessoais",
+      "busy": "Outra versão pessoal mantém os acompanhamentos ou eles estão sendo transferidos com segurança. As tarefas comuns continuam disponíveis.",
+      "unavailable": "Não foi possível acessar os acompanhamentos pessoais. As tarefas comuns continuam disponíveis."
+    },
     "webhook": {
       "title": "Gatilho de webhook",
       "url": "Endereço de recebimento",

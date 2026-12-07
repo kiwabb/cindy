@@ -7,6 +7,9 @@ import { app } from 'electron';
 import { and, desc, eq, gte, inArray, isNull, lt, lte, ne, or, sql } from 'drizzle-orm';
 import type { DeviceLinkDeviceView } from '../../shared/deviceLinkIpc.js';
 import { activeOwnerScopeKey, ownerScopedUserDataPath } from '../appSessionState.js';
+import { isPersonalSharedSchema155 } from '../cindy-make/personalSharedSchema.js';
+import { executePersonalLegacyBotMemory } from '../companion-state/personalLegacyMemoryStore.desktop.js';
+import { requestBotRuntimeEpochRefresh } from '../maker-ipc/botRuntimeEpochRefreshSignal.js';
 import { atomicWriteFileSync, readAtomicFileSync } from '../utils/atomicWriteFile.js';
 import { getDbClient } from '../localDb/client/current.js';
 import { flushAssistantSamplingMetadata, getAssistantSamplingRuntimeId } from '../messagePersistBroadcaster.desktop.js';
@@ -142,11 +145,18 @@ export async function readCompanionValues(botId: string, selfDeviceId: string | 
 async function readMemoriesAndSkills(values: CompanionPreferenceValue[], userDataDir: string, botId: string, projectMode: boolean): Promise<void> {
   // A V2 teammate's memories are its project's (the same keys, so older computers still read them).
   // A read error aborts this cycle, so the uploader never tombstones memories it failed to read.
-  const paused = (await protectedMemoryWorker.markerStatus(botId)).marked;
-  if (paused) values.push({ key: COMPANION_MEMORY_PREFIX, value: null, unread: true });
-  else for (const { filename, content } of await readTeammateMemories(await teammateMemoryDirs(userDataDir, botId, projectMode))) {
-    values.push({ key: `${COMPANION_MEMORY_PREFIX}${filename}`, value: { filename, content } });
-  }
+  await withMemoryCloudGate(botId, async () => {
+    const isolated = isPersonalSharedSchema155();
+    const paused = (await protectedMemoryWorker.markerStatus(botId)).marked;
+    if (paused) values.push({ key: COMPANION_MEMORY_PREFIX, value: null, unread: true });
+    else {
+      const memories = isolated
+        ? await executePersonalLegacyBotMemory<Array<{ filename: string; content: string }>>(botId, { op: 'cloudSnapshot' })
+        : await readTeammateMemories(await teammateMemoryDirs(userDataDir, botId, projectMode));
+      for (const { filename, content } of memories)
+        values.push({ key: `${COMPANION_MEMORY_PREFIX}${filename}`, value: { filename, content } });
+    }
+  });
   // Strict too: a skill that cannot be read must not look deleted (the uploader would tombstone it).
   for (const skill of await listBotSkillSourcesForBot(botId)) {
     values.push({ key: `${COMPANION_SKILL_PREFIX}${skill.slug}`, value: {
@@ -298,35 +308,63 @@ function createMaterializer(input: {
       await fs.writeFile(path.join(target, 'profile.json'), JSON.stringify({ botId, profile: value }), { flag: 'wx', mode: 0o600 });
       fence.assertCurrent();
     },
-    backupHome: async (botId, fence) => {
+    backupHome: async (botId, fence) => withMemoryCloudGate(botId, async () => {
       const source = botProfileDir(ownerScopedUserDataPath(), botId);
-      const target = ownerScopedUserDataPath('companion-cloud-backups', `${path.basename(source)}-${new Date().toISOString().replace(/[:.]/g, '-')}`);
+      const isolated = isPersonalSharedSchema155();
+      const backupId = isolated ? randomUUID() : null;
+      const target = ownerScopedUserDataPath('companion-cloud-backups', backupId
+        ? `memory-${botId}-${backupId}` : `${path.basename(source)}-${new Date().toISOString().replace(/[:.]/g, '-')}`);
       fence.assertCurrent();
       // Only a missing folder means "nothing to back up"; any other error stops the take-over.
       try { await fs.access(source); } catch (error) {
         if ((error as NodeJS.ErrnoException).code === 'ENOENT') return null;
         throw error;
       }
-      // Identity, prompt, user file, memories and skills; the work folder stays where it is.
-      await fs.cp(source, target, { recursive: true, filter: from => path.relative(source, from).split(path.sep)[0] !== 'workspace' });
-      // A V2 teammate's memories, skills and rules live in its project: they are replaced too.
-      await backupTeammateProject(ownerScopedUserDataPath(), botId, target);
+      // Private authority stays in its protected location; it is not a cloud backup asset.
+      await fs.cp(source, target, { recursive: true, filter: from => {
+        const top = path.relative(source, from).split(path.sep)[0];
+        return top !== 'workspace' && top !== 'private-memory' && (!isolated || top !== 'memories');
+      } });
+      await backupTeammateProject(ownerScopedUserDataPath(), botId, target, isolated);
+      fence.assertCurrent();
+      if (backupId) {
+        try {
+          if (await executePersonalLegacyBotMemory<string | null>(botId, { op: 'cloudBackup', backupId }) !== backupId)
+            throw new Error('COMPANION_BACKUP_SOURCE_CHANGED');
+        } catch (error) {
+          if (!error || typeof error !== 'object' || !('code' in error) || error.code !== 'COMPANION_PROTECTED_LEGACY_PATH_BLOCKED') throw error;
+        }
+      }
       fence.assertCurrent();
       return target;
-    },
+    }),
     isMemorySyncPaused: async botId => (await protectedMemoryWorker.markerStatus(botId)).marked,
     readMemory: (botId, filename) => withMemoryCloudGate(botId, async () => {
+      const isolated = isPersonalSharedSchema155();
       if ((await protectedMemoryWorker.markerStatus(botId)).marked) throw Error('COMPANION_PRIVATE_MEMORY_LOCAL_ONLY');
       if (path.basename(filename) !== filename) return null;
+      if (isolated) return executePersonalLegacyBotMemory<string | null>(botId, { op: 'cloudRead', filename });
       return readTeammateMemory(await teammateStoreMemoryDirs(ownerScopedUserDataPath(), botId), filename);
     }),
     restoreMemory: (botId, filename, raw) => withMemoryCloudGate(botId, async () => {
+      const isolated = isPersonalSharedSchema155();
       if ((await protectedMemoryWorker.markerStatus(botId)).marked) throw Error('COMPANION_PRIVATE_MEMORY_LOCAL_ONLY');
-      await getBotMemoryService().restoreRaw(botId, filename, raw);
+      if (isolated) {
+        await executePersonalLegacyBotMemory(botId, { op: 'cloudRestore', filename, raw });
+        const [row] = await getDbClient().drizzle.select({ sessionId: botProfiles.canonicalSessionId })
+          .from(botProfiles).where(eq(botProfiles.id, botId)).limit(1);
+        if (row?.sessionId) await requestBotRuntimeEpochRefresh(row.sessionId, 'resource');
+      } else await getBotMemoryService().restoreRaw(botId, filename, raw);
     }),
     removeMemory: (botId, filename) => withMemoryCloudGate(botId, async () => {
+      const isolated = isPersonalSharedSchema155();
       if ((await protectedMemoryWorker.markerStatus(botId)).marked) throw Error('COMPANION_PRIVATE_MEMORY_LOCAL_ONLY');
-      await getBotMemoryService().removeRaw(botId, filename);
+      if (isolated) {
+        await executePersonalLegacyBotMemory(botId, { op: 'cloudRemove', filename });
+        const [row] = await getDbClient().drizzle.select({ sessionId: botProfiles.canonicalSessionId })
+          .from(botProfiles).where(eq(botProfiles.id, botId)).limit(1);
+        if (row?.sessionId) await requestBotRuntimeEpochRefresh(row.sessionId, 'resource');
+      } else await getBotMemoryService().removeRaw(botId, filename);
     }),
     readSkill: readSkillContent,
     saveSkill: async (botId, slug, content, enabled) => { await saveBotSkillSourceForBot(botId, slug, content, { enabled }); },

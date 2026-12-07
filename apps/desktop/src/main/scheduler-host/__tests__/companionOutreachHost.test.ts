@@ -14,12 +14,14 @@ import { botProfiles, botProfileVersions, botSessionLinks, messages, sessions } 
 import {
   companionAutonomousSettings, startCompanionAutonomous, createCompanionFollowUp, readCompanionOutreachNote, withCompanionFollowUps,
 } from '../companionOutreachHost.js';
+import { currentPersonalFollowUpBinding, withPersonalFollowUpBinding } from '../personalFollowUpBinding.js';
 
 const h = vi.hoisted(() => ({
   db: {} as unknown, ownerDir: '', generate: vi.fn(), publish: vi.fn(), plan: vi.fn(),
 }));
 vi.mock('../../appSessionState.js', () => ({
   getActiveAppSession: () => ({ mode: 'local' }), ownerScopedUserDataPath: () => h.ownerDir,
+  activeOwnerScopeKey: () => 'local:fixture:1',
 }));
 vi.mock('../../device-link/broadcast-tap.js', () => ({
   captureDataOwnerBroadcastScope: () => ({}),
@@ -53,11 +55,22 @@ vi.mock('../../maker-ipc/register.js', () => ({
   withSendToSessionLock: async (_sessionId: string, run: () => Promise<unknown>) => run(),
 }));
 
-afterEach(() => {
+afterEach(async () => {
   vi.useRealTimers();
   vi.clearAllMocks();
   h.plan.mockReset();
-  companionHomes.reset();
+  await companionHomes.reset();
+});
+
+it('expires a creation binding in detached asynchronous work', async () => {
+  const { promise: gate, resolve: release } = Promise.withResolvers<void>();
+  let detached!: Promise<unknown>;
+  await withPersonalFollowUpBinding({ botId: 'bot', ownerScope: 'owner', workingDir: '/fixture' }, async () => {
+    detached = gate.then(() => currentPersonalFollowUpBinding());
+    expect(currentPersonalFollowUpBinding()?.botId).toBe('bot');
+  });
+  release();
+  expect(await detached).toBeUndefined();
 });
 
 it.skipIf(process.platform !== 'darwin' && process.platform !== 'win32')('uses the current canonical route and stores only one assistant row across repeated host dispatch', async () => {
@@ -91,26 +104,32 @@ it.skipIf(process.platform !== 'darwin' && process.platform !== 'win32')('uses t
     }).run();
 
     const dueAt = start + 60_000;
-    const create = async (input: CreateScheduleInput, at: number): Promise<Schedule> => ({
-      ...input,
-      expireAt: input.expireAt ?? undefined,
-      preRunHook: undefined,
-      preRunPlugin: undefined,
-      webhookTrigger: undefined,
-      scriptConfig: undefined,
-      manual: false, workspaceKind: 'project', status: 'active',
-      id: 'follow-up-fixture', companionFollowUpAt: at, createdAt, updatedAt: createdAt,
-    });
+    const create = async (input: CreateScheduleInput, at: number): Promise<Schedule> => {
+      expect(currentPersonalFollowUpBinding()).toMatchObject({
+        botId, ownerScope: 'local:fixture:1', workingDir: join(h.ownerDir, 'bots', botId, 'workspace'),
+      });
+      return {
+        ...input,
+        expireAt: input.expireAt ?? undefined,
+        preRunHook: undefined,
+        preRunPlugin: undefined,
+        webhookTrigger: undefined,
+        scriptConfig: undefined,
+        manual: false, workspaceKind: 'project', status: 'active',
+        id: 'follow-up-fixture', companionFollowUpAt: at, createdAt, updatedAt: createdAt,
+      };
+    };
     const schedule = await createCompanionFollowUp(create, botId, 'Check in about reading', dueAt);
+    expect(currentPersonalFollowUpBinding()).toBeUndefined();
     const fallbackRunner = { fire: vi.fn() };
     const runner = withCompanionFollowUps(fallbackRunner, async () => schedule);
     const ctx = { runId: 'run-fixture', firedAt: dueAt, signal: new AbortController().signal };
     vi.setSystemTime(dueAt);
 
-    companionHomes.update({ ...EMPTY_COMPANION_CLOUD_SNAPSHOT, demotedBotIds: [botId] });
+    await companionHomes.update({ ...EMPTY_COMPANION_CLOUD_SNAPSHOT, demotedBotIds: [botId] });
     expect(await runner.fire(schedule, ctx)).toMatchObject({ skipped: true });
     expect(h.generate).not.toHaveBeenCalled();
-    companionHomes.reset();
+    await companionHomes.reset();
 
     h.generate.mockImplementation(async (prompt, request) => {
       const route = { agentKind: 'codex', providerId: 'fixture-provider', model: 'fixture-model' };
@@ -175,11 +194,11 @@ it.skipIf(process.platform !== 'darwin' && process.platform !== 'win32')('uses t
 
       await companionAutonomousSettings(botId, { greeting: true });
       vi.setSystemTime(evening + 5 * fiveMinutes);
-      companionHomes.update({ ...EMPTY_COMPANION_CLOUD_SNAPSHOT, enabled: true });
+      await companionHomes.update({ ...EMPTY_COMPANION_CLOUD_SNAPSHOT, enabled: true });
       await engine.tick();
       expect(await companionAutonomousSettings(botId)).toMatchObject({ canEdit: false });
       expect(h.publish).toHaveBeenCalledTimes(3);
-      companionHomes.reset();
+      await companionHomes.reset();
 
       h.plan.mockResolvedValue({
         date: '2026-11-23', timezone: 'Asia/Shanghai', start: '19:00', end: '20:00', activity: '整理还没画完的插画草图',

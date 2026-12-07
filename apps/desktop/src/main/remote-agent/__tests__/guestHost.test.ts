@@ -73,7 +73,7 @@ function makeHost(
 ) {
   const bindGuestProviderRoute = options.bindGuestProviderRoute === false
     ? undefined
-    : options.bindGuestProviderRoute ?? (async () => ({ routeToken: 'route-token', modelIds: ['claude-opus'], release: () => {} }));
+    : options.bindGuestProviderRoute ?? (async () => ({ routeToken: 'route-token', modelIds: ['claude-opus'], release: async () => {} }));
   return createRemoteAgentHost({
     forkHosted: options.forkHosted,
     directGuestExecution: options.directGuestExecution,
@@ -876,7 +876,7 @@ describe('guest provider access and usage', () => {
   });
 
   it.each(['claude-code', 'codex', 'pi'] as const)('binds a %s guest to the shared provider before start and releases it at the end', async (kind) => {
-    const release = vi.fn();
+    const release = vi.fn(async () => {});
     const bind = vi.fn(async () => ({ routeToken: 'route-token', modelIds: ['claude-opus'], release }));
     const started: Started[] = [];
     const host = makeHost(started, { bindGuestProviderRoute: bind });
@@ -910,7 +910,7 @@ describe('guest provider access and usage', () => {
       const index = currents.push(isCurrent);
       if (index === 1) await gate;
       if (!isCurrent()) return null;
-      return { routeToken: `route-${index}`, modelIds: ['claude-opus'], release: () => { releases.push(`route-${index}`); } };
+      return { routeToken: `route-${index}`, modelIds: ['claude-opus'], release: async () => { releases.push(`route-${index}`); } };
     };
     const started: Started[] = [];
     const host = makeHost(started, { bindGuestProviderRoute: bind });

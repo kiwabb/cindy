@@ -1120,7 +1120,7 @@ export class GoalController {
         // detach listener / 换 cancelled owner 必须早于 abort。否则 abort 的终态事件可能
         // 被旧 Goal listener 消费，并与下面的 clear 持久化并发重建状态。生产依赖走
         // input coordinator 的 Stop 边界，同时收口 vendor、输入锁和迟到事件。
-        this.deps.stopActiveGoalTurn(sessionId);
+        await this.deps.stopActiveGoalTurn(sessionId);
       } catch (error) {
         // 删除持久目标比中断回调更重要：即便停止协调器异常，也不能把 active 行留到
         // 下次启动继续诈尸。异常留日志，存储 clear 仍继续执行。

@@ -76,7 +76,7 @@ export interface SchedulerQueueBridge {
   enqueuePrompt(req: SchedulerQueuedPromptRequest): Promise<SchedulerEnqueueResult>;
   /** Manual Continue uses its existing input id but shares failure/recovery ownership. */
   trackPrompt(clientId: string, req: SchedulerQueuedPromptRequest): SchedulerQueuedPromptRequest['onAccepted'];
-  removeQueuedPrompt(sessionId: string, clientId: string): void;
+  removeQueuedPrompt(sessionId: string, clientId: string): Promise<void>;
   /** 排队项(含派发中 / 可重试 recovery)是否仍被 coordinator 跟踪 —— runner 派发等待的存活探测。 */
   isPromptTracked(sessionId: string, clientId: string): boolean;
   recoverySourceClientId(sessionId: string, item: AgentInputQueuedMessage): string | undefined;
@@ -85,7 +85,7 @@ export interface SchedulerQueueBridge {
 }
 
 interface SchedulerQueueBridgeDeps<Meta> {
-  coordinator: Pick<AgentInputCoordinator, 'ensureQueueRestored' | 'isQueueRestored' | 'isQueuePaused' | 'hasPendingQueuedWork' | 'hasQueuedItemWhere' | 'remove'>;
+  coordinator: Pick<AgentInputCoordinator, 'ensureQueueRestored' | 'isQueueRestored' | 'isQueuePaused' | 'hasPendingQueuedWork' | 'hasQueuedItemWhere' | 'removeFenced'>;
   isSessionBusy(sessionId: string): boolean;
   getSessionMeta(sessionId: string): Promise<Meta | null>;
   getSessionRowSnapshot(sessionId: string): Promise<SessionRowSnapshot | null>;
@@ -236,10 +236,10 @@ export function createSchedulerQueueBridge<Meta>(deps: SchedulerQueueBridgeDeps<
       }
       return { clientId };
     },
-    removeQueuedPrompt: (sessionId, clientId) => {
+    removeQueuedPrompt: async (sessionId, clientId) => {
       // remove 只作用于 pending 行;已进入派发(activeTurn)的项 no-op —— 调用方
       // (runner abort 路径)对此已有兜底(转 session.abort)。
-      inputCoordinator.remove(sessionId, clientId);
+      await inputCoordinator.removeFenced(sessionId, clientId);
     },
     isPromptTracked: (sessionId, clientId) =>
       inputCoordinator.hasQueuedItemWhere(sessionId, item => item.clientId === clientId

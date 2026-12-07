@@ -88,7 +88,7 @@ describe('reapproved member cleanup admission', () => {
       }, forkHosted,
       isControllerAuthorized: () => usage.memberGenerationReady(identity, joinedAt), controllerTrust: () => 'guest',
       providerAccess: { resolve: async () => 'shared', isAllowed: () => true },
-      bindGuestProviderRoute: async () => ({ routeToken: 'route-token', modelIds: ['claude-opus'], release() {} }),
+      bindGuestProviderRoute: async () => ({ routeToken: 'route-token', modelIds: ['claude-opus'], async release() {} }),
       purgeHostedTranscripts: async () => undefined,
       captureOwner: () => 'owner', isOwnerCurrent: () => true, runsRoot: path.join(root, 'remote-agent'),
     });

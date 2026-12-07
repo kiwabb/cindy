@@ -4,6 +4,8 @@ import { runCompanionVoiceTransaction, reconcileCompanionVoiceMutation, invalida
 import { COMPANION_MEDIA_CLIENT_PREFIX } from '../../../../shared/companionMediaReceipt.js';
 import { applyCompanionPhotoRef } from './companionMediaRef.js';
 import type { CompanionPhotoPublication } from '../../client/tx/types.js';
+import { readUserActivitySnapshot, assertUserActivitySnapshot } from './userActivitySnapshot.js';
+import type { UserActivitySnapshot } from '../../client/tx/types.js';
 import { PROJECT_ARCHIVE_GUARD_SQL, type ProjectArchiveGuard } from '../../projectArchiveGuard.js';
 import { deleteDeletedSessionViewStates, saveMcpAppViewState } from './mcpAppViewState.js';
 import { fastModeFromStorage, fastModeToStorage } from '@cindy/maker-shared';
@@ -152,6 +154,8 @@ function dispatchTransaction(db: Database.Database, args: unknown): unknown {
       return runCompanionVoiceTransaction(db, txArgs as CompanionVoiceArgs, value => createHash('sha256').update(value).digest('hex'));
     case 'message.insert':
       return messageInsert(db, txArgs);
+    case 'message.userActivitySnapshot':
+      return readUserActivitySnapshot(db, expectString(asRecord(txArgs, 'message.userActivitySnapshot args').sessionId, 'sessionId'));
     case 'message.updateContent':
       return messageUpdateContent(db, txArgs);
     case 'message.leaseMutate':
@@ -1633,7 +1637,12 @@ function messageInsert(db: Database.Database, args: unknown): { changes: number 
   const agentKind = nullableString(payload.agentKind);
   const createdAt = expectNumber(payload.createdAt, 'createdAt');
   const sceneWindow = payload.sceneWindow as ScenePublicationWindow | undefined;
-  const sceneWindowJson = sceneWindow === undefined ? null : JSON.stringify(sceneWindow);
+  // Bind the deadline to the existing connection-local staged receipt.
+  const sceneWindowJson = payload.userActivitySnapshot !== undefined
+    ? JSON.stringify({ sceneWindow: sceneWindow ?? null, publicationDeadline: payload.publicationDeadline ?? null, userActivitySnapshot: payload.userActivitySnapshot })
+    : payload.publicationDeadline === undefined
+      ? (sceneWindow === undefined ? null : JSON.stringify(sceneWindow))
+      : JSON.stringify({ sceneWindow: sceneWindow ?? null, publicationDeadline: payload.publicationDeadline });
   const guarded = payload.guarded === true;
   const expected =
     payload.expectedClearBoundaryMs === undefined || payload.expectedClearBoundaryMs === null
@@ -1667,14 +1676,30 @@ function messageInsert(db: Database.Database, args: unknown): { changes: number 
     if (sceneWindow !== undefined && payload.finalAdmission !== true) {
       throw new Error('Scene window requires final admission');
     }
+    if (payload.userActivitySnapshot !== undefined && payload.finalAdmission !== true) {
+      throw new Error('User activity snapshot requires final admission');
+    }
+    if (payload.publicationDeadline !== undefined &&
+        (payload.finalAdmission !== true || !Number.isSafeInteger(payload.publicationDeadline) ||
+         Number(payload.publicationDeadline) < 0)) {
+      throw new Error('Invalid publication deadline');
+    }
     if (payload.publication === 'seal') {
       if (payload.finalAdmission !== true) throw new Error('Final admission is required to seal');
       changes = db.prepare(
         'UPDATE temp.cindy_pending_message_publications SET sealed = 1 WHERE id = ? AND session_id = ? AND client_id = ? AND sealed = 0',
       ).run(id, sessionId, clientId).changes;
     } else if (payload.publication === 'publish') {
+      if (payload.publicationDeadline !== undefined &&
+          (payload.finalAdmission !== true || !Number.isSafeInteger(payload.publicationDeadline) ||
+           Date.now() >= Number(payload.publicationDeadline))) {
+        throw new Error('COMPANION_PUBLICATION_EXPIRED');
+      }
       if (sceneWindow !== undefined && !isScenePublicationWindowCurrent(sceneWindow, Date.now())) {
         throw new Error('COMPANION_MEDIA_SCENE_EXPIRED');
+      }
+      if (payload.userActivitySnapshot !== undefined) {
+        assertUserActivitySnapshot(db, sessionId, asRecord(payload.userActivitySnapshot, 'userActivitySnapshot') as unknown as UserActivitySnapshot);
       }
       changes = db.prepare(
         'INSERT INTO messages (id, client_id, session_id, role, content, tool_use_id, agent_meta, agent_kind, created_at) SELECT id, client_id, session_id, role, content, tool_use_id, agent_meta, agent_kind, created_at FROM temp.cindy_pending_message_publications WHERE id = ? AND session_id = ? AND client_id = ? AND sealed = ? AND role = ? AND content = ? AND tool_use_id IS ? AND agent_meta IS ? AND agent_kind IS ? AND created_at = ? AND scene_window IS ?',
@@ -1750,7 +1775,7 @@ function messageInsert(db: Database.Database, args: unknown): { changes: number 
     }
     return { changes };
   });
-  return payload.publication === 'publish' && sceneWindow !== undefined ? transaction.immediate() : transaction();
+  return payload.publication === 'publish' && (sceneWindow !== undefined || payload.userActivitySnapshot !== undefined) ? transaction.immediate() : transaction();
 }
 
 function messageUpdateContent(db: Database.Database, args: unknown): { changes: number } {

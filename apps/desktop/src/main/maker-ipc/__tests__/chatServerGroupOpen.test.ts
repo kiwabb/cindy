@@ -124,7 +124,7 @@ describe('Chat Server group open latency (simulated 100ms per request)', () => {
     local = { listGroups: vi.fn(async () => ({ ok: true, groups: [] })), settleLaneTurn: vi.fn(async () => false), dispose: vi.fn() };
     service = withChatServer(local as unknown as BotGroupChatService, { onChanged } as unknown as BotGroupChatServiceDeps);
   });
-  afterEach(() => { service.dispose(); vi.useRealTimers(); vi.unstubAllEnvs(); vi.clearAllMocks(); });
+  afterEach(async () => { await service.dispose(); vi.useRealTimers(); vi.unstubAllEnvs(); vi.clearAllMocks(); });
 
   // Unit: an open group's immutable kind was re-read in a full snapshot before
   // every topic post. Keep current server write authorization even with warm UI context.
@@ -168,7 +168,7 @@ describe('Chat Server group open latency (simulated 100ms per request)', () => {
     const store: ChatHistoryStore = { read: async key => structuredClone(disk.get(key)), write: async (key, state) => {
       if (state) disk.set(key, structuredClone(state)); else disk.delete(key);
     } };
-    service.dispose(); service = withChatServer(local as unknown as BotGroupChatService,
+    await service.dispose(); service = withChatServer(local as unknown as BotGroupChatService,
       { onChanged, chatHistoryStore: () => store } as unknown as BotGroupChatServiceDeps);
     const source = { ...message, id: '50000000-0000-4000-8000-000000000002', seq: '2', threadRootId: message.id,
       content: [{ type: 'text', text: 'Authorized topic reply' }] };
@@ -233,7 +233,7 @@ describe('Chat Server group open latency (simulated 100ms per request)', () => {
       : route.endsWith('/members') ? { body: [] }
       : revoked && route.includes('/execution-failures?') ? { status: 403, body: { error: { code: 'NOT_MEMBER' } } }
       : route.includes('/messages?') ? { body: route.includes('before=3') ? [old] : [latest] } : response(route));
-    service.dispose(); service = open();
+    await service.dispose(); service = open();
     const input = { groupId: rooms[0], rootId: message.id };
     const initial = await timed(() => service.chatServer!.thread(input));
     expect(initial.value).toMatchObject({ ok: true, root: { id: message.id }, replies: [{ id: latest.id }] });
@@ -241,7 +241,7 @@ describe('Chat Server group open latency (simulated 100ms per request)', () => {
     const warm = await timed(() => service.chatServer!.thread(input));
     expect(warm.routes.filter(route => /\/(snapshot|members|messages)(\?|\/|$)/.test(route))).toEqual([]);
     expect(warm.routes).toHaveLength(1); // Only execution failures; no changed read position in this scenario.
-    service.dispose(); service = open();
+    await service.dispose(); service = open();
     const restored = await timed(() => service.chatServer!.thread({ ...input, sourceMessageIds: [old.id] }));
     expect(restored.value).toMatchObject({ ok: true, historyRevision: expect.any(String),
       messageUpdates: [{ id: old.id, content: 'old reply edited' }] });
@@ -265,7 +265,7 @@ describe('Chat Server group open latency (simulated 100ms per request)', () => {
       : route.endsWith(`/messages/${missingRoot}`) ? { status: 404, body: { error: { code } } }
       : route.endsWith(`/messages/${message.id}`) ? { body: message }
       : route.includes('/messages?') ? { body: route.includes(missingRoot) ? [] : [reply] } : response(route));
-    service.dispose(); service = withChatServer(local as unknown as BotGroupChatService,
+    await service.dispose(); service = withChatServer(local as unknown as BotGroupChatService,
       { onChanged, chatHistoryStore: () => store } as unknown as BotGroupChatServiceDeps);
     const input = { groupId: rooms[0], rootId: message.id };
     const initial = await timed(() => service.chatServer!.thread(input));
@@ -296,7 +296,7 @@ describe('Chat Server group open latency (simulated 100ms per request)', () => {
     fixture.handle.mockImplementation(route => route.startsWith('/changes?')
       ? { body: { cursor: '57', changes: [], hasMore: false } }
       : route.endsWith(`/messages/${message.id}`) ? { body: message } : response(route));
-    service.dispose(); service = withChatServer(local as unknown as BotGroupChatService,
+    await service.dispose(); service = withChatServer(local as unknown as BotGroupChatService,
       { onChanged, chatHistoryStore: () => store } as unknown as BotGroupChatServiceDeps);
     const input = { groupId: rooms[0], rootId: message.id };
     const before = await timed(() => service.chatServer!.thread(input)); await connected();
@@ -319,7 +319,7 @@ describe('Chat Server group open latency (simulated 100ms per request)', () => {
     const store: ChatHistoryStore = { read: async room => structuredClone(disk.get(room)), write: async (room, state) => {
       if (state) disk.set(room, structuredClone(state)); else disk.delete(room);
     } };
-    service.dispose(); service = withChatServer(local as unknown as BotGroupChatService,
+    await service.dispose(); service = withChatServer(local as unknown as BotGroupChatService,
       { onChanged, chatHistoryStore: () => store } as unknown as BotGroupChatServiceDeps);
     await timed(() => service.getGroup(rooms[0])); await connected();
     fixture.timing = route => ({ serve: 100, deliver: route.endsWith('/executions') ? 500 : 100 });
@@ -343,7 +343,7 @@ describe('Chat Server group open latency (simulated 100ms per request)', () => {
     } };
     const open = () => withChatServer(local as unknown as BotGroupChatService,
       { onChanged, chatHistoryStore: () => store } as unknown as BotGroupChatServiceDeps);
-    service.dispose(); service = open();
+    await service.dispose(); service = open();
     const old = { ...message, id: '50000000-0000-4000-8000-000000000002', seq: '2', revision: 1 };
     fixture.page = Array.from({ length: 100 }, (_, index) => ({ ...message, seq: String(200 - index),
       id: `50000000-0000-4000-8000-${String(200 - index).padStart(12, '0')}` }));
@@ -367,7 +367,7 @@ describe('Chat Server group open latency (simulated 100ms per request)', () => {
     expect(sent()).toContainEqual({ type: 'ack', scope: `conversation:${rooms[0]}`, cursor: '58' });
     const refreshed = await timed(() => service.getGroup(rooms[0], { sourceMessageIds: [old.id] }));
     expect(refreshed.value.ok && refreshed.value.group.messageUpdates?.[0]?.content).toBe('edited remotely');
-    service.dispose(); service = open();
+    await service.dispose(); service = open();
     const restart = await timed(() => service.getGroup(rooms[0], { beforeSequence: 5 }));
     expect(restart.value.ok && restart.value.group.messages[0]?.content).toBe('edited remotely');
     expect(restart.routes.filter(route => route.includes('/snapshot') || route.includes('/messages?'))).toEqual([]);
@@ -381,7 +381,7 @@ describe('Chat Server group open latency (simulated 100ms per request)', () => {
     const store: ChatHistoryStore = { read: async room => structuredClone(disk.get(room)), write: async (room, state) => {
       if (state) disk.set(room, structuredClone(state)); else disk.delete(room);
     } };
-    service.dispose(); service = withChatServer(local as unknown as BotGroupChatService,
+    await service.dispose(); service = withChatServer(local as unknown as BotGroupChatService,
       { onChanged, chatHistoryStore: () => store } as unknown as BotGroupChatServiceDeps);
     const root = { ...message, id: '50000000-0000-4000-8000-000000000003', replyCount: 1 };
     const reply = { ...message, id: '50000000-0000-4000-8000-000000000004', seq: '2', threadRootId: root.id, deleted: true, content: [] };
@@ -405,7 +405,7 @@ describe('Chat Server group open latency (simulated 100ms per request)', () => {
     const store: ChatHistoryStore = { read: async room => structuredClone(disk.get(room)), write: async (room, state) => {
       if (state) disk.set(room, structuredClone(state)); else disk.delete(room);
     } };
-    service.dispose(); service = withChatServer(local as unknown as BotGroupChatService,
+    await service.dispose(); service = withChatServer(local as unknown as BotGroupChatService,
       { onChanged, chatHistoryStore: () => store } as unknown as BotGroupChatServiceDeps);
     const root = { ...message, authorId: '30000000-0000-4000-8000-000000000002', replyCount: 1 };
     const reply = { ...root, id: '50000000-0000-4000-8000-000000000002', seq: '2', threadRootId: root.id };
@@ -479,7 +479,7 @@ describe('Chat Server group open latency (simulated 100ms per request)', () => {
   });
 
   it('starts a claimed turn after context, scoped failures and the final lease check', async () => {
-    service.dispose();
+    await service.dispose();
     const botActor = '20000000-0000-4000-8000-000000000001';
     fixture.profiles = [{ id: 'local-bot', displayName: 'Bot', avatar: null, status: 'active' }];
     const execution = { id: '40000000-0000-4000-8000-000000000001', conversation_id: rooms[0], source_message_id: message.id, bot_id: botActor,
@@ -779,7 +779,7 @@ describe('Chat Server group open latency (simulated 100ms per request)', () => {
     });
 
     it('drops a pending notice of the previous account after a switch', async () => {
-      service.dispose();
+      await service.dispose();
       let epoch = 0;
       const ownerChanged = vi.fn();
       service = withChatServer(local as unknown as BotGroupChatService, {
@@ -882,7 +882,7 @@ describe('Chat Server realtime cursor against a server model', () => {
     show();
     await vi.advanceTimersByTimeAsync(500);
   });
-  afterEach(() => { service.dispose(); vi.useRealTimers(); vi.unstubAllEnvs(); vi.clearAllMocks(); });
+  afterEach(async () => { await service.dispose(); vi.useRealTimers(); vi.unstubAllEnvs(); vi.clearAllMocks(); });
 
   it('shows a change that a parallel read missed, even when its refresh fails during a disconnect', async () => {
     expect(shown).toEqual(['one', 'two', 'three']);
@@ -915,7 +915,7 @@ describe('Chat Server realtime cursor against a server model', () => {
   });
 
   it('follows a new room from the first snapshot answer and never rewinds to a late older one', async () => {
-    service.dispose();
+    await service.dispose();
     fixture.sockets = []; subscriptions.clear(); shown = [];
     service = withChatServer({ listGroups: vi.fn(async () => ({ ok: true, groups: [] })), settleLaneTurn: vi.fn(async () => false), dispose: vi.fn() } as unknown as BotGroupChatService,
       { onChanged: vi.fn(payload => { if (payload.groupId === roomId) show(); }) } as unknown as BotGroupChatServiceDeps);

@@ -37,6 +37,10 @@ function fixture() {
     activate: vi.fn(async () => {}),
     ensure: vi.fn(async () => {}),
     deactivate: vi.fn(),
+    withSelectionGate: async <T>(_botId: string, work: () => Promise<T>) => work(),
+    revokeLegacy: vi.fn(async () => {}),
+    revokeProtected: vi.fn(async () => {}),
+    generationFenced: vi.fn(() => false),
   };
   return {
     deps,
@@ -62,11 +66,12 @@ it('defaults off; enabling persists without a model/binding; restart uses the sa
   });
   await f.preview.ensure('session-fixture');
   expect(f.deps.activate).not.toHaveBeenCalled();
-  await f.preview.set('bot-fixture', true, 'none');
+  const enabled = await f.preview.set('bot-fixture', true, 'none');
   expect(f.deps.activate).not.toHaveBeenCalled();
   const reopened = createCompanionMemoryPreview(f.deps);
   await reopened.ensure('session-fixture');
   expect(f.deps.activate).toHaveBeenCalledOnce();
+  expect(f.deps.activate).toHaveBeenCalledWith(expect.objectContaining({ authorizationGeneration: enabled.revision }));
   await reopened.ensure('session-fixture');
   expect(f.deps.activate).toHaveBeenCalledOnce();
   expect(
@@ -81,6 +86,61 @@ it('serializes concurrent sends and rejects stale setting revisions', async () =
   await Promise.all([f.preview.ensure('session-fixture'), f.preview.ensure('session-fixture')]);
   expect(f.deps.activate).toHaveBeenCalledOnce();
   await expect(f.preview.set('bot-fixture', false, 'none')).rejects.toThrow('CHANGED');
+});
+
+it('keeps the enabled revision until durable revocation completes', async () => {
+  const f = fixture();
+  const enabled = await f.preview.set('bot-fixture', true, 'none');
+  const entered = Promise.withResolvers<void>();
+  const release = Promise.withResolvers<void>();
+  f.deps.revokeLegacy.mockImplementation(async () => { entered.resolve(); await release.promise; });
+  const disabling = f.preview.set('bot-fixture', false, enabled.revision);
+  await entered.promise;
+  expect(await f.preview.status('bot-fixture')).toMatchObject({ enabled: true, revision: enabled.revision });
+  release.resolve();
+  const disabled = await disabling;
+  expect(disabled.enabled).toBe(false);
+  expect(disabled.revision).not.toBe(enabled.revision);
+});
+
+it('persists the protected selection tombstone before revoking authority and disabling the preview', async () => {
+  const f = fixture();
+  f.deps.generationFenced.mockReturnValue(true);
+  const enabled = await f.preview.set('bot-fixture', true, 'none');
+  const entered = Promise.withResolvers<void>();
+  const release = Promise.withResolvers<void>();
+  f.deps.revokeProtected.mockImplementation(async () => { entered.resolve(); await release.promise; });
+  const disabling = f.preview.set('bot-fixture', false, enabled.revision);
+  await entered.promise;
+  expect(f.deps.revokeLegacy).toHaveBeenCalledWith('bot-fixture', expect.anything(), enabled.revision, 'selection');
+  expect(await f.preview.status('bot-fixture')).toMatchObject({ enabled: true, revision: enabled.revision });
+  release.resolve();
+  expect((await disabling).enabled).toBe(false);
+});
+
+it('revokes a changing chat route without disabling or changing the selected analysis route', async () => {
+  const f = fixture();
+  const enabled = await f.preview.set('bot-fixture', true, 'none');
+  const file = path.join(f.root, 'bots/bot-fixture/companion-memory-preview.json');
+  const selected = JSON.parse(fs.readFileSync(file, 'utf8')).selection;
+  await f.preview.revokeRoute({ ...selected, authorizationGeneration: enabled.revision });
+  expect(f.deps.revokeLegacy).toHaveBeenCalledWith('bot-fixture', selected, enabled.revision, 'route');
+  expect(await f.preview.status('bot-fixture')).toMatchObject({ enabled: true, revision: enabled.revision, model: selected.route.model });
+});
+
+it('revokes and rotates the persisted generation before binding a changed canonical session', async () => {
+  const f = fixture();
+  f.deps.generationFenced.mockReturnValue(true);
+  const enabled = await f.preview.set('bot-fixture', true, 'none');
+  await f.preview.ensure('session-fixture');
+  f.changeCanonicalSession('pi-session-fixture');
+  await f.preview.ensure('pi-session-fixture');
+  const changed = await f.preview.status('bot-fixture');
+  expect(changed.revision).not.toBe(enabled.revision);
+  expect(f.deps.revokeLegacy).toHaveBeenCalledWith('bot-fixture', expect.objectContaining({ sessionId: 'session-fixture' }), enabled.revision, 'selection');
+  expect(f.deps.activate).toHaveBeenLastCalledWith(expect.objectContaining({
+    sessionId: 'pi-session-fixture', authorizationGeneration: changed.revision,
+  }));
 });
 it('changed route never silently selects a replacement and can still be disabled', async () => {
   const f = fixture();

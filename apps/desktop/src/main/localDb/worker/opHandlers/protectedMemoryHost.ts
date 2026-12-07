@@ -17,6 +17,11 @@ export interface ProtectedMemoryOwner {
   ownerDatabasePath: string;
   canonicalSessionId: string;
   authorityId: string;
+  bindMarker?(db: Database.Database): { read(): {state:string; authority_id:string} | undefined; close(): void };
+  verifySchema?(db: Database.Database): void;
+  verifySelection?(): void;
+  verifyNightly?(db: Database.Database): void;
+  withLegacyCaptureFence?<T>(work: () => Promise<T>): Promise<T>;
   legacyDatabasePaths: readonly string[];
   legacyDirectories: readonly string[];
   assertCurrent(): void;
@@ -32,6 +37,7 @@ interface Opened {
   legacy: Database.Database;
   additionalLegacy: Array<{root:string;db:Database.Database}>;
   migration: ProtectedMemoryMigration;
+  markerBinding?: { read(): {state:string; authority_id:string} | undefined; close(): void };
   guard(): void;
   facade?: ProtectedMemoryFacade<NightlyMemoryTicket>;
   facadeGeneration?: string;
@@ -98,6 +104,8 @@ export function createProtectedMemoryHost(deps: ProtectedMemoryHostDeps) {
       const additionalLegacy: Array<{root:string;db:Database.Database}> = [];
       let migration:ProtectedMemoryMigration | undefined;
       let authorityDb: Database.Database | undefined;
+      let authorityStat: {dev:number;ino:number} | undefined;
+      let markerBinding: Opened['markerBinding'];
       const guard = () => {
         owner.assertCurrent();
         const current = lstatSync(owner.ownerDatabasePath);
@@ -105,15 +113,22 @@ export function createProtectedMemoryHost(deps: ProtectedMemoryHostDeps) {
             current.ino !== ownerStat.ino || realpathSync(owner.ownerDatabasePath) !== owner.ownerDatabasePath)
           throw new Error('COMPANION_OWNER_DATABASE_CHANGED');
         if (!authorityDb) return;
+        const currentAuthority = lstatSync(location.database);
+        if (!authorityStat || !currentAuthority.isFile() || currentAuthority.isSymbolicLink() || currentAuthority.nlink !== 1 ||
+            currentAuthority.dev !== authorityStat.dev || currentAuthority.ino !== authorityStat.ino ||
+            realpathSync(location.database) !== location.database) throw new Error('COMPANION_AUTHORITY_CHANGED');
+        owner.verifySchema?.(authorityDb);
         const canonical = authorityDb.prepare(`SELECT s.id FROM canonical_owner.bot_session_links l
           JOIN canonical_owner.sessions s ON s.id=l.session_id
           JOIN canonical_owner.bot_profiles b ON b.id=l.bot_id
           WHERE l.bot_id=? AND l.role='canonical' AND l.archived_at IS NULL
             AND s.id=? AND s.source='bot' AND s.status='active' AND b.status='active'
             AND b.canonical_session_id=s.id`).get(owner.botId,owner.canonicalSessionId);
-        const marker = authorityDb.prepare('SELECT state,authority_id FROM canonical_owner.protected_memory_markers WHERE bot_id=?').get(owner.botId) as {state:string;authority_id:string} | undefined;
+        const marker = markerBinding ? markerBinding.read() : authorityDb.prepare('SELECT state,authority_id FROM canonical_owner.protected_memory_markers WHERE bot_id=?').get(owner.botId) as {state:string;authority_id:string} | undefined;
         if (!marker || marker.authority_id !== owner.authorityId || !['migrating','protected'].includes(marker.state))
           throw new Error('COMPANION_AUTHORITY_MARKER_CHANGED');
+        owner.verifySelection?.();
+        owner.verifyNightly?.(authorityDb);
         if (!canonical) throw new Error('COMPANION_CANONICAL_CHANGED');
         owner.assertCurrent();
       };
@@ -122,26 +137,52 @@ export function createProtectedMemoryHost(deps: ProtectedMemoryHostDeps) {
         for (const filename of owner.legacyDatabasePaths.slice(1))
           additionalLegacy.push({root:path.dirname(filename),db:deps.openDatabase(filename,{readonly:true,fileMustExist:true})});
         const legacyRoot = owner.legacyDatabasePaths[0] ? path.dirname(owner.legacyDatabasePaths[0]) : owner.legacyDirectories[0];
-        const openSnapshot = (filename:string) => deps.openDatabase(filename,{readonly:false,fileMustExist:true});
+        const openSnapshot = (filename:string) => {
+          const db = deps.openDatabase(filename,{readonly:false,fileMustExist:true});
+          if (filename === location.database) {
+            try {
+              const stat = lstatSync(location.database);
+              if (!stat.isFile() || stat.isSymbolicLink() || stat.nlink !== 1 || realpathSync(location.database) !== location.database)
+                throw new Error('COMPANION_AUTHORITY_CHANGED');
+              authorityStat = {dev:stat.dev,ino:stat.ino};
+              db.prepare('ATTACH DATABASE ? AS canonical_owner').run(owner.ownerDatabasePath);
+              markerBinding = owner.bindMarker?.(db);
+              authorityDb = db;
+            } catch (error) { markerBinding?.close(); db.close(); throw error; }
+          }
+          return db;
+        };
         if (create) {
           migration = await stageProtectedMemoryMigration({legacyDb:legacy,backupPath:location.database,
             openDatabase:openSnapshot,legacyDbRoot:legacyRoot,additionalLegacyDbs:additionalLegacy,
-            legacyDirs:owner.legacyDirectories,authorityId:owner.authorityId,scope:{ownerId:owner.ownerId,botId:owner.botId},assertAuthorized:guard});
+            legacyDirs:owner.legacyDirectories,authorityId:owner.authorityId,scope:{ownerId:owner.ownerId,botId:owner.botId},
+            assertAuthorized:guard,withLegacyCaptureFence:owner.withLegacyCaptureFence});
         } else {
           const dbStat = await fs.lstat(location.database);
           if (!dbStat.isFile() || dbStat.isSymbolicLink() || dbStat.nlink !== 1 || await fs.realpath(location.database) !== location.database)
             throw new Error('COMPANION_PRIVATE_STORE_REQUIRED');
+          authorityStat = {dev:dbStat.dev,ino:dbStat.ino};
           const db = deps.openDatabase(location.database,{readonly:false,fileMustExist:true});
-          try { migration = new ProtectedMemoryMigration(db,location.database,{ownerId:owner.ownerId,botId:owner.botId},guard,legacy,owner.authorityId,legacyRoot,additionalLegacy,openSnapshot); }
+          try { migration = new ProtectedMemoryMigration(db,location.database,{ownerId:owner.ownerId,botId:owner.botId},guard,legacy,owner.authorityId,legacyRoot,additionalLegacy,openSnapshot,owner.withLegacyCaptureFence); }
           catch (error) { db.close(); throw error; }
         }
-        authorityDb = migration.database();
-        authorityDb.prepare('ATTACH DATABASE ? AS canonical_owner').run(owner.ownerDatabasePath);
+        const authorityNow = lstatSync(location.database);
+        if (!authorityNow.isFile() || authorityNow.isSymbolicLink() || authorityNow.nlink !== 1 ||
+            realpathSync(location.database) !== location.database ||
+            (authorityStat && (authorityNow.dev !== authorityStat.dev || authorityNow.ino !== authorityStat.ino)))
+          throw new Error('COMPANION_AUTHORITY_CHANGED');
+        authorityStat = {dev:authorityNow.dev,ino:authorityNow.ino};
+        if (!authorityDb) {
+          authorityDb = migration.database();
+          authorityDb.prepare('ATTACH DATABASE ? AS canonical_owner').run(owner.ownerDatabasePath);
+          markerBinding = owner.bindMarker?.(authorityDb);
+        }
         guard();
-        const result:Opened = {owner,legacy,additionalLegacy,migration,guard};
+        const result:Opened = {owner,legacy,additionalLegacy,migration,guard,markerBinding};
         opened.set(key,result);
         return result;
       } catch (error) {
+        markerBinding?.close();
         if (migration) migration.close();
         for (const item of additionalLegacy) item.db.close();
         legacy.close();
@@ -234,6 +275,16 @@ export function createProtectedMemoryHost(deps: ProtectedMemoryHostDeps) {
       };
       return createNightlyMemoryAuthorization({db:entry.migration.database(),scope:{ownerId:owner.ownerId,botId:owner.botId},assertCurrent:check});
     },
+    async nightlyAuthorization(botId:string) {
+      const owner = await ownerFor(botId);
+      const entry = await existing(owner);
+      if (!entry) throw new Error('COMPANION_MIGRATION_NOT_STAGED');
+      const status = await entry.migration.scanLegacyChanges();
+      if (status.state !== 'ready' || status.conflicts.length || status.ledgers.some(ledger => ledger.state === 'pending'))
+        throw new Error('COMPANION_MIGRATION_REVIEW_REQUIRED');
+      return createNightlyMemoryAuthorization({db:entry.migration.database(),
+        scope:{ownerId:owner.ownerId,botId:owner.botId},assertCurrent:entry.guard});
+    },
     async openUser(botId:string): Promise<ProtectedMemoryFacade<NightlyMemoryTicket>> {
       const owner = await ownerFor(botId);
       const entry = await existing(owner);
@@ -241,7 +292,7 @@ export function createProtectedMemoryHost(deps: ProtectedMemoryHostDeps) {
       const db = entry.migration.database();
       const guard = () => {
         entry.guard();
-        const marker = db.prepare('SELECT state,authority_id FROM canonical_owner.protected_memory_markers WHERE bot_id=?').get(botId) as {state:string;authority_id:string} | undefined;
+        const marker = entry.markerBinding ? entry.markerBinding.read() : db.prepare('SELECT state,authority_id FROM canonical_owner.protected_memory_markers WHERE bot_id=?').get(botId) as {state:string;authority_id:string} | undefined;
         if (!marker || marker.state !== 'protected' || marker.authority_id !== owner.authorityId)
           throw new Error('COMPANION_AUTHORITY_MARKER_CHANGED');
       };
@@ -276,7 +327,7 @@ export function createProtectedMemoryHost(deps: ProtectedMemoryHostDeps) {
       return entry.facade;
     },
     dispose(): void {
-      for (const entry of opened.values()) { entry.migration.close(); entry.legacy.close(); for (const item of entry.additionalLegacy) item.db.close(); }
+      for (const entry of opened.values()) { entry.markerBinding?.close(); entry.migration.close(); entry.legacy.close(); for (const item of entry.additionalLegacy) item.db.close(); }
       opened.clear();
     },
   };

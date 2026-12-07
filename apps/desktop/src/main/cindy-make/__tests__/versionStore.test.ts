@@ -324,6 +324,19 @@ describe('local Cindy version snapshots', () => {
     });
     expect(listPersonalVersions(h.userData, h.original)[0].compatible).toBe(false);
   });
+  it('pins retained personal migration resources independently of the shared history', async () => {
+    const h = await fixture();
+    const personal = path.join(h.resources, 'personal-drizzle');
+    await mkdir(personal);
+    await writeFile(path.join(personal, '0157_personal.sql'), 'CREATE TABLE personal(id TEXT);');
+    const id = (await h.retain())!;
+    publishPersonalVersion(h.userData, id);
+    const item = readPersonalVersion(h.userData, id);
+    expect(item.personalMigrationHash).toBe(migrationIdentity(personal));
+    await expect(verifyPersonalVersion(h.userData, id, h.original)).resolves.toMatchObject({ id });
+    await writeFile(path.join(versionDirectory(h.userData, id), item.resources, 'personal-drizzle/0157_personal.sql'), 'changed');
+    await expect(verifyPersonalVersion(h.userData, id, h.original)).rejects.toMatchObject({ code: 'unavailable' });
+  });
   it('verifies synchronously for the pre-ready startup path with the same outcome', async () => {
     const h = await fixture();
     const id = (await h.retain())!;

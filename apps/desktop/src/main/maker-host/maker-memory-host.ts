@@ -33,6 +33,8 @@ import {
 } from '../appSessionState.js';
 import { botProfileMemoryDir } from '../maker-ipc/botProfileFolder.js';
 import { teammateProjectMemoryStorageDir } from '../maker-ipc/botProjectMemory.js';
+import { withLegacyMemoryAccess } from '../companion-cloud/memoryCloudGate.js';
+import { resolvePersonalLegacyStore } from '../companion-state/personalLegacyMemoryStore.desktop.js';
 
 const sqliteFactory: SqliteFactory = (filePath) => {
   // better-sqlite3 sync open. WAL 让多 session 并发读写更稳, busyTimeout 防小撞锁。
@@ -64,6 +66,8 @@ export function createDesktopMakerMemoryManager(
     // the teammate's own setting; every other project keeps the historical place outside its folder.
     projectMemoryDir: (scopeKey, ownerRoot) => teammateProjectMemoryStorageDir(scopeKey, ownerRoot),
     sqliteFactory,
+    withLegacyMemoryAccess,
+    resolveRemoteBotStore: resolvePersonalLegacyStore,
     logger: desktopMakerLogger.child('maker-memory'),
     botMemoryDir: botProfileMemoryDir,
     isOneShotRouteDisabled: (agent) => isAgentOneShotRouteDisabled(agent),

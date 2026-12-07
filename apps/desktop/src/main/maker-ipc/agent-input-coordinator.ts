@@ -132,6 +132,7 @@ const MAX_AUTO_RESUME_DISPATCH_ATTEMPTS = 3;
 const CREDENTIAL_SWITCH_RETRY_DELAY_MS = 10_000;
 const TERMINAL_DONE_FALLBACK_DELAY_MS = 250;
 const REWIND_BOUNDARY_POLL_INTERVAL_MS = 100;
+const INPUT_PUBLICATION_WAIT_MS = 5_000;
 
 type QueuedAttachment = NonNullable<AgentInputQueuedMessage['files']>[number];
 
@@ -350,6 +351,13 @@ export type AgentInputSendResult =
       message: string;
       context: string;
     };
+
+export interface InputPublicationTransition {
+  drain(): Promise<void>;
+  release(): void;
+  isCurrent(): boolean;
+  isSameOwner?(): boolean;
+}
 
 export interface AgentInputCoordinatorDeps {
   /** Revalidate a saved report against the current account's active Orca link. */
@@ -672,6 +680,9 @@ export interface AgentInputCoordinatorDeps {
     source: 'manual' | 'auto',
     attemptToken?: number,
   ) => void;
+  /** Personal shared-schema publication fence, acquired synchronously before input mutation. */
+  inputPublicationFenceEnabled?: () => boolean;
+  beginInputPublicationTransition?: (sessionId: string) => InputPublicationTransition | null;
   /** 真人输入/重试更新活跃时间时同步通知；不依赖消息落库，也不认领渠道续跑。 */
   onUserAction?: (sessionId: string) => void;
   /**
@@ -1369,6 +1380,14 @@ export class AgentInputCoordinator {
   }
 
   private readonly states = new Map<string, SessionInputState>();
+  private readonly inputPublicationTransactions = new Map<string, Promise<void>>();
+  private readonly inputPublicationBarriers = new Map<string, number>();
+  private readonly inputPublicationEpochs = new Map<string, number>();
+  private readonly inputStopFences = new Set<string>();
+  private readonly inputStopOwners = new Map<string, InputPublicationTransition>();
+  private readonly bufferedInputEvents = new Map<string, Array<() => void>>();
+  private readonly failedInputPublicationFences = new Map<string, InputPublicationTransition[]>();
+  private readonly inputPublicationRecoveries = new Map<string, Promise<void>>();
   /** 账号限额等待计划的单调令牌（跨会话唯一，迟到的 host 定时器据此失效）。 */
   private usageLimitWaitSeq = 0;
   private providerGroupSwitchHoldSeq = 0;
@@ -1422,6 +1441,277 @@ export class AgentInputCoordinator {
   private readonly autoResumeDispatchAttempts = new Map<string, number>();
 
   constructor(private readonly deps: AgentInputCoordinatorDeps) {}
+
+  private assertInputPublicationMutation(): void {
+    if (this.deps.inputPublicationFenceEnabled?.()) {
+      throw new Error('PERSONAL_INPUT_PUBLICATION_FENCE_REQUIRED');
+    }
+  }
+
+  private discardStaleOwnerInput(sessionId: string): void {
+    const owner = this.inputStopOwners.get(sessionId);
+    if (!owner?.isSameOwner || owner.isSameOwner()) return;
+    this.inputStopOwners.delete(sessionId);
+    this.inputStopFences.delete(sessionId);
+    this.bufferedInputEvents.delete(sessionId);
+  }
+
+  private releaseInputStopFence(sessionId: string, owner: InputPublicationTransition | undefined): void {
+    if (!owner || this.inputStopOwners.get(sessionId) !== owner) return;
+    this.inputStopFences.delete(sessionId);
+    this.inputStopOwners.delete(sessionId);
+  }
+
+  private recoverInputPublicationFences(sessionId: string): Promise<void> | undefined {
+    const failed = this.failedInputPublicationFences.get(sessionId);
+    if (!failed?.length) return undefined;
+    const existing = this.inputPublicationRecoveries.get(sessionId);
+    if (existing) return existing;
+    const recovery = (async () => {
+      while (failed.length) {
+        const fence = failed[0];
+        await fence.drain();
+        fence.release();
+        failed.shift();
+      }
+      this.failedInputPublicationFences.delete(sessionId);
+    })();
+    this.inputPublicationRecoveries.set(sessionId, recovery);
+    void recovery.finally(() => {
+      if (this.inputPublicationRecoveries.get(sessionId) === recovery) this.inputPublicationRecoveries.delete(sessionId);
+    }).catch(() => {});
+    return recovery;
+  }
+
+  private withInputPublicationFence<T>(
+    sessionId: string,
+    operation: () => T,
+    onBlocked?: (transition?: InputPublicationTransition) => void,
+    invalidateEarlier = false,
+    beforeMutation?: () => void | boolean | Promise<void | boolean>,
+  ): T | Promise<T> {
+    if (!invalidateEarlier) this.discardStaleOwnerInput(sessionId);
+    if (!this.deps.inputPublicationFenceEnabled?.()) {
+      const recovery = this.recoverInputPublicationFences(sessionId);
+      return recovery ? recovery.then(operation) : operation();
+    }
+    if (invalidateEarlier) {
+      this.inputPublicationEpochs.set(sessionId, (this.inputPublicationEpochs.get(sessionId) ?? 0) + 1);
+    }
+    const epoch = this.inputPublicationEpochs.get(sessionId) ?? 0;
+    const state = this.getState(sessionId);
+    const generation = state.generation;
+    let fence: InputPublicationTransition | null;
+    try {
+      fence = this.deps.beginInputPublicationTransition?.(sessionId) ?? null;
+    } catch (error) {
+      onBlocked?.();
+      throw error;
+    }
+    if (!fence) {
+      onBlocked?.();
+      throw new Error('PERSONAL_INPUT_PUBLICATION_FENCE_UNAVAILABLE');
+    }
+    const transition = fence;
+    onBlocked?.(transition);
+    this.inputPublicationBarriers.set(sessionId, (this.inputPublicationBarriers.get(sessionId) ?? 0) + 1);
+    let drained = false;
+    const ready = transition.drain().then(() => { drained = true; });
+    void ready.catch(() => {});
+    const previous = this.inputPublicationTransactions.get(sessionId);
+    const barrier = (async () => {
+      if (previous && !invalidateEarlier) await previous;
+      await this.recoverInputPublicationFences(sessionId);
+      await ready;
+      if (beforeMutation && await beforeMutation() === false) {
+        throw new Error('PERSONAL_INPUT_PUBLICATION_TRANSITION_STALE');
+      }
+      if (!transition.isCurrent() || this.states.get(sessionId) !== state || state.generation !== generation
+        || (this.inputPublicationEpochs.get(sessionId) ?? 0) !== epoch) {
+        if (invalidateEarlier && (this.inputPublicationEpochs.get(sessionId) ?? 0) === epoch
+          && (transition.isSameOwner?.() === false || this.states.get(sessionId) !== state || state.generation !== generation)) {
+          this.inputStopFences.delete(sessionId);
+          this.inputStopOwners.delete(sessionId);
+          this.bufferedInputEvents.delete(sessionId);
+        }
+        throw new Error('PERSONAL_INPUT_PUBLICATION_TRANSITION_STALE');
+      }
+      if (!invalidateEarlier && this.inputStopFences.has(sessionId)) {
+        throw new Error('PERSONAL_INPUT_STOP_PENDING');
+      }
+    })().finally(() => {
+      if (!drained) {
+        const failed = this.failedInputPublicationFences.get(sessionId) ?? [];
+        failed.push(transition);
+        this.failedInputPublicationFences.set(sessionId, failed);
+      }
+      const remaining = (this.inputPublicationBarriers.get(sessionId) ?? 1) - 1;
+      if (remaining) this.inputPublicationBarriers.set(sessionId, remaining);
+      else this.inputPublicationBarriers.delete(sessionId);
+    });
+    const work = barrier.then(() => {
+      if (!this.inputStopFences.has(sessionId)) this.flushBufferedInputEvents(sessionId);
+      if (!transition.isCurrent() || this.states.get(sessionId) !== state || state.generation !== generation
+        || (this.inputPublicationEpochs.get(sessionId) ?? 0) !== epoch) {
+        throw new Error('PERSONAL_INPUT_PUBLICATION_TRANSITION_STALE');
+      }
+      return operation();
+    }).finally(() => {
+      if (drained) transition.release();
+    });
+    const settled = work.then(() => {}, () => {});
+    this.inputPublicationTransactions.set(sessionId, settled);
+    void settled.then(() => {
+      if (this.inputPublicationTransactions.get(sessionId) !== settled) return;
+      this.inputPublicationTransactions.delete(sessionId);
+      if (!this.inputStopFences.has(sessionId) && !this.failedInputPublicationFences.has(sessionId)
+        && this.states.get(sessionId) === state) {
+        this.flushBufferedInputEvents(sessionId);
+        this.scheduleDrain(sessionId, 'personal-publication-settled');
+      }
+    });
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const timeout = new Promise<never>((_resolve, reject) => {
+      timer = setTimeout(() => reject(Object.assign(
+        new Error('Personal input publication outcome is unknown'),
+        { code: 'PERSONAL_INPUT_PUBLICATION_OUTCOME_UNKNOWN' },
+      )), INPUT_PUBLICATION_WAIT_MS);
+      timer.unref?.();
+    });
+    return Promise.race([barrier, timeout]).finally(() => clearTimeout(timer)).then(() => work) as Promise<T>;
+  }
+
+  enqueueFenced(sessionId: string, item: AgentInputQueuedMessage,
+    opts?: Parameters<AgentInputCoordinator['enqueue']>[2] & { beforeMutation?: () => void | boolean }) {
+    return this.withInputPublicationFence(sessionId, () => {
+      if (opts?.beforeMutation?.() === false) throw new Error('PERSONAL_INPUT_PUBLICATION_TRANSITION_STALE');
+      return this.enqueueInternal(sessionId, item, opts);
+    });
+  }
+
+  reserveNextInputFenced(sessionId: string, item: AgentInputQueuedMessage,
+    opts?: Parameters<AgentInputCoordinator['reserveNextInput']>[2] & {
+      beforeMutation?: () => void | boolean | Promise<void | boolean>;
+    }) {
+    if (!this.deps.inputPublicationFenceEnabled?.() && opts?.beforeMutation) {
+      return (async () => {
+        if (await opts.beforeMutation!() === false) throw new Error('PERSONAL_INPUT_PUBLICATION_TRANSITION_STALE');
+        return this.reserveNextInput(sessionId, item, opts);
+      })();
+    }
+    return this.withInputPublicationFence(sessionId, () => this.reserveNextInputInternal(sessionId, item, opts),
+      undefined, false, opts?.beforeMutation);
+  }
+
+  resumeFenced(sessionId: string) {
+    return this.withInputPublicationFence(sessionId, () => this.resumeInternal(sessionId));
+  }
+
+  removeFenced(sessionId: string, clientId: string, guard?: () => boolean) {
+    return this.withInputPublicationFence(sessionId, () =>
+      guard && !guard() ? this.getProjection(sessionId) : this.removeQueuedInput(sessionId, clientId));
+  }
+
+  clearErrorFenced(sessionId: string, guard?: () => boolean) {
+    return this.withInputPublicationFence(sessionId, () =>
+      guard && !guard() ? this.getProjection(sessionId) : this.clearErrorInternal(sessionId));
+  }
+
+  setExecutionPausedFenced(sessionId: string, paused: boolean, beforeMutation?: () => void | Promise<void>) {
+    return this.withInputPublicationFence(sessionId, () => this.setExecutionPausedInternal(sessionId, paused),
+      paused ? () => this.abortSteerTransactions(sessionId) : undefined, false, beforeMutation);
+  }
+
+  clearSessionFenced(sessionId: string, clearedAt: string | number = Date.now(), guard?: () => boolean) {
+    if (!this.deps.inputPublicationFenceEnabled?.()) {
+      return guard && !guard() ? this.getProjection(sessionId) : this.clearSession(sessionId, clearedAt);
+    }
+    this.discardStaleOwnerInput(sessionId);
+    let owner: InputPublicationTransition | undefined;
+    this.inputStopFences.add(sessionId);
+    return this.withInputPublicationFence(sessionId, () => {
+      this.releaseInputStopFence(sessionId, owner);
+      if (guard && !guard()) return this.getProjection(sessionId);
+      this.flushBufferedInputEvents(sessionId);
+      if (this.inputStopFences.has(sessionId) || !owner?.isCurrent() || (guard && !guard())) {
+        throw new Error('PERSONAL_INPUT_PUBLICATION_TRANSITION_STALE');
+      }
+      this.bufferedInputEvents.delete(sessionId);
+      return this.clearSessionInternal(sessionId, clearedAt);
+    }, transition => {
+      if (transition) {
+        owner = transition;
+        this.inputStopOwners.set(sessionId, transition);
+      }
+      this.abortInputBoundary(sessionId);
+      this.abortSteerTransactions(sessionId);
+    }, true);
+  }
+
+  stopFenced(sessionId: string, opts?: Parameters<AgentInputCoordinator['stop']>[1], guard?: () => boolean) {
+    if (!this.deps.inputPublicationFenceEnabled?.()) {
+      this.discardStaleOwnerInput(sessionId);
+      const projection = guard && !guard() ? this.getProjection(sessionId) : this.stop(sessionId, opts);
+      const recovery = this.recoverInputPublicationFences(sessionId);
+      return recovery ? recovery.then(() => projection) : projection;
+    }
+    assertSharedTaskQueueMutation(getDeviceLinkInvokeContext()?.sharedTask, sessionId, 'agent.stop');
+    this.discardStaleOwnerInput(sessionId);
+    let aborting: Promise<void> | undefined;
+    let owner: InputPublicationTransition | undefined;
+    this.inputStopFences.add(sessionId);
+    return this.withInputPublicationFence(sessionId, () => {
+      if (guard && !guard()) {
+        this.releaseInputStopFence(sessionId, owner);
+        return this.getProjection(sessionId);
+      }
+      const projection = this.stopInternal(sessionId, opts, aborting);
+      this.releaseInputStopFence(sessionId, owner);
+
+      return projection;
+    }, (transition) => {
+      if (transition) {
+        owner = transition;
+        this.inputStopOwners.set(sessionId, transition);
+      }
+      this.abortInputBoundary(sessionId);
+      this.abortSteerTransactions(sessionId);
+      try { aborting = this.deps.abortSession(sessionId); }
+      catch (error) { aborting = Promise.reject(error); }
+      void aborting.catch(() => {});
+    }, true);
+  }
+
+  /** Retain original provider events until an admitted publication settles. */
+  bufferInputTerminalEvent<T>(sessionId: string, _event: T, deliver: () => void): boolean {
+    if (!this.inputStopFences.has(sessionId) && !this.inputPublicationBarriers.has(sessionId)
+      && !this.failedInputPublicationFences.has(sessionId) && !this.bufferedInputEvents.has(sessionId)) return false;
+    const buffered = this.bufferedInputEvents.get(sessionId) ?? [];
+    buffered.push(deliver);
+    this.bufferedInputEvents.set(sessionId, buffered);
+    return true;
+  }
+
+  private flushBufferedInputEvents(sessionId: string): void {
+    const buffered = this.bufferedInputEvents.get(sessionId);
+    if (!buffered) return;
+    this.bufferedInputEvents.delete(sessionId);
+    for (let index = 0; index < buffered.length; index++) {
+      if (this.inputStopFences.has(sessionId) || this.inputPublicationBarriers.has(sessionId)
+        || this.failedInputPublicationFences.has(sessionId)) {
+        this.bufferedInputEvents.set(sessionId, [...buffered.slice(index), ...(this.bufferedInputEvents.get(sessionId) ?? [])]);
+        return;
+      }
+      try {
+        buffered[index]();
+      } catch (error) {
+        this.inputStopFences.add(sessionId);
+        this.bufferedInputEvents.set(sessionId, [...buffered.slice(index), ...(this.bufferedInputEvents.get(sessionId) ?? [])]);
+        log.warn('buffered input event failed', { sessionId, error: errorMessage(error) });
+        return;
+      }
+    }
+  }
 
   /**
    * 媒体回收器活引用取证(recycler.ts 的内存队列暂存区):序列化所有会话在
@@ -1655,7 +1945,7 @@ export class AgentInputCoordinator {
 
   /** Main-only signal for a content-bearing input transaction. */
   getInputAbortSignal(sessionId: string, generation = this.getGeneration(sessionId)): AbortSignal {
-    if (!this.isGenerationCurrent(sessionId, generation)) {
+    if (this.inputStopFences.has(sessionId) || !this.isGenerationCurrent(sessionId, generation)) {
       const stale = new AbortController();
       stale.abort();
       return stale.signal;
@@ -2133,6 +2423,10 @@ export class AgentInputCoordinator {
 
   /** A host receipt must not race vendor dispatch or a failed snapshot write. */
   async enqueueDurably(sessionId: string, item: AgentInputQueuedMessage, ownerIsCurrent: () => boolean = () => true, onQueueOwned?: () => void): Promise<void> {
+    await this.withInputPublicationFence(sessionId, () => this.performEnqueueDurably(sessionId, item, ownerIsCurrent, onQueueOwned));
+  }
+
+  private async performEnqueueDurably(sessionId: string, item: AgentInputQueuedMessage, ownerIsCurrent: () => boolean, onQueueOwned?: () => void): Promise<void> {
     const state = this.getState(sessionId);
     const generation = state.generation;
     await this.ensureQueueRestored(sessionId);
@@ -2143,7 +2437,7 @@ export class AgentInputCoordinator {
     let admitted: AgentInputQueuedMessage | undefined;
     try {
       let duplicate = false;
-      this.enqueue(sessionId, item, { onDuplicate: () => { duplicate = true; } });
+      this.enqueueInternal(sessionId, item, { onDuplicate: () => { duplicate = true; } });
       const queued = state.pendingQueue.find(entry => entry.clientId === item.clientId);
       if (queued) {
         if (!duplicate) admitted = queued;
@@ -2175,7 +2469,15 @@ export class AgentInputCoordinator {
       sendAtMs?: number;
       resumeRestorePausedQueue?: boolean;
       onDuplicate?: () => void;
+      onQueueOwned?: () => void;
     },
+  ): AgentInputProjection {
+    this.assertInputPublicationMutation();
+    return this.enqueueInternal(sessionId, item, opts);
+  }
+
+  private enqueueInternal(
+    sessionId: string, item: AgentInputQueuedMessage, opts?: Parameters<AgentInputCoordinator['enqueue']>[2],
   ): AgentInputProjection {
     const state = this.getState(sessionId);
     item = captureOriginalSyntheticTrigger(item);
@@ -2354,6 +2656,8 @@ export class AgentInputCoordinator {
     } else {
       state.pendingQueue.push(item);
     }
+    let ownershipFailure: { error: unknown } | undefined;
+    try { opts?.onQueueOwned?.(); } catch (error) { ownershipFailure = { error }; }
     // scheduler 撞忙排队不算"用户活跃":userSendAt 是 B1 活跃礼让的判据,自动化
     // 入队若 bump 它,接下来 10 分钟内同会话其它心跳会被误当"用户正在远程控制"
     // 而静默顺延(PR #972 review P2)。侧栏排序的 bump 语义保留在派发时刻 ——
@@ -2381,6 +2685,7 @@ export class AgentInputCoordinator {
       this.scheduleDrain(sessionId, 'enqueue');
       this.scheduleExternalTurnRetryIfNeeded(sessionId, state, 'enqueue');
     }
+    if (ownershipFailure) throw ownershipFailure.error;
     return this.getProjection(sessionId);
   }
 
@@ -2398,6 +2703,13 @@ export class AgentInputCoordinator {
     sessionId: string,
     item: AgentInputQueuedMessage,
     opts?: { onDuplicate?: () => void; onReserved?: () => void },
+  ): { projection: AgentInputProjection; reserved: boolean } {
+    this.assertInputPublicationMutation();
+    return this.reserveNextInputInternal(sessionId, item, opts);
+  }
+
+  private reserveNextInputInternal(
+    sessionId: string, item: AgentInputQueuedMessage, opts?: Parameters<AgentInputCoordinator['reserveNextInput']>[2],
   ): { projection: AgentInputProjection; reserved: boolean } {
     const state = this.getState(sessionId);
     item = captureOriginalSyntheticTrigger(item);
@@ -2686,6 +2998,14 @@ export class AgentInputCoordinator {
   }
 
   private async steerObserved(
+    sessionId: string,
+    item: AgentInputQueuedMessage,
+    opts: SteerOptions | undefined,
+  ): Promise<SteerObservation & { accepted: boolean }> {
+    return await this.withInputPublicationFence(sessionId, () => this.steerObservedUnfenced(sessionId, item, opts));
+  }
+
+  private async steerObservedUnfenced(
     sessionId: string,
     item: AgentInputQueuedMessage,
     opts: SteerOptions | undefined,
@@ -3396,6 +3716,13 @@ export class AgentInputCoordinator {
     sessionId: string,
     opts?: { keepQueue?: boolean; pauseQueue?: boolean; resumeOnUserInput?: boolean; discardActiveInput?: boolean },
   ): AgentInputProjection {
+    this.assertInputPublicationMutation();
+    return this.stopInternal(sessionId, opts);
+  }
+
+  private stopInternal(
+    sessionId: string, opts?: Parameters<AgentInputCoordinator['stop']>[1], prestartedAbort?: Promise<void>,
+  ): AgentInputProjection {
     const sharedTask = getDeviceLinkInvokeContext()?.sharedTask;
     assertSharedTaskQueueMutation(sharedTask, sessionId, 'agent.stop');
     if (sharedTask) opts = { ...opts, keepQueue: true };
@@ -3469,8 +3796,7 @@ export class AgentInputCoordinator {
     state.queueExpanded = false;
     this.emit(sessionId);
 
-    this.deps
-      .abortSession(sessionId)
+    (prestartedAbort ?? this.deps.abortSession(sessionId))
       .catch((err) => {
         log.warn('abortSession failed', { sessionId, error: errorMessage(err) });
       })
@@ -3520,6 +3846,11 @@ export class AgentInputCoordinator {
   }
 
   resume(sessionId: string): AgentInputProjection {
+    this.assertInputPublicationMutation();
+    return this.resumeInternal(sessionId);
+  }
+
+  private resumeInternal(sessionId: string): AgentInputProjection {
     assertSharedTaskQueueMutation(getDeviceLinkInvokeContext()?.sharedTask, sessionId, 'input.send');
     const state = this.getState(sessionId);
     state.orcaReportsStopped = false;
@@ -3616,6 +3947,21 @@ export class AgentInputCoordinator {
       expectedQueueHeadClientId?: string;
       expectedSwitchRevision?: number;
       /** Quota/group continuation shares the wait token, but retains its actual recovery owner. */
+      usageLimitWait?: { token: number; info: AutoResumeInfo; recoveryOwner: 'quota-reset' | 'provider-group' };
+    },
+  ): Promise<{ projection: AgentInputProjection; outcome: AutoRetryOutcome }> {
+    return await this.withInputPublicationFence(sessionId, () => this.performRetryLastErrorUnfenced(sessionId, opts));
+  }
+
+  private async performRetryLastErrorUnfenced(
+    sessionId: string,
+    opts?: {
+      auto?: boolean;
+      attemptToken?: number;
+      beforeMutation?: () => Promise<void>;
+      beforeDelivery?: () => Promise<void>;
+      expectedQueueHeadClientId?: string;
+      expectedSwitchRevision?: number;
       usageLimitWait?: { token: number; info: AutoResumeInfo; recoveryOwner: 'quota-reset' | 'provider-group' };
     },
   ): Promise<{ projection: AgentInputProjection; outcome: AutoRetryOutcome }> {
@@ -3976,6 +4322,11 @@ export class AgentInputCoordinator {
   }
 
   clearError(sessionId: string): AgentInputProjection {
+    this.assertInputPublicationMutation();
+    return this.clearErrorInternal(sessionId);
+  }
+
+  private clearErrorInternal(sessionId: string): AgentInputProjection {
     const state = this.getState(sessionId);
     if (state.autoResumePending) this.deps.onUserEnqueue?.(sessionId);
     this.cancelPreparedAutoResume(sessionId, state);
@@ -3996,6 +4347,7 @@ export class AgentInputCoordinator {
   }
 
   remove(sessionId: string, clientId: string): AgentInputProjection {
+    this.assertInputPublicationMutation();
     return this.removeQueuedInput(sessionId, clientId);
   }
 
@@ -4334,6 +4686,11 @@ export class AgentInputCoordinator {
 
   /** A durable owner-controlled pause survives ordinary queue Resume/Stop. */
   setExecutionPaused(sessionId: string, paused: boolean): void {
+    this.assertInputPublicationMutation();
+    this.setExecutionPausedInternal(sessionId, paused);
+  }
+
+  private setExecutionPausedInternal(sessionId: string, paused: boolean): void {
     this.setInteractionLock(sessionId, 'execution-pause', paused, { preserveOnStop: true });
     // Propagate the hold through async normalization/authorization in the Host
     // adapter and harness, including steers already admitted before the pause.
@@ -4396,6 +4753,11 @@ export class AgentInputCoordinator {
   }
 
   clearSession(sessionId: string, clearedAt: string | number = Date.now()): AgentInputProjection {
+    this.assertInputPublicationMutation();
+    return this.clearSessionInternal(sessionId, clearedAt);
+  }
+
+  private clearSessionInternal(sessionId: string, clearedAt: string | number): AgentInputProjection {
     this.deps.noteSessionClearBoundary?.(sessionId, clearedAt);
     const prev = this.getState(sessionId);
     this.supersedePendingAutoResumeRecoveries(sessionId);
@@ -4550,6 +4912,8 @@ export class AgentInputCoordinator {
     signals?: Omit<InterruptedTurnErrorSignals, 'message'>,
     meta?: { sessionTurnGeneration?: number; sessionInstanceId?: string },
   ): void {
+    if (this.bufferInputTerminalEvent(sessionId, { type, message, signals, meta },
+      () => this.onTurnEvent(sessionId, type, message, signals, meta))) return;
     const state = this.getState(sessionId);
     if (this.isFencedStaleTerminal(sessionId, meta)) {
       log.debug('ignored stale terminal after leftover turn reclaim', {
@@ -4895,6 +5259,7 @@ export class AgentInputCoordinator {
       wakeQueuedInput?: boolean;
     },
   ): void {
+    if (this.bufferInputTerminalEvent(sessionId, opts, () => this.onSessionClosed(sessionId, opts))) return;
     const state = this.getState(sessionId);
     state.providerContinuationCandidate = undefined;
     // Planned-upgrade suppression is per Session incarnation. Replacement
@@ -5512,6 +5877,11 @@ export class AgentInputCoordinator {
    * 静默滞留后无从定位断点)。返回 null = 队首可派发。
    */
   private explainDrainBlockGate(sessionId: string, state: SessionInputState): string | null {
+    if (this.inputStopFences.has(sessionId)) return 'personal-publication-stop-pending';
+    if (this.failedInputPublicationFences.has(sessionId) ||
+      this.inputPublicationBarriers.has(sessionId)) {
+      return 'personal-publication-input-pending';
+    }
     if (this.queueRestorePromises.has(sessionId)) return 'queue-restore-in-progress';
     if (this.restoreAttempted.has(sessionId) && !this.restoredQueueSessions.has(sessionId))
       return 'queue-restore-failed';
@@ -5579,6 +5949,9 @@ export class AgentInputCoordinator {
     sessionId: string,
     state: SessionInputState,
   ): PendingCompactRequest | null {
+    if (this.inputStopFences.has(sessionId)) return null;
+    if (this.failedInputPublicationFences.has(sessionId) ||
+      this.inputPublicationBarriers.has(sessionId)) return null;
     if (this.queueRestorePromises.has(sessionId)) return null;
     if (this.restoreAttempted.has(sessionId) && !this.restoredQueueSessions.has(sessionId))
       return null;
@@ -7041,7 +7414,7 @@ export class AgentInputCoordinator {
       .filter((item) => item.autoResume)
       .map((item) => item.clientId);
     this.supersedePendingAutoResumeRecoveries(sessionId);
-    for (const clientId of queuedClientIds) this.remove(sessionId, clientId);
+    for (const clientId of queuedClientIds) this.removeQueuedInput(sessionId, clientId);
 
     const active = state.activeTurn;
     const item = active?.item;
@@ -8031,7 +8404,7 @@ export class AgentInputCoordinator {
       this.scheduleDrain(sessionId, 'provider-group-recovery-cancelled');
     }
     for (const item of [...state.pendingQueue]) {
-      if (restore(item)) this.remove(sessionId, item.clientId);
+      if (restore(item)) this.removeQueuedInput(sessionId, item.clientId);
     }
     return this.getProjection(sessionId);
   }

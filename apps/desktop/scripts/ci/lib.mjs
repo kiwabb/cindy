@@ -466,7 +466,7 @@ export function verifyPackagedSkillVersionRecords(systemSkillsOut) {
   console.log(`    OK (${actual} records)`);
 }
 
-export function verifyPackagedDrizzle(drizzleOut) {
+export function verifyPackagedDrizzle(drizzleOut, sourceDrizzle = path.join(DESKTOP_ROOT, 'drizzle')) {
   console.log(`==> Verifying packaged drizzle/ at ${drizzleOut} ...`);
   if (!fs.existsSync(drizzleOut)) {
     console.error(`ERROR: packaged drizzle/ missing at ${drizzleOut}`);
@@ -477,7 +477,7 @@ export function verifyPackagedDrizzle(drizzleOut) {
     console.error(`ERROR: packaged meta/_journal.json missing at ${journalPath}`);
     process.exit(1);
   }
-  const srcDrizzle = path.join(DESKTOP_ROOT, 'drizzle');
+  const srcDrizzle = sourceDrizzle;
   const expectedSql = fs
     .readdirSync(srcDrizzle)
     .filter((f) => /^\d{4}_.*\.sql$/.test(f));

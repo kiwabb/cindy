@@ -1272,7 +1272,7 @@ describe('createContextOverflowRollover', () => {
     expect(deps.setPendingHandoff.mock.calls[0]?.[1]).toContain('先做 A');
     expect(deps.setPendingHandoff.mock.calls[0]?.[1]).not.toContain('再做 B');
     expect(deps.replayUserMessage).toHaveBeenCalledWith('s1', '再做 B', undefined, { signal: expect.any(AbortSignal) });
-    expect(deps.onRebuilt).toHaveBeenCalledWith('s1');
+    expect(deps.onRebuilt).toHaveBeenCalledWith('s1', expect.any(AbortSignal));
     expect(deps.replayUserMessage.mock.invocationCallOrder[0]).toBeLessThan(
       deps.onRebuilt.mock.invocationCallOrder[0],
     );
@@ -1361,7 +1361,7 @@ describe('createContextOverflowRollover', () => {
           sourceUserClientId: 'u2',
         }),
       );
-      expect(deps.onRebuilt).toHaveBeenCalledWith('s1');
+      expect(deps.onRebuilt).toHaveBeenCalledWith('s1', expect.any(AbortSignal));
       // 不发布 context-overflow 式的手递手重建文案。
       expect(deps.commitRebuild).not.toHaveBeenCalled();
       expect(deps.setPendingHandoff).not.toHaveBeenCalled();
@@ -1487,7 +1487,7 @@ describe('createContextOverflowRollover', () => {
         undefined,
         expect.objectContaining({ continueFromHistory: true, sourceUserClientId: 'u2' }),
       );
-      expect(deps.onRebuilt).toHaveBeenCalledWith('s1');
+      expect(deps.onRebuilt).toHaveBeenCalledWith('s1', expect.any(AbortSignal));
     });
 
     it('does not rebuild a runtime that already rebuilt with the learned fix', async () => {
@@ -1874,7 +1874,7 @@ describe('createContextOverflowRollover', () => {
     await expect(rollover.prepareUnhealthySession('s1')).resolves.toBe(true);
     expect(deps.replayUserMessage).not.toHaveBeenCalled();
     expect(deps.commitRebuild).toHaveBeenCalled();
-    expect(deps.onRebuilt).toHaveBeenCalledWith('s1');
+    expect(deps.onRebuilt).toHaveBeenCalledWith('s1', expect.any(AbortSignal));
   });
 
   it('does not rebuild before send at the compact threshold when the window is not full', async () => {
@@ -2374,6 +2374,41 @@ describe('createContextOverflowRollover', () => {
     await expect(rollover.tryRecover('s1', { reason: 'codex_history_oversized' })).resolves.toBe(true);
     expect(deps.commitRebuild).not.toHaveBeenCalled();
     expect(deps.replayUserMessage).not.toHaveBeenCalled();
+  });
+
+  it('cancels recovery while the input abort signal is fenced, without starting a rebuild', async () => {
+    const deps = makeDeps([msg('user', 'old request', 'u1')]);
+    const gate = Promise.withResolvers<AbortSignal>();
+    let claimSignal: AbortSignal | undefined;
+    const rollover = createContextOverflowRollover({
+      ...deps,
+      getRecoveryAbortSignal: (_sessionId, signal) => { claimSignal = signal; return gate.promise; },
+    });
+    rollover.claim('s1');
+    const recovery = rollover.tryRecover('s1', { reason: 'context-overflow', message: 'prompt too long' });
+    expect(claimSignal?.aborted).toBe(false);
+    rollover.cancelRecovery('s1');
+    expect(claimSignal?.aborted).toBe(true);
+    gate.resolve(new AbortController().signal);
+    await expect(recovery).resolves.toBe(true);
+    expect(deps.getSessionRow).not.toHaveBeenCalled();
+    expect(deps.replayUserMessage).not.toHaveBeenCalled();
+  });
+
+  it('does not report recovery complete until rebuilt error clearance settles', async () => {
+    const deps = makeDeps([msg('user', 'old request', 'u1')]);
+    const gate = Promise.withResolvers<void>();
+    const onRebuilt = vi.fn(() => gate.promise);
+    const rollover = createContextOverflowRollover({ ...deps, onRebuilt });
+    rollover.claim('s1');
+    let completed = false;
+    const recovery = rollover.tryRecover('s1', { reason: 'context-overflow', message: 'prompt too long' })
+      .then(result => { completed = true; return result; });
+    await vi.waitFor(() => expect(onRebuilt).toHaveBeenCalledOnce());
+    expect(deps.replayUserMessage).toHaveBeenCalledOnce();
+    expect(completed).toBe(false);
+    gate.resolve();
+    await expect(recovery).resolves.toBe(true);
   });
 
   it.each(['slack-hook', 'telegram', undefined, 'bound', 'detached-active'])(
