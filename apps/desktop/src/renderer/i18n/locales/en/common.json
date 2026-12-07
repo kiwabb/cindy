@@ -12796,14 +12796,14 @@
     "automations": {
       "autonomous": {
         "title": "Proactive chat",
-        "description": "Eligible every five minutes outside 00:00–08:00 Shanghai time. Up to six autonomous messages a day. Greeting and fictional plan sharing can be enabled separately.",
+        "description": "Proactive chat runs on this computer. Before enabling it on another computer, turn it off on the old one. Eligible every five minutes outside 00:00–08:00 Shanghai time, with up to six messages a day. Greetings and fictional plan sharing can be enabled separately.",
         "greeting": "Occasional greetings",
         "sharing": "Share fictional plans",
         "contextual": "Follow up on personal context",
         "contextualDescription": "Allow wishes, important dates, unfinished topics and emotions to be provided to your selected model for proactive chats. You can turn this off at any time.",
         "pause": "Pause",
         "resume": "Resume",
-        "homeChanged": "Autonomous messages are available in local mode only.",
+        "homeChanged": "This buddy's home computer is elsewhere or cannot be confirmed. Proactive chat cannot be changed here.",
         "error": "Could not load or save these settings."
       },
       "followUp": {

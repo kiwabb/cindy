@@ -12892,14 +12892,14 @@
     "automations": {
       "autonomous": {
         "title": "Conversa proativa",
-        "description": "A cada cinco minutos fora do silêncio das 00:00 às 08:00, hora de Xangai. Até seis mensagens espontâneas por dia. As saudações e os planos fictícios podem ser ativados separadamente.",
+        "description": "A conversa proativa funciona neste computador. Antes de a ativar noutro, desative-a no computador anterior. A cada cinco minutos, fora do silêncio das 00:00 às 08:00, hora de Xangai, é avaliado se será enviada uma mensagem, até seis por dia. As saudações e os planos fictícios podem ser ativados separadamente.",
         "greeting": "Cumprimentos ocasionais",
         "sharing": "Partilhar planos fictícios",
         "contextual": "Retomar assuntos pessoais",
         "contextualDescription": "Permita que desejos, datas importantes, assuntos pendentes e emoções sejam fornecidos ao modelo selecionado para conversas proativas. Pode desativar esta opção a qualquer momento.",
         "pause": "Pausar",
         "resume": "Retomar",
-        "homeChanged": "As mensagens espontâneas só estão disponíveis no modo local.",
+        "homeChanged": "O computador principal deste amigo está noutro local ou não pode ser confirmado. Não é possível alterar a conversa proativa aqui.",
         "error": "Não foi possível carregar ou guardar as definições."
       },
       "title": "Automatizações",

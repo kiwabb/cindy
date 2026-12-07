@@ -62,8 +62,8 @@ function supportsFollowUpRoute(route: UtilityTextDispatchRoute) {
 
 function isHome(botId: string) {
   const view = companionHomes.snapshot();
-  return !view.demotedBotIds.includes(botId) && (!view.enabled || !!view.selfDeviceId &&
-    view.actors.some(actor => actor.externalId === botId && actor.homeDeviceId === view.selfDeviceId));
+  return !companionHomes.isShadowed(botId) && (!view.enabled || companionHomes.ownerScope() === activeOwnerScopeKey() &&
+    !!view.selfDeviceId && view.actors.some(actor => actor.externalId === botId && actor.homeDeviceId === view.selfDeviceId));
 }
 
 export async function createCompanionFollowUp(
@@ -492,9 +492,10 @@ async function fireCompanionOutreach(botId: string, request: OutreachRequest, ct
   }
 }
 
-// Native home snapshots do not fence claims across devices.
+// This is a local decision, not a cross-device claim: partitions and older
+// clients cannot be fenced. Users must disable the old computer before moving.
 function hasLocalAutonomousHome(botId: string) {
-  return getActiveAppSession().mode === 'local' && !companionHomes.snapshot().enabled && isHome(botId);
+  return isHome(botId);
 }
 
 export async function companionAutonomousSettings(
@@ -510,6 +511,7 @@ export async function companionAutonomousSettings(
     const current = await readAutonomousSettings(root, botId) ?? {
       greeting: false, sharing: false, contextual: false, paused: false,
     };
+    if (!isDataOwnerBroadcastScopeCurrent(scope)) throw new Error('Companion is unavailable');
     const canEdit = hasLocalAutonomousHome(botId);
     if (!update) return { ...current, homeChanged: !canEdit, canEdit };
     if (!canEdit) throw new Error('Autonomous messages require a local companion home');
@@ -540,8 +542,7 @@ export function startCompanionAutonomous(roll = autonomousTickHit) {
   let lastTick: number | undefined;
   const tick = async () => {
     const startsAt = autonomousTickStart(Date.now());
-    if (new Date(startsAt + 8 * HOUR).getUTCHours() < 8 || lastTick === startsAt || !current() || running ||
-        getActiveAppSession().mode !== 'local' || companionHomes.snapshot().enabled) return;
+    if (new Date(startsAt + 8 * HOUR).getUTCHours() < 8 || lastTick === startsAt || !current() || running) return;
     lastTick = startsAt;
     running = true;
     try {
@@ -562,47 +563,47 @@ export function startCompanionAutonomous(roll = autonomousTickHit) {
     const initial = await readAutonomousSettings(root, botId);
     if (!initial || initial.paused || (!initial.greeting && !initial.sharing && !initial.contextual) ||
         !hasLocalAutonomousHome(botId)) return;
-    const localHome = botProfileDir(root, botId);
-    const planReader = createCompanionLifeScheduleReader({
-      ownerRoot: root, botHome: localHome, isCurrent: () => current() && hasLocalAutonomousHome(botId),
-    });
-    const key = 'autonomous:' + startsAt;
-    const eligible = async () => {
-      if (!current() || !hasLocalAutonomousHome(botId) || autonomousTickStart(Date.now()) !== startsAt) return false;
-      const settings = await readAutonomousSettings(root, botId);
-      return JSON.stringify(settings) === JSON.stringify(initial);
-    };
-    // Match the canonical chat runtime, which uses the accepted profile snapshot.
-    const activeProfile = await readTarget(botId);
-    if (!activeProfile || activeProfile.profileVersion !== activeProfile.version) return;
-    const identity = activeProfile.activeIdentity?.trim();
-    if (!identity) return;
-    const contextual = initial.contextual;
-    const oldRoll = roll(root, botId, startsAt);
-    if (!contextual && !oldRoll) return;
-    let share = !contextual && initial.sharing ? await planReader(identity) : undefined;
-    if (share?.timezone !== 'Asia/Shanghai') share = undefined;
-    if (!contextual && !share && !initial.greeting) return;
-    const kind = contextual ? 'contextual' : share ? 'sharing' : 'greeting';
     let homeChanged = false;
     const unsubscribe = companionHomes.onChange(() => { homeChanged ||= !hasLocalAutonomousHome(botId); });
-    const request: OutreachRequest = {
-      key,
-      occurredAt: startsAt, expiresAt: startsAt + AUTONOMOUS_TICK_MS,
-      label: kind,
-      kind, identity, topic: share?.activity ?? '',
-      async authorized() {
-        if (homeChanged || !await eligible()) return false;
-        const live = await readTarget(botId);
-        if (!live || live.id !== activeProfile.id || live.profileVersion !== activeProfile.profileVersion ||
-            live.profileVersion !== live.version || live.activeIdentity?.trim() !== identity) return false;
-        if (!share) return true;
-        const active = await planReader(identity);
-        return !!active && active.date === share.date && active.start === share.start &&
-          active.end === share.end && active.activity === share.activity;
-      },
-    };
     try {
+      const localHome = botProfileDir(root, botId);
+      const planReader = createCompanionLifeScheduleReader({
+        ownerRoot: root, botHome: localHome, isCurrent: () => current() && hasLocalAutonomousHome(botId),
+      });
+      const key = 'autonomous:' + startsAt;
+      const eligible = async () => {
+        if (!current() || !hasLocalAutonomousHome(botId) || autonomousTickStart(Date.now()) !== startsAt) return false;
+        const settings = await readAutonomousSettings(root, botId);
+        return JSON.stringify(settings) === JSON.stringify(initial);
+      };
+      // Match the canonical chat runtime, which uses the accepted profile snapshot.
+      const activeProfile = await readTarget(botId);
+      if (!activeProfile || activeProfile.profileVersion !== activeProfile.version) return;
+      const identity = activeProfile.activeIdentity?.trim();
+      if (!identity) return;
+      const contextual = initial.contextual;
+      const oldRoll = roll(root, botId, startsAt);
+      if (!contextual && !oldRoll) return;
+      let share = !contextual && initial.sharing ? await planReader(identity) : undefined;
+      if (share?.timezone !== 'Asia/Shanghai') share = undefined;
+      if (!contextual && !share && !initial.greeting) return;
+      const kind = contextual ? 'contextual' : share ? 'sharing' : 'greeting';
+      const request: OutreachRequest = {
+        key,
+        occurredAt: startsAt, expiresAt: startsAt + AUTONOMOUS_TICK_MS,
+        label: kind,
+        kind, identity, topic: share?.activity ?? '',
+        async authorized() {
+          if (homeChanged || !await eligible()) return false;
+          const live = await readTarget(botId);
+          if (!live || live.id !== activeProfile.id || live.profileVersion !== activeProfile.profileVersion ||
+              live.profileVersion !== live.version || live.activeIdentity?.trim() !== identity) return false;
+          if (!share) return true;
+          const active = await planReader(identity);
+          return !!active && active.date === share.date && active.start === share.start &&
+            active.end === share.end && active.activity === share.activity;
+        },
+      };
       const result = await fireCompanionOutreach(botId, request, {
         runId: randomUUID(), firedAt: Date.now(), signal: controller.signal,
       });
