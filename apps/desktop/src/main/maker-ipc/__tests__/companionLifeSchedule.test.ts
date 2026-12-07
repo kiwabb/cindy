@@ -3,7 +3,7 @@ import { mkdtemp, mkdir, rm, symlink, writeFile } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
-import { createCompanionLifeDayReader, createCompanionLifeScheduleReader } from '../companionLifeSchedule';
+import { createCompanionLifeContextReader, createCompanionLifeDayReader, createCompanionLifeScheduleReader } from '../companionLifeSchedule';
 import { addOptionalScheduleDetails } from '../../companion-life-context/scheduleOutput.mjs';
 
 const soul = 'The companion likes illustration.';
@@ -47,12 +47,17 @@ describe('companion life schedule input', () => {
     const read = reader();
     const readDay = createCompanionLifeDayReader({ ownerRoot: root, botHome: home, now: () => now, isCurrent: () => true });
     expect(await readDay(soul)).toEqual({ date: '2026-11-20', timezone, activities });
+    const readContext = createCompanionLifeContextReader({ ownerRoot: root, botHome: home, now: () => now, isCurrent: () => true });
+    expect(await readContext(soul)).toMatchObject({ date: '2026-11-20', activity: 'rest', activities });
+    expect(await readContext('Changed persona')).toBeUndefined();
     expect(await readDay('Changed persona')).toBeUndefined();
     expect(await read(soul)).toMatchObject({ date: '2026-11-20', activity: 'rest' });
     now = new Date('2026-11-20T01:00:00Z');
     expect(await read(soul)).toMatchObject({ date: '2026-11-20', activity: 'sketch' });
+    expect(await readContext(soul)).toMatchObject({ date: '2026-11-20', activity: 'sketch', activities });
     now = new Date('2026-11-20T16:00:00Z');
     expect(await read(soul)).toBeUndefined();
+    expect(await readContext(soul)).toBeUndefined();
     expect(await readDay(soul)).toBeUndefined();
     await save('2026-11-21');
     expect(await readDay(soul)).toEqual({ date: '2026-11-21', timezone, activities });

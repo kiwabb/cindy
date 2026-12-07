@@ -1,7 +1,7 @@
 import { applyProjectDirectoriesForTurn } from '../projectDirectoryRuntime.js';
 import { createOneShotUsageRecorder } from '../usage/auxiliaryUsage.js';
 import { attachmentPreservation, attachmentStorageRoots } from './oversized-attachment-recovery.js';
-import { createCompanionLifeScheduleReader } from '../maker-ipc/companionLifeSchedule.js';
+import { createCompanionLifeContextReader } from '../maker-ipc/companionLifeSchedule.js';
 import { createCodexLocalModelSink } from './codexLocalModelSink.js';
 import { createCodexSpawnConfig, createCodexRoutingSignature } from './codexSpawnConfigCore.js';
 import { refreshCodexGatewayRuntime } from './codexGatewayRefresh.js';
@@ -2512,7 +2512,7 @@ export function getMaker(): Maker {
         const folder = await readBotProfileFolder(ownerRoot, botId);
         return {
           homeDir,
-          readLifeSchedule: createCompanionLifeScheduleReader({
+          readLifeSchedule: createCompanionLifeContextReader({
             ownerRoot,
             botHome: homeDir,
             isCurrent: () => !isAppSessionBoundaryPending() && activeOwnerScopeKey() === owner,

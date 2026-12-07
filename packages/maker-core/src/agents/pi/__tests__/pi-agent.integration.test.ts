@@ -468,6 +468,11 @@ describe.skipIf(!piAvailable)('PiAgent integration (real pi binary + fake gatewa
         [TASK_SYSTEM_PROMPT]: 'FIXTURE_STATIC_TASK_FRAGMENT',
         readPiCompanionLifeSlot: async () => ({
           date: '2026-11-20', timezone: 'UTC', start: '10:00', end: '11:00', activity: 'FIXTURE_SCHEDULE', outfit: 'FIXTURE_OUTFIT', location: 'FIXTURE_LOCATION',
+          activities: Array.from({ length: 24 }, (_, hour) => ({
+            start: `${String(hour).padStart(2, '0')}:00`,
+            end: `${String(hour + 1).padStart(2, '0')}:00`,
+            activity: `FULL_DAY_${hour}_` + 'x'.repeat(190),
+          })),
         }),
         botRuntimeProfile: {
           botId: 'fixture', profileVersion: 1, projectContext: true, piOwnerPrivateChat: true,
@@ -485,7 +490,7 @@ describe.skipIf(!piAvailable)('PiAgent integration (real pi binary + fake gatewa
         return JSON.parse(seenRequests.at(-1)!.body);
       };
       await vi.waitFor(() => expect(handle!.supportsHostTurnContext).toBe(true));
-      const memory = 'PRIVATE_TURN_CANARY';
+      const memory = 'PRIVATE_TURN_CANARY' + 'm'.repeat(4000);
       const firstRequest = seenRequests.length;
       scriptedResponses.push(anthropicToolUseBody('read', { path: fixtureFile }), anthropicStreamBody('fixture reply'));
       await send('first private turn', memory);
@@ -494,6 +499,7 @@ describe.skipIf(!piAvailable)('PiAgent integration (real pi binary + fake gatewa
       for (const request of requests) {
         expect(JSON.stringify(request.system)).toContain(memory);
         expect(JSON.stringify(request.system)).toContain('FIXTURE_SCHEDULE');
+        expect(JSON.stringify(request.system)).toContain('FULL_DAY_23_');
         expect(JSON.stringify(request.system)).toContain('FIXTURE_OUTFIT');
         expect(JSON.stringify(request.system)).toContain('FIXTURE_LOCATION');
         expect(JSON.stringify(request.system)).toContain('FIXTURE_STATIC_TASK_FRAGMENT');
@@ -1415,6 +1421,11 @@ describe.skipIf(!piAvailable)('PiAgent integration (real pi binary + fake gatewa
           return available ? {
             date: '2026-11-20', timezone: 'Asia/Shanghai', start: '09:00', end: '10:00',
             activity: 'Illustration slot marker <plan>',
+            activities: [
+              { start: '00:00', end: '09:00', activity: 'Morning marker' },
+              { start: '09:00', end: '10:00', activity: 'Illustration slot marker <plan>' },
+              { start: '10:00', end: '24:00', activity: 'Later activity marker' },
+            ],
           } : undefined;
         },
         sessionId: 'companion-identity', workingDir, model: 'pi-test-model', providerId: 'xd',
@@ -1476,7 +1487,8 @@ describe.skipIf(!piAvailable)('PiAgent integration (real pi binary + fake gatewa
           expect(ownerClock).not.toContain('America/Los_Angeles');
           expect(system(body)).toMatch(/<companion_milestone>[\s\S]+?7 elapsed days/);
           expect(system(body)).toContain('<companion_relationship_tone>');
-          expect(system(body)).toContain('not a completed action');
+          expect(system(body)).toContain('recent conversation');
+          expect(system(body)).toContain('Later activity marker');
           expect(system(body)).toContain('Illustration slot marker');
           expect(system(body)).not.toContain('<plan>');
         }
@@ -1507,6 +1519,7 @@ describe.skipIf(!piAvailable)('PiAgent integration (real pi binary + fake gatewa
         const next = await send('back to owner chat without trusted desktop receipt', 'user', false);
         expect(slotReads).toBe(2);
         expect(system(next)).toMatch(/^You are the companion described/);
+        expect(system(next)).toContain('recent conversation');
         expect(JSON.stringify(next)).not.toContain('Illustration slot marker');
         expect(system(next)).not.toContain('<companion_owner_clock>');
         expect(system(next)).not.toContain('<companion_milestone>');

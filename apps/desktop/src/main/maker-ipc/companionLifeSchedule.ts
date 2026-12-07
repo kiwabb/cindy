@@ -139,6 +139,20 @@ export function createCompanionLifeScheduleReader(input: ScheduleReaderOptions) 
   };
 }
 
+/** Full, owner-bound day and current slot for local Pi private chat. */
+export function createCompanionLifeContextReader(input: Omit<ScheduleReaderOptions, 'readScene'>) {
+  const read = createValidatedScheduleReader(input);
+  return async (soul: string) => {
+    const snapshot = await read(soul);
+    if (!snapshot || !input.isCurrent()) return;
+    return {
+      ...snapshot.current,
+      activities: snapshot.activities.map(({ start, end, activity, outfit, location }) =>
+        ({ start, end, activity, outfit, location })),
+    };
+  };
+}
+
 export function createCompanionLifeDayReader(input: Omit<ScheduleReaderOptions, 'readScene'>) {
   const read = createValidatedScheduleReader(input);
   return async (soul: string) => {
