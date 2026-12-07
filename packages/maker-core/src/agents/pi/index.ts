@@ -47,6 +47,7 @@ import { findPiCloudContextFile, piCloudContextDisplayPath } from './startup-con
 import { scanPiSessionJsonl } from './session-jsonl-scan.js';
 
 const PI_COMPANION_CONTEXT_IO_MS = 1500;
+const PI_COMPANION_SCHEDULE_MAX_CHARS = 32_768;
 
 async function awaitPiCompanionContextIO<T>(work: Promise<T>, onTimeout: () => T): Promise<T> {
   let timer: ReturnType<typeof setTimeout> | undefined;
@@ -8374,7 +8375,7 @@ export class PiAgent extends BaseAgent {
                 let schedule = companion && !remote && !hosted && readSchedule
                   ? await awaitPiCompanionContextIO(Promise.resolve().then(readSchedule).catch(() => undefined), () => undefined)
                   : undefined;
-                if (schedule && (memory?.text.length ?? 0) + JSON.stringify(schedule).length > HOST_TURN_CONTEXT_TEXT_LIMIT) {
+                if (schedule && JSON.stringify(schedule).length > PI_COMPANION_SCHEDULE_MAX_CHARS) {
                   schedule = undefined;
                 }
                 const localCompanionTurn = companion && !remote && !hosted && !managedPackageRoute.accepted
@@ -8382,8 +8383,7 @@ export class PiAgent extends BaseAgent {
                 const now = Date.now();
                 const timezone = opts.piCompanionCharacterTimezone;
                 const clock = localCompanionTurn && timezone ? samplePiCompanionCharacterClock(now, timezone) : undefined;
-                const availableChars = HOST_TURN_CONTEXT_TEXT_LIMIT - (memory?.text.length ?? 0)
-                  - (schedule ? JSON.stringify(schedule).length : 0);
+                const availableChars = HOST_TURN_CONTEXT_TEXT_LIMIT - (memory?.text.length ?? 0);
                 const clockSize = clock ? JSON.stringify(clock).length : 0;
                 const characterClock = clockSize <= availableChars ? clock : undefined;
                 const ownerTimezone = opts.piCompanionOwnerTimezone;

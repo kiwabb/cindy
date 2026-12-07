@@ -2133,9 +2133,10 @@ export interface StartSessionOptions {
   readPiCompanionMilestone?: (today: string) => number | undefined;
   /** Opt-in, owner-bound tone read; the underlying scores never leave Main. */
   readPiCompanionRelationshipTone?: (now: number) => Promise<'getting-close' | 'warm' | 'bonded' | undefined>;
-  /** Host-only current-slot reader for local Pi owner chat. Never accepts a renderer path. */
+  /** Host-only current slot and day for local Pi owner chat. Never accepts a renderer path. */
   readPiCompanionLifeSlot?: () => Promise<{
     date: string; timezone: string; start: string; end: string; activity: string; outfit?: string; location?: string;
+    activities?: Array<{ start: string; end: string; activity: string; outfit?: string; location?: string }>;
   } | undefined>;
   /**
    * Host-owned Skills mounted for this session only, such as Cindy's 「群协作」 Skill for the task of a
