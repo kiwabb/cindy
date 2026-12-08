@@ -671,7 +671,7 @@ it.skipIf(process.platform !== 'darwin' && process.platform !== 'win32').each([
     let nativePath = sourcePath;
     let nativeLeaf = 'base';
     let leased = false;
-    const stage = async (input: { prompt: string; hostTurnContext?: { text: string }; beforeDispatch?: () => Promise<void> }) => {
+    const stage = async (input: { hostTurnContext?: { text: string }; beforeDispatch?: () => Promise<void> }) => {
       if (scenario === 'lost-wish-reply' || scenario === 'memory-revoked') {
         expect(input.hostTurnContext?.text).toBe('Fixture private memory');
       } else {
