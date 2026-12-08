@@ -508,6 +508,7 @@ describe.skipIf(!piAvailable)('PiAgent integration (real pi binary + fake gatewa
         sessionId: 'companion-native-stage', workingDir, model: 'pi-test-model',
         onPiCompanionWriterSpawned: registerWriter,
         permissionMode: 'bypassPermissions', botProfilePrompt: 'You are a companion.',
+        readPiCompanionRelationshipTone: async () => 'warm' as const,
         readPiCompanionLifeSlot: async () => ({
           date: '2026-11-20', timezone: 'UTC', start: '10:00', end: '11:00', activity: 'STAGE_SCHEDULE',
           activities: Array.from({ length: 24 }, (_, hour) => ({
@@ -586,6 +587,9 @@ describe.skipIf(!piAvailable)('PiAgent integration (real pi binary + fake gatewa
       expect(JSON.stringify(request.system)).toContain('STAGE_SCHEDULE');
       expect(JSON.stringify(request.system)).toContain('STAGE_DAY_23');
       expect(JSON.stringify(request.system)).toContain('AUTHORIZED_STAGE_MEMORY');
+      expect(JSON.stringify(request.system)).toContain('<companion_relationship_tone>');
+      expect(JSON.stringify(request.system)).toContain('Speak with easy warmth and familiarity when it fits.');
+      expect(JSON.stringify(request.messages)).not.toContain('<companion_relationship_tone>');
       expect(JSON.stringify(request.messages)).not.toContain('AUTHORIZED_STAGE_MEMORY');
       expect(JSON.stringify(request.messages)).toContain('Earlier conversation for this companion');
       expect(path.dirname(stage.forkPath)).toBe(path.dirname(stage.sourcePath));
@@ -672,6 +676,7 @@ describe.skipIf(!piAvailable)('PiAgent integration (real pi binary + fake gatewa
       const options = {
         sessionId: 'companion-empty-native', workingDir, model: 'pi-test-model', permissionMode: 'ask' as const,
         botProfilePrompt: 'You are the empty-session companion.',
+        readPiCompanionRelationshipTone: async () => 'bonded' as const,
         readPiCompanionLifeSlot: async () => ({
           date: '2026-11-20', timezone: 'UTC', start: '10:00', end: '11:00', activity: 'EMPTY_DAY_ACTIVITY',
         }),
@@ -741,6 +746,9 @@ describe.skipIf(!piAvailable)('PiAgent integration (real pi binary + fake gatewa
       expect(JSON.stringify(request.system)).toContain('EMPTY_PROJECT_CONTEXT');
       expect(JSON.stringify(request.system)).toContain('EMPTY_DAY_ACTIVITY');
       expect(JSON.stringify(request.system)).toContain('EMPTY_AUTHORIZED_MEMORY');
+      expect(JSON.stringify(request.system)).toContain('<companion_relationship_tone>');
+      expect(JSON.stringify(request.system)).toContain('Use relaxed warmth and comfortable shorthand grounded in shared history.');
+      expect(JSON.stringify(request.messages)).not.toContain('<companion_relationship_tone>');
       const rows = readFileSync(stage.forkPath, 'utf8').trimEnd().split('\n').map(line => JSON.parse(line));
       expect(rows[0]).toMatchObject({ type: 'session', version: 3 });
       expect(rows[0]).not.toHaveProperty('parentSession');
@@ -750,6 +758,13 @@ describe.skipIf(!piAvailable)('PiAgent integration (real pi binary + fake gatewa
       expect(rows.find(entry => entry.id === stage.forkLeafId)).toMatchObject({
         type: 'context_edit', targetId: stage.triggerEntryId, replacement: null,
       });
+      const withoutToneIndex = seenRequests.length;
+      const { readPiCompanionRelationshipTone: _readTone, ...optionsWithoutTone } = options;
+      const withoutTone = await agent.stageCompanionProactiveEmpty(optionsWithoutTone, {
+        prompt: 'EMPTY_NO_TONE_TRIGGER', signal: new AbortController().signal, tempRoot,
+      });
+      expect(JSON.stringify(JSON.parse(seenRequests[withoutToneIndex]!.body))).not.toContain('<companion_relationship_tone>');
+      await withoutTone.discard();
       resumed = await agent.startSession({ ...options, resumeSessionId: stage.forkPath });
       const active = resumed;
       const done = (async () => {
@@ -792,7 +807,17 @@ describe.skipIf(!piAvailable)('PiAgent integration (real pi binary + fake gatewa
     let source: AgentSessionHandle | undefined;
     let offline: AgentSessionHandle | undefined;
     try {
-      const options = { sessionId: 'companion-offline', workingDir, model: 'pi-test-model', permissionMode: 'ask' as const };
+      const options = {
+        sessionId: 'companion-offline', workingDir, model: 'pi-test-model', permissionMode: 'ask' as const,
+        readPiCompanionRelationshipTone: async () => 'bonded' as const,
+        botProfilePrompt: 'You are an offline companion.',
+        botRuntimeProfile: {
+          botId: 'offline-fixture', profileVersion: 1, projectContext: true, piOwnerPrivateChat: true as const,
+          skillPolicy: { mode: 'inherit' as const, configured: [], catalog: [] },
+          mcpPolicy: { mode: 'inherit' as const, configured: [], catalog: [] },
+          toolsetPolicy: { mode: 'inherit' as const, configured: [], catalog: [] },
+        },
+      };
       source = await agent.startSession(options);
       const active = source;
       const done = (async () => {
@@ -842,6 +867,9 @@ describe.skipIf(!piAvailable)('PiAgent integration (real pi binary + fake gatewa
       const request = JSON.parse(seenRequests[requestIndex]!.body);
       expect(request.tools ?? []).toHaveLength(0);
       expect(JSON.stringify(request.system)).toContain('OFFLINE_PROJECT_CONTEXT');
+      expect(JSON.stringify(request.system)).toContain('<companion_relationship_tone>');
+      expect(JSON.stringify(request.system)).toContain('Use relaxed warmth and comfortable shorthand grounded in shared history.');
+      expect(JSON.stringify(request.messages)).not.toContain('<companion_relationship_tone>');
       expect(JSON.stringify(request.messages)).toContain('Offline source history');
       const header = JSON.parse(readFileSync(stage.forkPath, 'utf8').split('\n')[0]!);
       expect(header.parentSession).toBe(original.path);
@@ -2027,7 +2055,7 @@ describe.skipIf(!piAvailable)('PiAgent integration (real pi binary + fake gatewa
         const wire = JSON.stringify(resumed);
         expect(wire).toContain('first turn in existing history');
         expect(wire).not.toMatch(/You are (an expert|a) coding assistant/);
-        const automation = await send('scheduled work in the same task', 'scheduler');
+        const automation = await send('[Cindy internal proactive turn]\nscheduled work in the same task', 'scheduler');
         expect(system(automation)).toMatch(/^You are (an expert|a) coding assistant/);
         expect(system(automation)).not.toContain('You are the companion described');
         expect(system(automation)).not.toContain('<companion_life_plan>');
@@ -2037,7 +2065,7 @@ describe.skipIf(!piAvailable)('PiAgent integration (real pi binary + fake gatewa
         expect(system(automation)).not.toContain('<companion_relationship_tone>');
         expect(slotReads).toBe(1);
         available = false;
-        const next = await send('back to owner chat without trusted desktop receipt', 'user', false);
+        const next = await send('[Cindy internal proactive turn]\nback to owner chat without trusted desktop receipt', 'user', false);
         expect(slotReads).toBe(2);
         expect(system(next)).toMatch(/^You are the companion described/);
         expect(system(next)).toContain('recent conversation');

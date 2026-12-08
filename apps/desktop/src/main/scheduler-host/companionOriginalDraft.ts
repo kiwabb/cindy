@@ -27,6 +27,7 @@ interface DraftAuthorization {
 export interface PreparedDraft {
   candidate: OriginalOutreach;
   afterWish?(capability: WishFallbackCapability): Promise<PreparedDraft | null>;
+  emotion?: { sentiment: 'positive' | 'neutral' | 'negative'; observedAt: number };
   thread?: { topic: string; eventId: string; summary: string; completedAt: number };
   isCurrent(): Promise<boolean>;
 }
@@ -66,18 +67,22 @@ export async function prepareOriginalCompanionDraft(
     const thread = candidate?.kind === 'random'
       ? recentCompanionThread(affect.timeline.filter(event => event.followUp), input.now)
       : undefined;
-    return { candidate, thread: thread?.topic ? thread : undefined };
+    const latest = affect.timeline.at(-1);
+    const emotion = latest && latest.completedAt >= input.now - 24 * 60 * 60 * 1000
+      ? { sentiment: latest.sentiment, observedAt: latest.completedAt } : undefined;
+    return { candidate, thread: thread?.topic ? thread : undefined, emotion };
   }
   if ((await readReceipt())?.status !== 'open') return null;
   const selected = await select();
-  const { candidate, thread } = selected;
+  const { candidate, thread, emotion } = selected;
   if (!candidate || (await readReceipt())?.status !== 'open') return null;
   const isCurrent = async () => JSON.stringify(await select()) === JSON.stringify(selected);
-  if (candidate.kind !== 'wish') return { candidate, thread, isCurrent };
+  if (candidate.kind !== 'wish') return { candidate, thread, emotion, isCurrent };
 
   const wishId = candidate.id;
   return {
     candidate,
+    emotion,
     isCurrent,
     async afterWish(capability) {
       const receipt = await readReceipt();
@@ -94,6 +99,7 @@ export async function prepareOriginalCompanionDraft(
           latest.wishId !== wishId || latest.attemptId !== attemptId) return null;
       return {
         candidate: fallback.candidate,
+        emotion: fallback.emotion,
         thread: fallback.thread,
         async isCurrent() {
           assertPublisherCurrent();

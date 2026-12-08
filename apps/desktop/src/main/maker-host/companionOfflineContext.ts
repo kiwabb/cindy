@@ -32,9 +32,11 @@ function readDirectoryList(raw: string): string[] | null {
 }
 
 /** Project the same shards the ordinary one-time migration would open, without writing them. */
-async function readLegacyMemoryIndex(root: string, botId: string, assertCurrent: () => void): Promise<string> {
+async function readLegacyMemoryRecords(root: string, botId: string, assertCurrent: () => void,
+  assertBinding?: () => Promise<void>) {
   const scope = buildBotMemoryScopeKey(botId);
   return withLegacyMemoryAccess(scope, async () => {
+    await assertBinding?.();
     assertCurrent();
     const home = botProfileMemoryDir(root, botId);
     const legacy = path.join(root, 'maker-memory', memoryScopeDirName(scope));
@@ -50,7 +52,7 @@ async function readLegacyMemoryIndex(root: string, botId: string, assertCurrent:
       throw error;
     });
     assertCurrent();
-    if (migrated) return formatMemoryIndex(homeRecords);
+    if (migrated) return homeRecords;
     const legacyEntries = await readdir(legacy, { withFileTypes: true }).catch(error => {
       if ((error as NodeJS.ErrnoException).code === 'ENOENT') return [];
       throw error;
@@ -62,8 +64,80 @@ async function readLegacyMemoryIndex(root: string, botId: string, assertCurrent:
     assertCurrent();
     const records = [...homeRecords, ...oldRecords.filter(record => copyable.has(record.filename) && !occupied.has(record.filename))];
     records.sort((a, b) => a.frontmatter.type.localeCompare(b.frontmatter.type) || a.slug.localeCompare(b.slug));
-    return formatMemoryIndex(records);
+    return records;
   });
+}
+
+/**
+ * Read only this canonical companion's legacy Bot Home memory. Project-scoped
+ * memories and protected stores require their own runtime authorization.
+ */
+export async function readPiCompanionOutreachMemory(
+  sessionId: string,
+  assertOwner: () => void,
+): Promise<string | undefined> {
+  assertOwner();
+  const owner = activeOwnerScopeKey();
+  const ownerId = getActiveAppSession().dataOwnerId;
+  if (!ownerId) return undefined;
+  const db = getDbClient().drizzle;
+  const root = ownerScopedUserDataPath();
+  const routeCurrent = captureSessionProviderStamp(sessionId);
+  const assertCurrent = () => {
+    assertOwner();
+    if (isAppSessionBoundaryPending() || activeOwnerScopeKey() !== owner ||
+        getActiveAppSession().dataOwnerId !== ownerId || getDbClient().drizzle !== db || !routeCurrent()) {
+      throw new Error('COMPANION_SCOPE_CHANGED');
+    }
+  };
+  const readBinding = async () => {
+    assertCurrent();
+    const [row] = await db.select({ session: sessions, link: botSessionLinks, profile: botProfiles, version: botProfileVersions })
+      .from(sessions)
+      .innerJoin(botSessionLinks, eq(botSessionLinks.sessionId, sessions.id))
+      .innerJoin(botProfiles, eq(botProfiles.id, botSessionLinks.botId))
+      .innerJoin(botProfileVersions, and(eq(botProfileVersions.botId, botProfiles.id), eq(botProfileVersions.version, botSessionLinks.profileVersion)))
+      .where(and(eq(sessions.id, sessionId), eq(sessions.source, 'bot'), eq(sessions.status, 'active'),
+        eq(botSessionLinks.role, 'canonical'), isNull(botSessionLinks.archivedAt), eq(botProfiles.status, 'active'),
+        eq(botProfiles.canonicalSessionId, sessions.id)))
+      .limit(1);
+    assertCurrent();
+    return row;
+  };
+  const binding = await readBinding();
+  if (!binding || binding.session.id !== sessionId || binding.session.source !== 'bot' ||
+      binding.session.status !== 'active' || binding.session.agentKind !== 'pi' || binding.session.remoteHostId ||
+      binding.session.agentDeviceId || binding.link.role !== 'canonical' || binding.link.archivedAt != null ||
+      !binding.profile.id.trim() || binding.link.botId !== binding.profile.id ||
+      binding.profile.status !== 'active' || binding.profile.canonicalSessionId !== sessionId ||
+      binding.profile.currentVersion !== binding.link.profileVersion ||
+      binding.version.version !== binding.link.profileVersion) return undefined;
+  let config: unknown;
+  try { config = JSON.parse(binding.version.capabilitiesJson); } catch { return undefined; }
+  if (!config || typeof config !== 'object' || Array.isArray(config)) return undefined;
+  const capabilities = config as Record<string, unknown>;
+  if (capabilities.memory === false || readBotProjectMode(capabilities)) return undefined;
+  const fingerprint = JSON.stringify(binding);
+  const assertBinding = async () => {
+    const current = await readBinding();
+    if (!current || JSON.stringify(current) !== fingerprint) throw new Error('COMPANION_SCOPE_CHANGED');
+  };
+  const records = await readLegacyMemoryRecords(root, binding.profile.id, assertCurrent, assertBinding);
+  await assertBinding();
+
+  // Match ordinary HostTurnContext recall: at most five actual body excerpts,
+  // not an index of filenames that the tool-free isolated turn cannot open.
+  const memories: Array<{ file: string; title: string; excerpt: string }> = [];
+  for (const record of records) {
+    if (record.frontmatter.type === 'digest' || !record.body.trim()) continue;
+    const item = { file: record.filename.slice(0, 240), title: record.frontmatter.title.slice(0, 160),
+      excerpt: record.body.slice(0, 500) };
+    memories.push(item);
+    if (JSON.stringify({ memories }).length > 7500) memories.pop();
+    if (memories.length === 5) break;
+  }
+  assertCurrent();
+  return memories.length ? JSON.stringify({ memories }) : undefined;
 }
 
 /**
@@ -148,7 +222,7 @@ export async function prepareColdPiCompanionOptions(
     const snapshot = await hydrateBotProfileRuntime(opts, {
       getUserName: () => getAuthState().user?.name,
       readMemoryIndex: async () => {
-        const result = await readLegacyMemoryIndex(root, profile.id, assertCurrent);
+        const result = formatMemoryIndex(await readLegacyMemoryRecords(root, profile.id, assertCurrent));
         assertCurrent();
         memoryRead = true;
         return result;
