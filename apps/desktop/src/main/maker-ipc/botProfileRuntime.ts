@@ -557,11 +557,11 @@ export async function hydrateBotProfileRuntime(
     const derived = await deps.reconcileProfileFolder(row.botId);
     if (derived) row = await readLink();
   }
-  options.assertCurrent?.();
   // Group lanes, IM channel lanes and private-chat topics are long-lived like the
   // canonical Chat and share its Profile/Home. Channel lanes and topics are
   // full-profile lanes (not chat-only).
   if (!row || !['canonical', 'delegation', 'group', 'channel', 'thread', 'routine'].includes(row.role)) return null;
+  options.assertCurrent?.();
   // A private-chat topic is the owner's own conversation, so it carries the main
   // Chat's owner-private abilities (cindy-bots-runtime.md「私聊话题」).
   const ownerChat = row.role === 'canonical' || row.role === 'thread' || row.role === 'routine';
