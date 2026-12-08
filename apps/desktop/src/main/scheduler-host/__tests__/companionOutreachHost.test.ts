@@ -17,6 +17,7 @@ import { companionHomes } from '../../companion-cloud/homes.js';
 import { runMigrationReplay } from '../../localDb/migrationRunner.js';
 import { createPrivatePlanning } from '../../companion-state/privatePlanning.js';
 import { botProfiles, botProfileVersions, botSessionLinks, messages, sessions } from '../../localDb/schema.js';
+import { messageToCamel } from '../../localDb/mapper.js';
 import { createDbClientForHandle } from '../../localDb/client/createDbClientForHandle.js';
 import { createDbTransportError, DB_TRANSPORT_OUTCOME_UNKNOWN } from '../../localDb/client/DbTransport.js';
 import { writeMessageRow, type MessageWriteBody, type MessageWriteOptions } from '../../localDb/messageWrite.js';
@@ -619,7 +620,7 @@ it.skipIf(process.platform !== 'darwin' && process.platform !== 'win32')('uses t
 // change, a profile CAS race, or a lost commit reply. No profile or network access.
 it.skipIf(process.platform !== 'darwin' && process.platform !== 'win32').each([
   ['cold', 'success'], ['live', 'success'], ['empty', 'success'],
-  ['cold', 'input'], ['cold', 'revoke'], ['cold', 'cancel'], ['cold', 'profile-cas'], ['cold', 'lost-reply'],
+  ['cold', 'input'], ['cold', 'revoke'], ['cold', 'cancel'], ['cold', 'profile-cas'], ['cold', 'lost-reply'], ['cold', 'lost-wish-reply'],
   ['cold', 'writer-busy'], ['cold', 'source-unavailable'], ['cold', 'unverified'], ['cold', 'recovery-pending'],
 ] as const)('adopts Pi %s source safely with %s', async (kind, scenario) => {
   const sqlite = new Database(':memory:');
@@ -754,10 +755,21 @@ it.skipIf(process.platform !== 'darwin' && process.platform !== 'win32').each([
     }) as DbClient['tx'];
     h.publish.mockImplementation(async (id: string, body: MessageWriteBody, options: MessageWriteOptions) => {
       const { row } = await writeMessageRow(client, id, body, options);
-      return { id: row.id, createdAt: new Date(row.createdAt).toISOString() };
+      if (scenario === 'lost-wish-reply') throw createDbTransportError(DB_TRANSPORT_OUTCOME_UNKNOWN, 'publisher reply lost after commit');
+      return messageToCamel(row);
     });
     h.generate.mockClear();
-    await companionAutonomousSettings(botId, { greeting: true });
+    const planning = scenario === 'lost-wish-reply' ? createPrivatePlanning({
+      ownerRoot: root,
+      binding: { ownerId: 'owner-fixture', botId, sessionId, ownerEpoch: 'local:fixture:1',
+        instanceId: 'fixture', deviceId: 'local' },
+      assertCurrent() {}, assertOwnerCommand() {}, assertStagedCommand() {},
+      async verifyCompletedTurn() { return false; },
+    }) : undefined;
+    if (planning) await planning.commitOwner('owner-wish', 0, {
+      action: 'put', item: { kind: 'wish', text: 'A private wish', urgency: 'high' },
+    });
+    await companionAutonomousSettings(botId, { greeting: !planning, sharing: false, contextual: !!planning });
     h.log.mockClear();
     engine = startCompanionAutonomous(() => true);
     await engine.tick();
@@ -785,11 +797,15 @@ it.skipIf(process.platform !== 'darwin' && process.platform !== 'win32').each([
     if (scenario === 'lost-reply') {
       expect(rows.find(row => row.id === 'accepted-user')?.content).toBe(JSON.stringify('Please keep this input'));
     }
-    if (scenario === 'success' || scenario === 'lost-reply') {
+    if (scenario === 'success' || scenario === 'lost-reply' || scenario === 'lost-wish-reply') {
       expect(publishAttempts).toBe(1);
       expect(pointer).toBe(forkPath);
       expect(assistant).toHaveLength(1);
       expect(assistant[0]!.content).toBe(text);
+      if (planning) {
+        expect(h.recovery).toBeNull();
+        expect((await planning.read()).items).toMatchObject([{ text: 'A private wish', surfaceCount: 1 }]);
+      }
       const proofArgs = {
         forkPath, forkLeafId: 'edit', triggerEntryId: 'trigger', assistantEntryId: 'assistant',
         responseHash: createHash('sha256').update(text).digest('hex'),

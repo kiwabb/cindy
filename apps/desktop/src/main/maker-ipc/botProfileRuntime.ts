@@ -136,6 +136,13 @@ export interface BotProfileRuntimeDeps {
    */
   listBotImChannels?: (input: { botId: string }) => readonly BotImChannel[];
   /**
+   * 每一轮组装前，把伙伴家里的文件（SOUL.md、memories/USER.md）收进数据库。
+   *
+   * 以前只在新建主任务时对账：伙伴自己改完 USER.md 后继续原来的对话，注入的
+   * 用户画像就一直是旧版本，重启应用也不会变。返回非空表示派生了新版本。
+   */
+  reconcileProfileFolder?: (botId: string) => Promise<{ from: number; to: number } | null>;
+  /**
    * 这个伙伴的队友们(除它自己之外、还启用着的伙伴)。
    *
    * 伙伴消息能力开着却不告诉它队友是谁，那条能力基本不会被触发 —— 见
@@ -530,17 +537,26 @@ export async function hydrateBotProfileRuntime(
 ): Promise<BotProfileRuntimeSnapshot | null> {
   if (!opts.id) return null;
   const db = getDbClient().drizzle;
-  const [row] = await db
-    .select({
-      botId: botSessionLinks.botId,
-      role: botSessionLinks.role,
-      routeKey: botSessionLinks.routeKey,
-      profileVersion: botSessionLinks.profileVersion,
-    })
-    .from(botSessionLinks)
-    .innerJoin(sessions, eq(sessions.id, botSessionLinks.sessionId))
-    .where(and(eq(botSessionLinks.sessionId, opts.id), eq(sessions.source, 'bot')))
-    .limit(1);
+  const readLink = async () => {
+    const [link] = await db
+      .select({
+        botId: botSessionLinks.botId,
+        role: botSessionLinks.role,
+        routeKey: botSessionLinks.routeKey,
+        profileVersion: botSessionLinks.profileVersion,
+      })
+      .from(botSessionLinks)
+      .innerJoin(sessions, eq(sessions.id, botSessionLinks.sessionId))
+      .where(and(eq(botSessionLinks.sessionId, opts.id!), eq(sessions.source, 'bot')))
+      .limit(1);
+    return link;
+  };
+  let row = await readLink();
+  // 委派子任务冻结在创建时的版本，不跟随文件改动；其余长期任务在每一轮开始前对账。
+  if (row && row.role !== 'delegation' && deps.reconcileProfileFolder) {
+    const derived = await deps.reconcileProfileFolder(row.botId);
+    if (derived) row = await readLink();
+  }
   options.assertCurrent?.();
   // Group lanes, IM channel lanes and private-chat topics are long-lived like the
   // canonical Chat and share its Profile/Home. Channel lanes and topics are

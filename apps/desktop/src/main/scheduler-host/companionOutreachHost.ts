@@ -17,6 +17,7 @@ import { getDbClient } from '../localDb/client/current.js';
 import { readBotSettingsProfile } from '../localDb/ipc/bots.js';
 import { isDbTransportOutcomeUnknown } from '../localDb/client/DbTransport.js';
 import type { UserActivitySnapshot } from '../localDb/client/tx/types.js';
+import { messageToCamel } from '../localDb/mapper.js';
 import { botProfiles, botProfileVersions, botSessionLinks, messages, sessions } from '../localDb/schema.js';
 import { getActiveCatalog } from '../maker-host/active-catalog.js';
 import { getMakerIfReady } from '../maker-host/index.js';
@@ -753,10 +754,10 @@ async function fireCompanionOutreach(botId: string, request: OutreachRequest, ct
           throw new Error('Pi companion adoption was cancelled');
         }
         if (saved) return saved;
-        const [row] = await db.select({ id: messages.id, createdAt: messages.createdAt }).from(messages)
+        const [row] = await db.select().from(messages)
           .where(and(eq(messages.sessionId, target.id), eq(messages.clientId, clientId))).limit(1);
         if (!row) throw new Error('Pi companion receipt is unavailable');
-        return { id: row.id, createdAt: new Date(row.createdAt).toISOString() };
+        return messageToCamel(row);
       } catch (error) {
         request.reportFailure?.(signal.aborted ? 'cancelled' : error instanceof PiTranscriptProofError ? 'pi-transcript-unverified'
           : error instanceof Error && (error as NodeJS.ErrnoException).code === 'PI_ADOPTION_RECOVERY_PENDING' ? 'pi-recovery-pending' : 'publication-failed');
