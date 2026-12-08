@@ -2038,6 +2038,266 @@ function makeItem(
   };
 }
 
+// Unit: the real coordinator must not adopt a fork after an enqueue/withdraw ABA,
+// or dispatch a retained user message while native/DB adoption is unresolved.
+// Existing queue tests do not hold an adoption boundary; these are the minimal
+// enqueue/withdraw and two-session interleavings for that contract.
+describe('Pi adoption input boundary', () => {
+  it('invalidates a candidate even when the newly enqueued input is withdrawn', async () => {
+    const h = createHarness();
+    const sid = 'pi-adoption-aba';
+    await h.coordinator.ensureQueueRestored(sid);
+    h.setRunning(true);
+    const revision = h.coordinator.capturePiInputRevision(sid);
+    expect(h.coordinator.isPiInputRevisionCurrent(sid, revision)).toBe(true);
+    expect(h.coordinator.isPiInputRevisionCurrent(sid, {})).toBe(false);
+    h.coordinator.enqueue(sid, makeItem('withdrawn', 'Keep this input'));
+    h.coordinator.remove(sid, 'withdrawn');
+    h.setRunning(false);
+    expect(h.coordinator.isPiInputRevisionCurrent(sid, revision)).toBe(false);
+    expect(h.coordinator.getProjection(sid).pendingQueue).toEqual([]);
+    expect(h.coordinator.tryAcquirePiAdoptionBarrier(sid, revision)).toBeNull();
+  });
+
+  it('blocks adoption while same-session input is being prepared without blocking another session', async () => {
+    const h = createHarness();
+    const sid = 'pi-input-intent';
+    const other = 'pi-input-intent-other';
+    await h.coordinator.ensureQueueRestored(sid);
+    await h.coordinator.ensureQueueRestored(other);
+    const oldRevision = h.coordinator.capturePiInputRevision(sid);
+    expect(h.coordinator.isPiInputRevisionCurrent(sid, oldRevision)).toBe(true);
+    expect(h.coordinator.isPiInputRevisionCurrent(other, oldRevision)).toBe(false);
+    const otherRevision = h.coordinator.capturePiInputRevision(other);
+    const releaseFirst = h.coordinator.beginPiInputIntent(sid);
+    const releaseSecond = h.coordinator.beginPiInputIntent(sid);
+    const currentRevision = h.coordinator.capturePiInputRevision(sid);
+    expect(h.coordinator.isPiInputRevisionCurrent(sid, oldRevision)).toBe(false);
+    expect(h.coordinator.isPiInputRevisionCurrent(sid, currentRevision)).toBe(false);
+    expect(h.coordinator.isPiInputRevisionCurrent(other, otherRevision)).toBe(true);
+    expect(h.coordinator.isPiInputRevisionCurrent(other, otherRevision)).toBe(true);
+    expect(h.coordinator.tryAcquirePiAdoptionBarrier(sid, currentRevision)).toBeNull();
+    const otherBarrier = h.coordinator.tryAcquirePiAdoptionBarrier(
+      other, h.coordinator.capturePiInputRevision(other),
+    );
+    expect(otherBarrier).not.toBeNull();
+    otherBarrier!.release();
+    releaseFirst();
+    releaseFirst();
+    expect(h.coordinator.tryAcquirePiAdoptionBarrier(sid, currentRevision)).toBeNull();
+    releaseSecond();
+    expect(h.coordinator.isPiInputRevisionCurrent(sid, oldRevision)).toBe(false);
+    expect(h.coordinator.isPiInputRevisionCurrent(sid, currentRevision)).toBe(true);
+    expect(h.coordinator.tryAcquirePiAdoptionBarrier(sid, oldRevision)).toBeNull();
+    const barrier = h.coordinator.tryAcquirePiAdoptionBarrier(sid, currentRevision);
+    expect(barrier).not.toBeNull();
+    barrier!.release();
+  });
+
+  it('retains input until release, without blocking another session; release is idempotent', async () => {
+    const h = createHarness();
+    const sid = 'pi-adoption-held';
+    await h.coordinator.ensureQueueRestored(sid);
+    await h.coordinator.ensureQueueRestored('pi-adoption-other');
+    h.sendToAgent.mockImplementation(async () => sendSuccess());
+    const revision = h.coordinator.capturePiInputRevision(sid);
+    const barrier = h.coordinator.tryAcquirePiAdoptionBarrier(sid, revision);
+    expect(barrier).not.toBeNull();
+    expect(barrier!.isCurrent()).toBe(true);
+    h.coordinator.enqueue(sid, makeItem('held', 'User input'));
+    h.coordinator.enqueue('pi-adoption-other', makeItem('other', 'Other session'));
+    await flush();
+    expect(barrier!.isCurrent()).toBe(false);
+    expect(h.coordinator.getProjection(sid).pendingQueue.map(item => item.clientId)).toEqual(['held']);
+    expect(h.persistQueueSnapshot).toHaveBeenCalledWith(sid, [
+      expect.objectContaining({ clientId: 'held', text: 'User input' }),
+    ]);
+    expect(h.sendToAgent.mock.calls.map(call => call[0])).toEqual(['pi-adoption-other']);
+    barrier!.release();
+    barrier!.release();
+    await flush();
+    expect(h.sendToAgent.mock.calls.map(call => call[0])).toEqual(['pi-adoption-other', sid]);
+  });
+
+  it('retains the recovery barrier across clear and stop until explicitly released', async () => {
+    const h = createHarness();
+    const sid = 'pi-adoption-recovery';
+    const barrier = h.coordinator.holdPiAdoptionRecoveryBarrier(sid);
+    expect(barrier).not.toBeNull();
+    await h.coordinator.ensureQueueRestored(sid);
+    h.coordinator.clearSession(sid);
+    h.coordinator.stop(sid, { keepQueue: true });
+    h.coordinator.enqueue(sid, makeItem('after-clear', 'New input'));
+    await flush();
+    expect(h.coordinator.isPiAdoptionBarrierActive(sid)).toBe(true);
+    expect(h.coordinator.getProjection(sid).pendingQueue.map(item => item.clientId)).toEqual(['after-clear']);
+    expect(h.sendToAgent).not.toHaveBeenCalled();
+    barrier!.release();
+    await flush();
+    expect(h.sendToAgent).toHaveBeenCalledOnce();
+  });
+
+  // Unit: startup recovery must retain the original queue owner rather than
+  // discard scheduler/automatic inputs or replay an already persisted row.
+  it.each(['user', 'scheduler', 'auto-resume'] as const)(
+    'retains %s input until recovery wakes the session',
+    async kind => {
+      const h = createHarness(), sid = `pi-recovery-wait-${kind}`;
+      await h.coordinator.ensureQueueRestored(sid);
+      h.sendToAgent.mockImplementationOnce(async () => {
+        throw Object.assign(new Error('PI_ADOPTION_RECOVERY_PENDING'), { code: 'PI_ADOPTION_RECOVERY_PENDING' });
+      });
+      const item = makeItem('waiting', 'Original input', kind === 'scheduler'
+        ? { origin: { kind: 'scheduler', scheduleId: 'schedule', scheduleName: 'Schedule', runId: 'run' } }
+        : kind === 'auto-resume' ? { autoResume: true } : {});
+      h.coordinator.enqueue(sid, item);
+      await flush();
+      expect(h.coordinator.getProjection(sid)).toMatchObject({
+        pendingQueue: [expect.objectContaining({ clientId: 'waiting', text: 'Original input' })],
+        recovery: null, error: null,
+      });
+      expect(h.onDiscardedQueuedMessage).not.toHaveBeenCalled();
+      expect(h.onUndispatchedUserTurn).not.toHaveBeenCalled();
+      h.coordinator.wakeSession(sid, 'idle');
+      await flush();
+      expect(h.sendToAgent).toHaveBeenCalledTimes(1);
+      h.coordinator.resumeAfterPiAdoptionRecovery(sid);
+      await flush();
+      expect(h.sendToAgent).toHaveBeenCalledTimes(2);
+      expect(h.sendToAgent.mock.calls[1]![3].persistUserMessage?.clientId).toBe('waiting');
+    },
+  );
+
+  it('keeps a persisted row as explicit recovery without automatically writing it again', async () => {
+    const h = createHarness(), sid = 'pi-recovery-persisted';
+    await h.coordinator.ensureQueueRestored(sid);
+    h.sendToAgent.mockImplementationOnce(async (sessionId, _message, _opts, sendOpts) => {
+      await persistQueuedUserMessage(sessionId, sendOpts);
+      throw new Error('PI_ADOPTION_RECOVERY_PENDING');
+    });
+    h.coordinator.enqueue(sid, makeItem('persisted', 'Original input'));
+    await flush();
+    expect(mocks.createMessage).toHaveBeenCalledTimes(1);
+    expect(h.coordinator.getProjection(sid).recovery).toMatchObject({
+      kind: 'active-turn', item: { clientId: 'persisted' },
+    });
+    h.coordinator.resumeAfterPiAdoptionRecovery(sid);
+    await flush();
+    expect(h.sendToAgent).toHaveBeenCalledOnce();
+    expect(mocks.createMessage).toHaveBeenCalledTimes(1);
+  });
+
+  it('does not restore an input withdrawn while recovery is pending', async () => {
+    const h = createHarness(), sid = 'pi-recovery-cancelled';
+    await h.coordinator.ensureQueueRestored(sid);
+    h.sendToAgent.mockImplementationOnce(async () => ({
+      kind: 'session-dispatch', source: 'test', dispatched: false,
+      reason: 'cancelled-before-dispatch', context: 'startup',
+      message: 'PI_ADOPTION_RECOVERY_PENDING',
+    }));
+    h.coordinator.enqueue(sid, makeItem('cancelled', 'Original input'));
+    await flush();
+    h.coordinator.remove(sid, 'cancelled');
+    h.coordinator.resumeAfterPiAdoptionRecovery(sid);
+    await flush();
+    expect(h.coordinator.getProjection(sid).pendingQueue).toEqual([]);
+    expect(h.sendToAgent).toHaveBeenCalledOnce();
+  });
+
+  it.each(['stop', 'clear'] as const)('does not revive input cancelled by %s', async action => {
+    const h = createHarness(), sid = `pi-recovery-${action}`;
+    await h.coordinator.ensureQueueRestored(sid);
+    h.sendToAgent.mockImplementationOnce(async () => {
+      throw new Error('PI_ADOPTION_RECOVERY_PENDING');
+    });
+    h.coordinator.enqueue(sid, makeItem('cancelled', 'Original input'));
+    await flush();
+    if (action === 'stop') h.coordinator.stop(sid);
+    else h.coordinator.clearSession(sid);
+    h.coordinator.resumeAfterPiAdoptionRecovery(sid);
+    await flush();
+    expect(h.coordinator.getProjection(sid).pendingQueue).toEqual([]);
+    expect(h.sendToAgent).toHaveBeenCalledOnce();
+  });
+
+  it('does not miss a recovery wake racing the failed startup', async () => {
+    const h = createHarness(), sid = 'pi-recovery-wake-race';
+    await h.coordinator.ensureQueueRestored(sid);
+    const pending = deferred<void>();
+    h.sendToAgent.mockImplementationOnce(async () => {
+      await pending.promise;
+      throw new Error('PI_ADOPTION_RECOVERY_PENDING');
+    });
+    h.coordinator.enqueue(sid, makeItem('racing', 'Original input'));
+    await flush();
+    h.coordinator.resumeAfterPiAdoptionRecovery(sid);
+    pending.resolve();
+    await flush();
+    expect(h.sendToAgent).toHaveBeenCalledTimes(2);
+    expect(h.sendToAgent.mock.calls[1]![3].persistUserMessage?.clientId).toBe('racing');
+  });
+
+  // Real send transaction + coordinator, unit: lazy bootstrap wraps its error in
+  // LAZY_CREATE_FAILED. The earlier direct-throw cases do not exercise that adapter.
+  it.each(['error', 'stopped'] as const)('retains input through the real %s bootstrap failure', async mode => {
+    const h = createHarness(), sid = `pi-recovery-transaction-${mode}`;
+    await h.coordinator.ensureQueueRestored(sid);
+    let waiting = true;
+    const createDbMessage = vi.fn(async () => {});
+    const session: MakerSendTransactionSession = {
+      id: sid, instanceId: 'runtime', agentKind: 'pi', workDir: '/repo',
+      remoteHostId: null, isTurnRunning: () => false,
+      send: vi.fn(async (_message, opts) => {
+        await opts?.onAccepted?.();
+        return { accepted: true as const };
+      }),
+    };
+    const transaction = createMakerSendTransaction({
+      getMainClassicalStyle, getResolvedMainLocale, readMcpAppModelContext: id => mcpAppModelContext(id),
+      statDirectory: async () => ({ isDirectory: () => true }),
+      getSession: () => undefined, closeSession: async () => {}, closeSessionIfCurrent: async () => {},
+      preflightBotRuntimeResources: async () => {}, getSessionMeta: async () => ({}),
+      ensureRemoteReadyForSessionStart: async () => {}, checkWorkDirExists: async () => true,
+      isOrcaMcpHydrated: () => true, buildCreateOptsWithStderr: opts => opts,
+      synthesizeOrcaVendorOptionsFromDb: async () => false, readSessionExtraDirsFromDb: async () => [],
+      readSessionWorkingDirFromDb: async () => '/repo',
+      readWorkingDirectoryRecoveryCreateOpts: async () => ({ agentKind: 'pi', workingDir: '/repo', model: 'm' }),
+      withRehydrateCloseSuppressed: async (_id, fn) => fn(),
+      bootstrapSession: async () => {
+        if (waiting) {
+          const error = new Error('PI_ADOPTION_RECOVERY_PENDING');
+          throw mode === 'stopped' ? new AgentStartupStoppedError(error) : error;
+        }
+        return { session, didInjectOrcaInstructions: false, didInjectProjectContext: false };
+      },
+      markOrcaRoleIfNeeded: async () => {}, broadcastSessionCreated: () => {},
+      prepareSendUserMessage: async (_id, message) => message as string,
+      createDbMessage, readAutoReviewHistory: async () => [],
+      isSessionRunningError: () => false, log: { info: () => {}, warn: () => {} },
+    });
+    const outcomes: AgentInputSendResult[] = [];
+    h.sendToAgent.mockImplementation(async (...args) => {
+      const outcome = (await transaction.sendToAgentAccepted(...args)).outcome;
+      outcomes.push(outcome);
+      return outcome;
+    });
+    h.coordinator.enqueue(sid, makeItem('queued', 'Original input'));
+    await vi.waitFor(() => expect(outcomes[0]).toMatchObject({
+      kind: 'host-send', code: 'LAZY_CREATE_FAILED', message: 'PI_ADOPTION_RECOVERY_PENDING',
+    }));
+    await flush();
+    expect(h.coordinator.getProjection(sid)).toMatchObject({
+      pendingQueue: [expect.objectContaining({ clientId: 'queued' })], error: null, recovery: null,
+    });
+    expect(createDbMessage).not.toHaveBeenCalled();
+    expect(session.send).not.toHaveBeenCalled();
+    waiting = false;
+    h.coordinator.resumeAfterPiAdoptionRecovery(sid);
+    await vi.waitFor(() => expect(createDbMessage).toHaveBeenCalledOnce());
+    expect(session.send).toHaveBeenCalledOnce();
+  });
+});
+
 async function persistQueuedUserMessage(
   sessionId: string,
   sendOpts: Parameters<AgentInputCoordinatorDeps['sendToAgent']>[3],

@@ -150,6 +150,10 @@ function setupDb(): void {
       cleared_at INTEGER,
       working_dir TEXT,
       agent_kind TEXT NOT NULL DEFAULT 'cc',
+      sdk_session_id TEXT,
+      remote_host_id TEXT,
+      agent_device_id TEXT,
+      user_send_at INTEGER,
       title TEXT NOT NULL DEFAULT '',
       status TEXT NOT NULL DEFAULT 'active'
     );
@@ -215,6 +219,43 @@ describe('message write paths avoid large-content readback', () => {
     h.mediaRefCalls.length = 0;
     h.mediaRefDbs.length = 0;
     setupDb();
+  });
+
+  // In-memory real tx: a lost worker receipt may follow a commit, but must
+  // never cause another insert or accept a row detached from the fork.
+  it.each([[true, null], [false, null], [true, 'source'], [false, 'source']] as const)(
+    'resolves an unknown Pi publication by readback only (committed=%s, source=%s)', async (committed, source) => {
+    const sqlite = h.sqlite!;
+    sqlite.exec(`
+      ALTER TABLE sessions ADD COLUMN source TEXT;
+      CREATE TABLE bot_profiles (id TEXT PRIMARY KEY, status TEXT, current_version INTEGER, canonical_session_id TEXT);
+      CREATE TABLE bot_session_links (bot_id TEXT, session_id TEXT, role TEXT, archived_at INTEGER, profile_version INTEGER);
+      INSERT INTO bot_profiles VALUES ('bot', 'active', 1, 's1');
+      INSERT INTO bot_session_links VALUES ('bot', 's1', 'canonical', NULL, 1);
+    `);
+    sqlite.prepare("UPDATE sessions SET source='bot', agent_kind='pi', sdk_session_id=? WHERE id='s1'").run(source);
+    const snapshot = await h.client.tx('message.userActivitySnapshot', { sessionId: 's1' });
+    const original = h.client.tx.getMockImplementation();
+    h.client.tx.mockImplementation(async (name: string, args: { publication?: string }) => {
+      if (args.publication === 'publish') {
+        if (committed) await original(name, args);
+        throw Object.assign(new Error('lost receipt'), { code: 'DB_TRANSPORT_OUTCOME_UNKNOWN' });
+      }
+      return original(name, args);
+    });
+    const body = { clientId: 'pi-answer', role: 'assistant' as const, agentKind: 'pi' as const, content: 'result' };
+    const opts = { finalAdmission: true as const, beforePublish: async () => {}, userActivitySnapshot: snapshot,
+      publicationDeadline: Date.now() + 60_000, piSessionAdoption: { expectedSourcePath: source, forkPath: 'fork', botId: 'bot', profileVersion: 1 } };
+    if (committed) {
+      await expect(createMessage('s1', body, opts)).resolves.toMatchObject({ clientId: body.clientId, content: body.content });
+    } else {
+      await expect(createMessage('s1', body, opts)).rejects.toThrow('lost receipt');
+    }
+    expect(h.client.tx.mock.calls.filter(([, args]: [string, { publication?: string }]) => args.publication === 'publish')).toHaveLength(1);
+    expect(sqlite.prepare("SELECT sdk_session_id FROM sessions WHERE id='s1'").get())
+      .toEqual({ sdk_session_id: committed ? 'fork' : source });
+    expect(sqlite.prepare("SELECT client_id FROM messages WHERE client_id='pi-answer'").all())
+      .toEqual(committed ? [{ client_id: 'pi-answer' }] : []);
   });
 
   // The row can commit before owner changes. Readback must not hand old

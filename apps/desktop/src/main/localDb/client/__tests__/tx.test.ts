@@ -901,6 +901,91 @@ describe('db worker tx handlers', () => {
     }, { useInlineWorker });
   });
 
+  // DB tier: both worker implementations must commit the native identity and
+  // visible answer together, including races after staging.
+  it.each([[false, null], [true, null], [false, 'source'], [true, 'source']] as const)(
+    'atomically adopts a local Pi branch with its answer (inline=%s, source=%s)', async (useInlineWorker, source) => {
+    await withClient(async client => {
+      await seedSession(client, 'pi-source');
+      await client.exec("CREATE TABLE bot_profiles (id TEXT PRIMARY KEY, status TEXT, current_version INTEGER, canonical_session_id TEXT)");
+      await client.exec("CREATE TABLE bot_session_links (bot_id TEXT, session_id TEXT, role TEXT, archived_at INTEGER, profile_version INTEGER)");
+      await client.exec("INSERT INTO bot_profiles VALUES ('bot', 'active', 1, 'pi-source')");
+      await client.exec("INSERT INTO bot_session_links VALUES ('bot', 'pi-source', 'canonical', NULL, 1)");
+      await client.exec("UPDATE sessions SET source='bot', agent_kind='pi', sdk_session_id=? WHERE id='pi-source'", [source]);
+      const snapshot = (await client.tx('message.userActivitySnapshot', { sessionId: 'pi-source' }))!;
+      const base = { sessionId: 'pi-source', id: 'answer', clientId: 'answer-client', role: 'assistant',
+        content: 'answer', agentKind: 'pi', agentMeta: null, toolUseId: null, createdAt: 1, guarded: false,
+        finalAdmission: true, userActivitySnapshot: snapshot, publicationDeadline: Date.now() + 60_000,
+        piSessionAdoption: { expectedSourcePath: source, forkPath: 'fork', botId: 'bot', profileVersion: 1 } };
+      const state = async () => ({
+        session: await client.queryOne("SELECT sdk_session_id FROM sessions WHERE id='pi-source'"),
+        messages: await client.query("SELECT id, client_id, content FROM messages WHERE session_id='pi-source' AND role='assistant'"),
+      });
+      await expect(client.tx('message.insert', { ...base, piSessionAdoption: { ...base.piSessionAdoption, expectedSourcePath: '' }, publication: 'stage' }))
+        .rejects.toThrow('Invalid Pi session adoption');
+      const stage = async (args: typeof base) => {
+        await client.tx('message.insert', { ...args, publication: 'stage' });
+        await expect(client.tx('message.insert', { ...args, piSessionAdoption: undefined, publication: 'seal' }))
+          .resolves.toEqual({ changes: 0 });
+        await expect(client.tx('message.insert', { ...args, piSessionAdoption: { ...args.piSessionAdoption, forkPath: 'other' }, publication: 'seal' }))
+          .resolves.toEqual({ changes: 0 });
+        await expect(client.tx('message.insert', { ...args, publication: 'seal' })).resolves.toEqual({ changes: 1 });
+      };
+      for (const failure of ['source', 'fork', 'activity', 'deadline', 'remote', 'duplicate', 'version', 'link-version', 'rebind', 'inactive'] as const) {
+        const args = { ...base, id: `answer-${failure}`, clientId: `client-${failure}`,
+          publicationDeadline: failure === 'deadline' ? 1 : base.publicationDeadline };
+        await stage(args);
+        if (failure === 'source') await client.exec("UPDATE sessions SET sdk_session_id='changed' WHERE id='pi-source'");
+        if (failure === 'fork') {
+          await seedSession(client, 'fork-owner');
+          await client.exec("UPDATE sessions SET sdk_session_id='fork' WHERE id='fork-owner'");
+        }
+        if (failure === 'activity') await client.exec("UPDATE sessions SET user_send_at=42 WHERE id='pi-source'");
+        if (failure === 'remote') await client.exec("UPDATE sessions SET remote_host_id='remote' WHERE id='pi-source'");
+        if (failure === 'version') await client.exec("UPDATE bot_profiles SET current_version=2 WHERE id='bot'");
+        if (failure === 'link-version') await client.exec("UPDATE bot_session_links SET profile_version=2 WHERE bot_id='bot'");
+        if (failure === 'rebind') await client.exec("UPDATE bot_session_links SET role='history' WHERE bot_id='bot'");
+        if (failure === 'inactive') await client.exec("UPDATE bot_profiles SET status='paused' WHERE id='bot'");
+        if (failure === 'duplicate') await client.exec(
+          "INSERT INTO messages (id, client_id, session_id, role, content, created_at) VALUES ('existing', ?, 'pi-source', 'assistant', 'kept', 1)",
+          [args.clientId],
+        );
+        const before = await state();
+        const expectedError = failure === 'activity' ? 'COMPANION_USER_ACTIVITY_CHANGED'
+          : failure === 'deadline' ? 'COMPANION_PUBLICATION_EXPIRED'
+          : failure === 'duplicate' ? 'UNIQUE constraint failed'
+          : 'PI_SESSION_ADOPTION_CONFLICT';
+        await expect(client.tx('message.insert', { ...args, publication: 'publish' })).rejects.toThrow(expectedError);
+        expect(await state()).toEqual(before);
+        await client.tx('message.insert', { ...args, publication: 'discard' });
+        if (failure === 'fork') await client.exec("DELETE FROM sessions WHERE id='fork-owner'");
+        if (failure === 'duplicate') await client.exec("DELETE FROM messages WHERE id='existing'");
+        await client.exec("UPDATE bot_profiles SET current_version=1, status='active' WHERE id='bot'");
+        await client.exec("UPDATE bot_session_links SET role='canonical', profile_version=1 WHERE bot_id='bot'");
+        await client.exec("UPDATE sessions SET sdk_session_id=?, user_send_at=?, remote_host_id=NULL WHERE id='pi-source'", [source, snapshot.userSendAt]);
+      }
+      await stage(base);
+      await expect(client.tx('message.insert', { ...base, publication: 'publish' })).resolves.toEqual({ changes: 1 });
+      expect(await state()).toEqual({ session: { sdk_session_id: 'fork' },
+        messages: [{ id: 'answer', client_id: 'answer-client', content: 'answer' }] });
+    }, { useInlineWorker });
+  });
+
+  it.each([false, true])('preserves non-Pi seal compatibility (inline=%s)', async useInlineWorker => {
+    await withClient(async client => {
+      await seedSession(client, 'ordinary');
+      const args = { sessionId: 'ordinary', id: 'ordinary-row', clientId: 'ordinary-client', role: 'assistant',
+        content: 'original', agentKind: null, agentMeta: null, toolUseId: null, createdAt: 1, guarded: false,
+        finalAdmission: true };
+      await client.tx('message.insert', { ...args, publication: 'stage' });
+      await expect(client.tx('message.insert', { ...args, content: 'different', publication: 'seal' }))
+        .resolves.toEqual({ changes: 1 });
+      await expect(client.tx('message.insert', { ...args, publication: 'publish' })).resolves.toEqual({ changes: 1 });
+      await expect(client.queryOne("SELECT content FROM messages WHERE id='ordinary-row'"))
+        .resolves.toEqual({ content: 'original' });
+    }, { useInlineWorker });
+  });
+
   it.each([false, true])('rolls back only the exact published row and invalidates cached projections (inline=%s)', async useInlineWorker => {
     await withClient(async client => {
       await seedSession(client, 's1');

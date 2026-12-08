@@ -2002,6 +2002,8 @@ export interface StartSessionOptions {
   readonly [TASK_SYSTEM_PROMPT]?: string;
   [NATIVE_SUBSCRIPTION_ACCOUNT]?: NativeSubscriptionAccount;
   [LOCAL_AGENT_CLIENT]?: LocalAgentClient;
+  /** Host-only durable registration of a local companion Pi writer. Must succeed before use. */
+  onPiCompanionWriterSpawned?: (pid: number) => void | Promise<void>;
   /**
    * Business 层 session id (host 调用 maker.createSession 时传的 opts.id, 由
    * maker.ts 透传到这里)。agent 把它放到 McpProviderContext.sessionId, 让 MCP
@@ -2574,7 +2576,40 @@ export interface AgentMcpServerToolsReport {
   tools: Array<{ name: string; description?: string; inputSchema?: Record<string, unknown> }>;
 }
 
+/** A generated Pi branch that has not yet replaced the owner's conversation. */
+export interface CompanionProactiveStage {
+  sourcePid: number;
+  sourcePath: string;
+  sourceLeafId: string | null;
+  forkPath: string;
+  forkLeafId: string;
+  triggerEntryId: string;
+  assistantEntryId: string;
+  text: string;
+  /** Host calls only after proving this branch was not adopted. */
+  discard(): Promise<void>;
+}
+
+export interface CompanionProactiveNativeState {
+  path: string;
+  leafId: string | null;
+  /** False while a dispatched native switch has an unconfirmed outcome. */
+  settled: boolean;
+}
+
 export interface AgentSessionHandle {
+  /** Host-only Pi operations; the caller owns admission, publication and recovery. */
+  stageCompanionProactive?(input: {
+    prompt: string; signal: AbortSignal; tempRoot: string; hostTurnContext?: HostTurnContext; beforeDispatch?: () => Promise<void>;
+  }): Promise<CompanionProactiveStage>;
+  observeCompanionNative?(): Promise<CompanionProactiveNativeState>;
+  switchCompanionNative?(input: {
+    expectedPath: string; expectedLeafId: string | null; targetPath: string; targetLeafId: string;
+  }): Promise<void>;
+  restoreCompanionNative?(input: {
+    expectedPath: string; expectedLeafId: string; targetPath: string; targetLeafId: string | null;
+  }): Promise<void>;
+  confirmCompanionNative?(input: { targetPath: string; targetLeafId: string }): Promise<void>;
   readonly supportsHostTurnContext?: boolean;
   /** Explicit same-account subscription analysis on the selected execution host. */
   requestCompanionText?(prompt:string):Promise<{providerId:string;model:string;text:string}>;

@@ -806,6 +806,8 @@ type AgentInputSendFailure = Extract<
 >;
 
 interface SessionInputState {
+  /** Process-local monotonic input/queue revision; not a restart proof. */
+  inputRevision: bigint;
   /** Runtime courtesy clock; never persisted or used for list ordering. */
   lastUserActionAt: number | null;
   /** Last committed route while a crash snapshot may still be loading. */
@@ -885,6 +887,9 @@ interface SessionInputState {
     info: AutoResumeInfo;
   } | null;
   recovery: AgentInputRecovery;
+  /** Wait for the host to confirm that the Pi adoption journal is terminal. */
+  piAdoptionRecoveryWaiting: boolean;
+  piAdoptionRecoveryWakeEpoch: number;
   drainScheduled: boolean;
   drainWakeupGeneration: number;
   /** Codex emits terminal error followed by done; queued work must not drain between the pair. */
@@ -971,6 +976,7 @@ function createInitialInputState(
   fencedStaleTerminal: { instanceId: string; generation: number } | null = null,
 ): SessionInputState {
   return {
+    inputRevision: 0n,
     lastUserActionAt: null,
     queuedRoute: null,
     pendingQueue: [],
@@ -999,6 +1005,8 @@ function createInitialInputState(
     usageLimitWait: null,
     providerGroupSwitchHold: null,
     recovery: null,
+    piAdoptionRecoveryWaiting: false,
+    piAdoptionRecoveryWakeEpoch: 0,
     drainScheduled: false,
     drainWakeupGeneration: 0,
     pendingExternalTerminalDone: false,
@@ -1200,6 +1208,18 @@ function isSessionRunningSendFailure(result: AgentInputSendFailure): boolean {
   return result.kind === 'host-send' && result.code === 'SESSION_RUNNING';
 }
 
+function isPiAdoptionRecoveryPending(value: unknown): boolean {
+  if (typeof value === 'string') {
+    return value === 'PI_ADOPTION_RECOVERY_PENDING'
+      || value.startsWith('PI_ADOPTION_RECOVERY_PENDING:')
+      || value.startsWith('[PI_ADOPTION_RECOVERY_PENDING]');
+  }
+  if (!value || typeof value !== 'object') return false;
+  const failure = value as { code?: unknown; message?: unknown };
+  return failure.code === 'PI_ADOPTION_RECOVERY_PENDING'
+    || (typeof failure.message === 'string' && isPiAdoptionRecoveryPending(failure.message));
+}
+
 function isCredentialSwitchBusySendFailure(
   result: AgentInputSendFailure,
 ): result is Extract<AgentInputSendResult, { kind: 'host-send' }> & { code: 'CREDENTIAL_SWITCH_BUSY' } {
@@ -1380,6 +1400,96 @@ export class AgentInputCoordinator {
   }
 
   private readonly states = new Map<string, SessionInputState>();
+  private readonly piInputRevisions = new WeakMap<object, {
+    sessionId: string; state: SessionInputState; revision: bigint;
+  }>();
+  private readonly piAdoptionBarriers = new Map<string, { lockId: string }>();
+  private readonly piInputIntents = new Map<string, number>();
+
+  /** Register before async input preparation; the returned release is idempotent. */
+  beginPiInputIntent(sessionId: string): () => void {
+    this.getState(sessionId).inputRevision += 1n;
+    this.piInputIntents.set(sessionId, (this.piInputIntents.get(sessionId) ?? 0) + 1);
+    let released = false;
+    return () => {
+      if (released) return;
+      released = true;
+      const remaining = this.piInputIntents.get(sessionId)! - 1;
+      if (remaining === 0) this.piInputIntents.delete(sessionId);
+      else this.piInputIntents.set(sessionId, remaining);
+    };
+  }
+
+  /** Capture before generation. Tokens are process-local and must not be persisted. */
+  capturePiInputRevision(sessionId: string): object {
+    const state = this.getState(sessionId);
+    const token = {};
+    this.piInputRevisions.set(token, { sessionId, state, revision: state.inputRevision });
+    return token;
+  }
+
+  /** Read-only, process-local freshness check; it does not acquire an adoption barrier. */
+  isPiInputRevisionCurrent(sessionId: string, token: object): boolean {
+    const captured = this.piInputRevisions.get(token);
+    const state = this.states.get(sessionId);
+    return !!captured && !!state && captured.sessionId === sessionId && captured.state === state
+      && captured.revision === state.inputRevision && !this.piInputIntents.has(sessionId);
+  }
+
+  isPiAdoptionBarrierActive(sessionId: string): boolean {
+    return this.piAdoptionBarriers.has(sessionId);
+  }
+
+  /** Wake only after the host has confirmed the pending adoption journal is terminal. */
+  resumeAfterPiAdoptionRecovery(sessionId: string): void {
+    const state = this.states.get(sessionId);
+    if (!state) return;
+    state.piAdoptionRecoveryWakeEpoch += 1;
+    state.piAdoptionRecoveryWaiting = false;
+    this.scheduleDrain(sessionId, 'pi-adoption-recovery-complete');
+  }
+
+  /** Host Session leases and direct sends need their own matching fence. */
+  tryAcquirePiAdoptionBarrier(sessionId: string, token: object): {
+    isCurrent(): boolean; release(): void;
+  } | null {
+    const captured = this.piInputRevisions.get(token);
+    const state = this.getState(sessionId);
+    if (!captured || captured.sessionId !== sessionId || captured.state !== state
+      || captured.revision !== state.inputRevision || !this.isQueueRestored(sessionId)
+      || this.queueRestorePromises.has(sessionId) || state.steeringQueueClientIds.length > 0
+      || this.piInputIntents.has(sessionId)
+      || this.inputPublicationTransactions.has(sessionId)
+      || this.isDispatchBoundaryBusy(sessionId, state)) return null;
+    const barrier = this.holdPiAdoptionRecoveryBarrier(sessionId);
+    if (!barrier) return null;
+    return {
+      isCurrent: () => this.piAdoptionBarriers.get(sessionId) === barrier.owner
+        && this.states.get(sessionId) === state && state.inputRevision === captured.revision,
+      release: barrier.release,
+    };
+  }
+
+  /** Establish the in-process queue fence before recovery restores or dispatches input. */
+  holdPiAdoptionRecoveryBarrier(sessionId: string): {
+    owner: object; release(): void;
+  } | null {
+    if (this.piAdoptionBarriers.has(sessionId)) return null;
+    const owner = { lockId: `pi-adoption:${crypto.randomUUID()}` };
+    this.piAdoptionBarriers.set(sessionId, owner);
+    const state = this.getState(sessionId);
+    state.queueInteractionLocks = toggleList(state.queueInteractionLocks, owner.lockId, true);
+    state.interactionLocksPreservedOnStop = toggleList(state.interactionLocksPreservedOnStop, owner.lockId, true);
+    this.emit(sessionId, false);
+    return {
+      owner,
+      release: () => {
+        if (this.piAdoptionBarriers.get(sessionId) !== owner) return;
+        this.piAdoptionBarriers.delete(sessionId);
+        this.setInteractionLock(sessionId, owner.lockId, false);
+      },
+    };
+  }
   private readonly inputPublicationTransactions = new Map<string, Promise<void>>();
   private readonly inputPublicationBarriers = new Map<string, number>();
   private readonly inputPublicationEpochs = new Map<string, number>();
@@ -1490,6 +1600,8 @@ export class AgentInputCoordinator {
     invalidateEarlier = false,
     beforeMutation?: () => void | boolean | Promise<void | boolean>,
   ): T | Promise<T> {
+    // Invalidate before any asynchronous publication transition can yield.
+    this.getState(sessionId).inputRevision += 1n;
     if (!invalidateEarlier) this.discardStaleOwnerInput(sessionId);
     if (!this.deps.inputPublicationFenceEnabled?.()) {
       const recovery = this.recoverInputPublicationFences(sessionId);
@@ -2252,6 +2364,7 @@ export class AgentInputCoordinator {
     if (this.deps.loadQueueSnapshot && !this.restoredQueueSessions.has(sessionId)) return true;
     const state = this.getState(sessionId);
     return (
+      state.piAdoptionRecoveryWaiting ||
       (orcaReport && state.orcaReportsStopped === true) ||
       state.pendingQueue.length > 0 ||
       state.pendingCompacts.length > 0 ||
@@ -2428,6 +2541,7 @@ export class AgentInputCoordinator {
 
   private async performEnqueueDurably(sessionId: string, item: AgentInputQueuedMessage, ownerIsCurrent: () => boolean, onQueueOwned?: () => void): Promise<void> {
     const state = this.getState(sessionId);
+    state.inputRevision += 1n;
     const generation = state.generation;
     await this.ensureQueueRestored(sessionId);
     const current = () => ownerIsCurrent() && this.states.get(sessionId) === state;
@@ -2496,6 +2610,7 @@ export class AgentInputCoordinator {
       opts?.onDuplicate?.();
       return this.getProjection(sessionId);
     }
+    state.inputRevision += 1n;
     item = stampHostAcceptedAt(item, state.clearBoundaryMs);
     // Fresh host reports have already passed the dispatcher's relationship
     // checks. Like validated snapshot reports, they may cross a restore-only
@@ -2721,6 +2836,7 @@ export class AgentInputCoordinator {
       opts?.onDuplicate?.();
       return { projection: this.getProjection(sessionId), reserved: false };
     }
+    state.inputRevision += 1n;
 
     item = stampHostAcceptedAt(item, state.clearBoundaryMs);
     this.rememberEnqueuedClientId(state, item.clientId);
@@ -2758,6 +2874,7 @@ export class AgentInputCoordinator {
     opts?: { userName?: string; beforeMutation?: () => Promise<void> },
   ): Promise<AgentInputProjection> {
     const state = this.getState(sessionId);
+    state.inputRevision += 1n;
     // 手动 /compact 是用户接管，与 composer 新消息同语义。先撤掉尚未跨过
     // vendor dispatch 的隐藏 scheduler 续跑，再让 host 终止对应 run waiter；
     // 否则 compact 自己的 text/done 可能被旧 schedule run 误收。
@@ -2785,6 +2902,7 @@ export class AgentInputCoordinator {
     };
 
     if (
+      state.piAdoptionRecoveryWaiting ||
       this.isDispatchBoundaryBusy(sessionId, state) ||
       // pending 凭证切换期间不立即派发 /compact(会打到旧凭证形态的会话上);
       // 排队后由 apply 完成的 wakeSession → getDrainableCompact 门放行。
@@ -2812,6 +2930,7 @@ export class AgentInputCoordinator {
     reason: string,
   ): Promise<AgentInputProjection> {
     const state = this.getState(sessionId);
+    const piRecoveryWakeEpoch = state.piAdoptionRecoveryWakeEpoch;
     this.invalidateAbortBoundaryForNewTurn(state);
     const active: ActiveTurn = {
       item: null,
@@ -2854,6 +2973,9 @@ export class AgentInputCoordinator {
       );
       if (!this.isActiveTurnCurrent(sessionId, active)) return this.getProjection(sessionId);
       if (!isSendDispatched(result)) {
+        if (isPiAdoptionRecoveryPending(result)) {
+          return this.deferCompactForPiAdoptionRecovery(sessionId, active, request, piRecoveryWakeEpoch);
+        }
         if (isSessionRunningSendFailure(result)) {
           return this.deferCompactAfterSessionRunning(
             sessionId,
@@ -2888,6 +3010,9 @@ export class AgentInputCoordinator {
       return this.getProjection(sessionId);
     } catch (err) {
       if (!this.isActiveTurnCurrent(sessionId, active)) return this.getProjection(sessionId);
+      if (isPiAdoptionRecoveryPending(err)) {
+        return this.deferCompactForPiAdoptionRecovery(sessionId, active, request, piRecoveryWakeEpoch);
+      }
       if (isSessionRunningError(err)) {
         return this.deferCompactAfterSessionRunning(
           sessionId,
@@ -3049,6 +3174,7 @@ export class AgentInputCoordinator {
     const sharedTask = getDeviceLinkInvokeContext()?.sharedTask;
     assertSharedTaskQueueMutation(sharedTask, sessionId, 'input.send');
     const state = this.getState(sessionId);
+    state.inputRevision += 1n;
     // Capture the clear boundary before any screening/reference/steer await.  The
     // live state may advance when `/clear` wins the race; this turn must retain
     // the token from the moment it entered the steer transaction.
@@ -3727,6 +3853,7 @@ export class AgentInputCoordinator {
     assertSharedTaskQueueMutation(sharedTask, sessionId, 'agent.stop');
     if (sharedTask) opts = { ...opts, keepQueue: true };
     const state = this.getState(sessionId);
+    state.inputRevision += 1n;
     const preserveQueue = opts?.keepQueue === true;
     const startupAdmissionInput = this.pendingStartupAdmissionInput(state);
     this.blockAutomaticOrcaReports(state);
@@ -4354,6 +4481,7 @@ export class AgentInputCoordinator {
   /** Failed admission releases callbacks without publishing a user withdrawal. */
   private removeQueuedInput(sessionId: string, clientId: string, admissionFailed = false): AgentInputProjection {
     const state = this.getState(sessionId);
+    state.inputRevision += 1n;
     assertSharedTaskQueueMutation(getDeviceLinkInvokeContext()?.sharedTask, sessionId, 'input.withdraw', state.pendingQueue.find((item) => item.clientId === clientId));
     if (state.steeringQueueClientIds.includes(clientId)) return this.getProjection(sessionId);
     const before = state.pendingQueue.length;
@@ -4704,6 +4832,10 @@ export class AgentInputCoordinator {
     opts?: { preserveOnStop?: boolean },
   ): AgentInputProjection {
     const state = this.getState(sessionId);
+    // Adoption owns this lock until its explicit release, including across Stop.
+    if (!locked && this.piAdoptionBarriers.get(sessionId)?.lockId === lockId) {
+      return this.getProjection(sessionId);
+    }
     state.queueInteractionLocks = toggleList(state.queueInteractionLocks, lockId, locked);
     if (!locked) {
       state.interactionLocksPreservedOnStop = state.interactionLocksPreservedOnStop.filter(
@@ -4758,8 +4890,9 @@ export class AgentInputCoordinator {
   }
 
   private clearSessionInternal(sessionId: string, clearedAt: string | number): AgentInputProjection {
-    this.deps.noteSessionClearBoundary?.(sessionId, clearedAt);
     const prev = this.getState(sessionId);
+    prev.inputRevision += 1n;
+    this.deps.noteSessionClearBoundary?.(sessionId, clearedAt);
     this.supersedePendingAutoResumeRecoveries(sessionId);
     const observedClearBoundaryMs = normalizeAgentInputClearBoundaryMs(clearedAt) ?? Date.now();
     const clearBoundaryMs =
@@ -4779,10 +4912,14 @@ export class AgentInputCoordinator {
     // 显式清上下文:强制开启持久化闸门,让 emit 写出空快照(删行),
     // 即使此前该会话从未触发恢复(否则旧快照残留,下次打开会诈尸)。
     this.restoredQueueSessions.add(sessionId);
-    this.states.set(
-      sessionId,
-      createInitialInputState(prev.generation + 1, clearBoundaryMs, prev.fencedStaleTerminal),
-    );
+    const next = createInitialInputState(prev.generation + 1, clearBoundaryMs, prev.fencedStaleTerminal);
+    next.inputRevision = prev.inputRevision;
+    const adoptionBarrier = this.piAdoptionBarriers.get(sessionId);
+    if (adoptionBarrier) {
+      next.queueInteractionLocks.push(adoptionBarrier.lockId);
+      next.interactionLocksPreservedOnStop.push(adoptionBarrier.lockId);
+    }
+    this.states.set(sessionId, next);
     this.emit(sessionId);
     return this.getProjection(sessionId);
   }
@@ -5393,7 +5530,8 @@ export class AgentInputCoordinator {
     return state;
   }
 
-  private emit(sessionId: string): void {
+  private emit(sessionId: string, advanceInputRevision = true): void {
+    if (advanceInputRevision) this.getState(sessionId).inputRevision += 1n;
     this.deps.emitProjection(this.getProjection(sessionId));
     // 崩溃恢复快照的统一收口点:所有队列状态迁移最终都会 emit,在这里做
     // 内容变更检测后异步覆盖写,单点保证内存态与快照不漂移(issue #761)。
@@ -5877,6 +6015,7 @@ export class AgentInputCoordinator {
    * 静默滞留后无从定位断点)。返回 null = 队首可派发。
    */
   private explainDrainBlockGate(sessionId: string, state: SessionInputState): string | null {
+    if (state.piAdoptionRecoveryWaiting) return 'pi-adoption-recovery-pending';
     if (this.inputStopFences.has(sessionId)) return 'personal-publication-stop-pending';
     if (this.failedInputPublicationFences.has(sessionId) ||
       this.inputPublicationBarriers.has(sessionId)) {
@@ -5949,6 +6088,7 @@ export class AgentInputCoordinator {
     sessionId: string,
     state: SessionInputState,
   ): PendingCompactRequest | null {
+    if (state.piAdoptionRecoveryWaiting) return null;
     if (this.inputStopFences.has(sessionId)) return null;
     if (this.failedInputPublicationFences.has(sessionId) ||
       this.inputPublicationBarriers.has(sessionId)) return null;
@@ -6017,6 +6157,7 @@ export class AgentInputCoordinator {
     const compact = this.getDrainableCompact(sessionId, state);
     if (compact) {
       state.staleLiveIdleSinceMs = null;
+      state.inputRevision += 1n;
       state.pendingCompacts = state.pendingCompacts.slice(1);
       await this.dispatchCompact(sessionId, compact, reason);
       return;
@@ -6069,6 +6210,7 @@ export class AgentInputCoordinator {
       return;
     }
     const head = this.coalesceAutoBridgeHead(sessionId, state, drainHead);
+    state.inputRevision += 1n;
     state.staleLiveIdleSinceMs = null;
     state.pendingQueue = state.pendingQueue.slice(1);
     this.removePendingCompactWaitClientId(state, head.clientId);
@@ -6078,6 +6220,7 @@ export class AgentInputCoordinator {
     }
     state.recovery = null;
     this.invalidateAbortBoundaryForNewTurn(state);
+    const piRecoveryWakeEpoch = state.piAdoptionRecoveryWakeEpoch;
     const active: ActiveTurn = {
       item: head,
       delivery: 'turn',
@@ -6343,6 +6486,10 @@ export class AgentInputCoordinator {
       if (this.discardOnStaleActiveTurn(sessionId, active, isSendDispatched(result))) return;
       active.persisting = false;
       if (!isSendDispatched(result)) {
+        if (isPiAdoptionRecoveryPending(result)) {
+          this.deferForPiAdoptionRecovery(sessionId, active, head, piRecoveryWakeEpoch);
+          return;
+        }
         if (appMessageGuardRejected) {
           this.discardRevokedAppInput(sessionId, active, head);
           return;
@@ -6400,6 +6547,10 @@ export class AgentInputCoordinator {
       this.emit(sessionId);
     } catch (err) {
       if (this.discardOnStaleActiveTurn(sessionId, active)) return;
+      if (isPiAdoptionRecoveryPending(err)) {
+        this.deferForPiAdoptionRecovery(sessionId, active, head, piRecoveryWakeEpoch);
+        return;
+      }
       if (appMessageGuardRejected) {
         this.discardRevokedAppInput(sessionId, active, head);
         return;
@@ -6505,6 +6656,43 @@ export class AgentInputCoordinator {
       // A failed preparation must not label a later manual retry as automatic.
       // Hidden continuation items retain their existing recovery metadata.
       if (!active.persisted && !head.autoResume) delete head.autoResumeInfo;
+    }
+  }
+
+  private deferCompactForPiAdoptionRecovery(
+    sessionId: string, active: ActiveTurn, request: PendingCompactRequest, wakeEpoch: number,
+  ): AgentInputProjection {
+    const state = this.getState(sessionId);
+    if (!this.isActiveTurnCurrent(sessionId, active)) return this.getProjection(sessionId);
+    state.activeTurn = null;
+    if (!state.pendingCompacts.includes(request)) state.pendingCompacts.unshift(request);
+    state.piAdoptionRecoveryWaiting = state.piAdoptionRecoveryWakeEpoch === wakeEpoch;
+    this.emit(sessionId);
+    if (!state.piAdoptionRecoveryWaiting) this.scheduleDrain(sessionId, 'pi-adoption-recovery-already-complete');
+    return this.getProjection(sessionId);
+  }
+
+  private deferForPiAdoptionRecovery(
+    sessionId: string, active: ActiveTurn, item: AgentInputQueuedMessage, wakeEpoch: number,
+  ): void {
+    if (!this.isActiveTurnCurrent(sessionId, active)) return;
+    const state = this.getState(sessionId);
+    state.activeTurn = null;
+    this.clearCredentialSwitchWait(state);
+    if (active.persisted) {
+      // A durable user row cannot safely be silently re-sent. Retain the
+      // original recovery receipt for an explicit user decision instead.
+      this.setActiveTurnRecovery(state, item, { allowSchedulerAutoResume: true, persistedFailure: true });
+      state.error = 'PI_ADOPTION_RECOVERY_PENDING';
+      clearErrorProjectionSignals(state);
+    } else {
+      this.prependQueueHeadIfMissing(state, item);
+      state.piAdoptionRecoveryWaiting = state.piAdoptionRecoveryWakeEpoch === wakeEpoch;
+    }
+    this.emit(sessionId);
+    // Recovery can complete after the rejected start but before this handler.
+    if (!active.persisted && !state.piAdoptionRecoveryWaiting) {
+      this.scheduleDrain(sessionId, 'pi-adoption-recovery-already-complete');
     }
   }
 

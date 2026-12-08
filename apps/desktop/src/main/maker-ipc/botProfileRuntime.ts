@@ -526,7 +526,7 @@ export function resolveBotToolsetReferences(input: {
 export async function hydrateBotProfileRuntime(
   opts: MakerSessionCreateOpts,
   deps: BotProfileRuntimeDeps = {},
-  options: { persistSnapshot?: boolean } = {},
+  options: { persistSnapshot?: boolean; isolatedSource?: boolean; assertCurrent?: () => void } = {},
 ): Promise<BotProfileRuntimeSnapshot | null> {
   if (!opts.id) return null;
   const db = getDbClient().drizzle;
@@ -541,6 +541,7 @@ export async function hydrateBotProfileRuntime(
     .innerJoin(sessions, eq(sessions.id, botSessionLinks.sessionId))
     .where(and(eq(botSessionLinks.sessionId, opts.id), eq(sessions.source, 'bot')))
     .limit(1);
+  options.assertCurrent?.();
   // Group lanes, IM channel lanes and private-chat topics are long-lived like the
   // canonical Chat and share its Profile/Home. Channel lanes and topics are
   // full-profile lanes (not chat-only).
@@ -553,6 +554,7 @@ export async function hydrateBotProfileRuntime(
     .from(botProfiles)
     .where(eq(botProfiles.id, row.botId))
     .limit(1);
+  options.assertCurrent?.();
   if (!profile) return null;
   const [version] = await db
     .select()
@@ -564,6 +566,7 @@ export async function hydrateBotProfileRuntime(
       ),
     )
     .limit(1);
+  options.assertCurrent?.();
   if (!version) return null;
   const chatOnly = row.role === 'group' && groupLaneUsesChatWorkspace(row.routeKey ?? '');
   const config = normalizeBotToolCapabilities(chatOnly ? {
@@ -633,6 +636,7 @@ export async function hydrateBotProfileRuntime(
       .readProfileFolder({ botId: row.botId })
       .catch(() => null);
   }
+  options.assertCurrent?.();
   const botHomeDir = folderPrompt?.homeDir.trim() ?? '';
   /*
     伙伴 V2(项目模式):伙伴就是一个包装过的项目 + 一堆任务。在自己的 workspace 里干活时,
@@ -660,7 +664,7 @@ export async function hydrateBotProfileRuntime(
   // by the teammate's own memory setting rather than the global one.
   // Every V2 lane (group and plan lanes too, wherever they run) shares that one project memory.
   const projectMode = !!workspaceDir && readBotProjectMode(config);
-  if (projectMode && opts.id) await botLearningTracker.prepareProjectTeammate(opts.id,
+  if (projectMode && opts.id && !options.isolatedSource) await botLearningTracker.prepareProjectTeammate(opts.id,
     fullLane && config.memory !== false ? () => createProjectMemoryReceipts(workspaceDir) : undefined);
   // V2 (2026-11-10, owner): one capability set in every session of the teammate — its own chats,
   // group and IM lanes, 分工 — so the capability selection no longer narrows any of them. Its Skills
@@ -680,11 +684,13 @@ export async function hydrateBotProfileRuntime(
   else if (projectMode && !projectContext && opts.makerMemoryEnabled) {
     opts.makerMemoryScopeKey = await resolveMemoryScopeKey(workspaceDir);
   }
+  options.assertCurrent?.();
   const memoryActive = memoryEngineEnabled;
   let botMemoryIndex: string | null = '';
   if (memoryActive && deps.readMemoryIndex) {
     const [botMemory] = await Promise.allSettled([deps.readMemoryIndex(botMemoryScopeKey)]);
     botMemoryIndex = botMemory.status === 'fulfilled' ? botMemory.value : null;
+    options.assertCurrent?.();
     opts.makerMemoryIndexSnapshot = formatMemorySnapshot(
       'Bot Memory',
       botMemoryIndex ?? '',
@@ -724,6 +730,7 @@ export async function hydrateBotProfileRuntime(
     )
     .orderBy(desc(botRuntimeSnapshots.preparedAt))
     .limit(1);
+  options.assertCurrent?.();
   const previousResolved = previousSnapshot
     ? parseObject(previousSnapshot.resolvedJson)
     : null;
@@ -1049,6 +1056,7 @@ export async function hydrateBotProfileRuntime(
     const linked = deps.listLinkedProjectDirs
       ? await deps.listLinkedProjectDirs({ botId: row.botId }).catch(() => [])
       : [];
+    options.assertCurrent?.();
     if (linked.length > 0) {
       const references = [...(opts.extraDirs ?? [])];
       for (const dir of linked) {
@@ -1066,6 +1074,7 @@ export async function hydrateBotProfileRuntime(
       && promptCapabilities.partnerActionsEnabled && deps.listTeammates
       ? await deps.listTeammates({ excludeBotId: row.botId }).catch(() => [])
       : [];
+  options.assertCurrent?.();
   const promptInput: BotSystemPromptInput = {
     displayName: profile.displayName,
     identity,
@@ -1327,7 +1336,7 @@ export async function hydrateBotProfileRuntime(
       }
     }
   }
-  if (options.persistSnapshot !== false) {
+  if (options.persistSnapshot !== false && !options.isolatedSource) {
     await getDbClient().tx('bots.prepareRuntime', {
       snapshot: {
         id: snapshotId,

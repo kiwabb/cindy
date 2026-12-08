@@ -4738,6 +4738,7 @@ export interface SessionRouteSelection {
 }
 let readPendingAgentSwitchRouteHolder:
   ((sessionId: string) => PendingAgentSwitchRouteRead | undefined) | null = null;
+let captureCompanionRouteGuardHolder: ((sessionId: string) => (() => boolean) | null) | null = null;
 let applySessionRouteUnderSendLockHolder:
   ((sessionId: string, route: SessionRouteSelection | null, currentAgentKind: AgentKind) => Promise<'applied' | 'staged'>) | null = null;
 /**
@@ -5172,6 +5173,11 @@ export function readPendingAgentSwitchRoute(
   return readPendingAgentSwitchRouteHolder?.(sessionId);
 }
 
+/** Capture pending route changes, including a set-then-clear during generation. */
+export function captureCompanionRouteGuard(sessionId: string): (() => boolean) | null {
+  return captureCompanionRouteGuardHolder?.(sessionId) ?? null;
+}
+
 /**
  * 系统发起的整条路由切换(与伙伴模型对齐同一套): 登记意图, 会话空闲时当场应用;
  * `route` 传 null = 只应用此前登记、仍待生效的意图。
@@ -5292,6 +5298,31 @@ export async function ensureSchedulerQueueRestored(sessionId: string): Promise<b
 
 export function isSchedulerTargetSessionBusy(sessionId: string): boolean {
   return schedulerQueueBridgeHolder?.isSessionBusy(sessionId) ?? false;
+}
+
+export function capturePiAdoptionInputRevision(sessionId: string): object | null {
+  return agentInputCoordinatorHolder?.capturePiInputRevision(sessionId) ?? null;
+}
+
+export function isPiAdoptionInputRevisionCurrent(sessionId: string, revision: object): boolean {
+  return agentInputCoordinatorHolder?.isPiInputRevisionCurrent(sessionId, revision) ?? false;
+}
+
+export function tryAcquirePiAdoptionInputBarrier(sessionId: string, revision: object) {
+  return agentInputCoordinatorHolder?.tryAcquirePiAdoptionBarrier(sessionId, revision) ?? null;
+}
+
+export function resumeAfterPiAdoptionRecovery(sessionId: string): void {
+  agentInputCoordinatorHolder?.resumeAfterPiAdoptionRecovery(sessionId);
+}
+
+async function withPiInputIntent<T>(sessionId: string, operation: () => Promise<T>): Promise<T> {
+  const release = agentInputCoordinatorHolder?.beginPiInputIntent(sessionId);
+  try {
+    return await operation();
+  } finally {
+    release?.();
+  }
 }
 
 export function hasPendingSchedulerTargetInput(sessionId: string): boolean {
@@ -17167,6 +17198,13 @@ export async function registerMakerIpc(maker: Maker, options: RegisterMakerIpcOp
     },
   }));
 
+  captureCompanionRouteGuardHolder = (sessionId) => {
+    if (agentSwitchPending.get(sessionId) || getPendingSessionRuntimeMutation(sessionId)) return null;
+    const revision = agentSwitchPending.revision?.(sessionId);
+    if (revision === undefined) return null;
+    return () => !agentSwitchPending.get(sessionId) && !getPendingSessionRuntimeMutation(sessionId) &&
+      agentSwitchPending.revision?.(sessionId) === revision;
+  };
   readPendingAgentSwitchRouteHolder = (sessionId) => {
     const intent = agentSwitchPending.get(sessionId);
     // 只给 IM 默认路由同步读；IM 任务不能切到插件引擎，插件引擎意图按「没有」处理。
@@ -18828,7 +18866,7 @@ export async function registerMakerIpc(maker: Maker, options: RegisterMakerIpcOp
       },
     },
     {
-      sendToAgentAccepted: async (sessionId, message, createOpts, sendOpts) => {
+      sendToAgentAccepted: async (sessionId, message, createOpts, sendOpts) => withPiInputIntent(sessionId, async () => {
         // Only fresh user IPC waits, before taking any send/restart fence.
         // Internal continuations and turn cleanup must remain able to finish.
         const owner = getCurrentDbClientSnapshot();
@@ -18844,7 +18882,7 @@ export async function registerMakerIpc(maker: Maker, options: RegisterMakerIpcOp
             ? stampDirectSendSourceDevice(sendOpts, readDeviceLinkInvokeSourceDevice())
             : attachTrustedDesktopSendContext(message, sendOpts),
         );
-      },
+      }),
       assertRemoteInputControlBoundary: (sessionId, opts) =>
         assertRemoteInputControlBoundary(sessionId, isDeviceLinkInvoke(), opts),
     },
@@ -20864,6 +20902,8 @@ export async function registerMakerIpc(maker: Maker, options: RegisterMakerIpcOp
     MAKER_INVOKE.INPUT_ENQUEUE,
     async (event, sessionId: unknown, item: unknown, opts?: unknown) => {
       const sid = requireSessionId(sessionId);
+      if (!isDeviceLinkInvoke()) assertTrustedAppRendererEvent(event);
+      return withPiInputIntent(sid, async () => {
       await assertReviewExternalInputAllowed(sid);
       const deviceLinkInvoke = isDeviceLinkInvoke();
       if (!deviceLinkInvoke) assertTrustedAppRendererEvent(event);
@@ -21108,6 +21148,7 @@ export async function registerMakerIpc(maker: Maker, options: RegisterMakerIpcOp
         } else markQueuedAttachmentDurableAfterSnapshot(sid, parsed.clientId, attachmentOwnerId);
         throw err;
       }
+      });
     },
   );
 
@@ -21139,6 +21180,8 @@ export async function registerMakerIpc(maker: Maker, options: RegisterMakerIpcOp
     MAKER_INVOKE.INPUT_STEER,
     async (event, sessionId: unknown, item: unknown, opts?: unknown) => {
       const sid = requireSessionId(sessionId);
+      if (!isDeviceLinkInvoke()) assertTrustedAppRendererEvent(event);
+      return withPiInputIntent(sid, async () => {
       await assertReviewExternalInputAllowed(sid);
       const deviceLinkInvoke = isDeviceLinkInvoke();
       if (!deviceLinkInvoke) assertTrustedAppRendererEvent(event);
@@ -21323,9 +21366,16 @@ export async function registerMakerIpc(maker: Maker, options: RegisterMakerIpcOp
           );
         }
         const runSteer = () => inputCoordinator.steer(sid, queued, steerOpts);
-        const accepted = await (deviceLinkInvoke
+        let accepted = await (deviceLinkInvoke
           ? runSteer()
           : trustedDesktopSteerText.run(queued.text, runSteer));
+        if (!accepted && inputCoordinator.isPiAdoptionBarrierActive(sid)) {
+          // A steer racing native adoption must retain the message and attachments.
+          if (!inputCoordinator.hasPendingQueueItem(sid, queued.clientId)) {
+            await inputCoordinator.enqueueFenced(sid, queued);
+          }
+          accepted = true;
+        }
         acceptedByCoordinator = accepted;
         assertCurrentInputGeneration();
         if (accepted) {
@@ -21372,6 +21422,7 @@ export async function registerMakerIpc(maker: Maker, options: RegisterMakerIpcOp
         }
         throw err;
       }
+      });
     },
   );
 

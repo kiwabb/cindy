@@ -12,6 +12,8 @@ interface HeldLockRecord {
   /** 本次获取实际安装的锁条目；仅用于在条目结算时标记失效，不用于判断归属。 */
   entry: Promise<unknown>;
   active: boolean;
+  /** Unlike active, this stays true after the watchdog until the task finishes. */
+  running: boolean;
 }
 
 const heldLockKeys = new AsyncLocalStorage<ReadonlyMap<string, HeldLockRecord>>();
@@ -47,6 +49,38 @@ export const sendToSessionLocks = new Map<string, Promise<unknown>>();
 // overlap a new runtime with that close. Only this session is fenced.
 const restarts = new Map<string, { token: symbol; acquired: boolean }>();
 const lockWaiters = new Map<string, Set<(error: Error) => void>>();
+
+// One aggregate per session, not a retained list of promises. An abandoned run
+// leaves its count outstanding (fail closed), while settled sessions are removed.
+// A fence detaches the aggregate synchronously so its own lease is not counted.
+interface RunningEntries {
+  count: number;
+  drained: Promise<void>;
+  resolveDrained: () => void;
+}
+const runningEntries = new Map<string, RunningEntries>();
+const installedEntries = new WeakSet<Promise<unknown>>();
+// A foreign entry may itself be a timeout gate, so even its settlement cannot
+// prove the real holder stopped. Retain only the affected session and fail
+// closed for adoption; ordinary sends and watchdogs are unchanged.
+const unprovableSessions = new Set<string>();
+
+function trackRealSettlement(sessionId: string, run: Promise<unknown>): void {
+  let state = runningEntries.get(sessionId);
+  if (!state) {
+    const { promise: drained, resolve: resolveDrained } = Promise.withResolvers<void>();
+    state = { count: 0, drained, resolveDrained };
+    runningEntries.set(sessionId, state);
+  }
+  const tracked = state;
+  tracked.count++;
+  const settled = () => {
+    if (--tracked.count !== 0) return;
+    if (runningEntries.get(sessionId) === tracked) runningEntries.delete(sessionId);
+    tracked.resolveDrained();
+  };
+  void run.then(settled, settled);
+}
 
 export function assertSessionNotRestarting(sessionId: string, token?: symbol): void {
   const restart = restarts.get(sessionId);
@@ -106,6 +140,36 @@ export async function withSessionRestartLock<T>(
   }
 }
 
+/**
+ * Fence a companion adoption against both the ordinary queue and all real
+ * pre-fence runs, including holders whose watchdog already bailed. Admission is
+ * not cancellable: neither an abandoned caller nor a timeout can release a
+ * live adoption. The task must settle after its own cancellation/cleanup.
+ *
+ * Call outside a send critical section; a wrapper-owned section is rejected,
+ * including after its watchdog bails, instead of waiting on itself.
+ */
+export async function withCompanionAdoptionLock<T>(
+  sessionId: string,
+  task: () => Promise<T>,
+): Promise<T> {
+  assertSessionNotRestarting(sessionId);
+  if (heldLockKeys.getStore()?.get(sessionId)?.running) {
+    throw new Error('Companion adoption cannot run inside a session send lock');
+  }
+  const previous = sendToSessionLocks.get(sessionId);
+  if (previous && !installedEntries.has(previous)) unprovableSessions.add(sessionId);
+  if (unprovableSessions.has(sessionId)) {
+    throw new Error('Cannot prove the previous session lock holder has stopped');
+  }
+  const priorRuns = runningEntries.get(sessionId);
+  runningEntries.delete(sessionId);
+  return withSessionRestartLock(sessionId, async () => {
+    await priorRuns?.drained;
+    return task();
+  });
+}
+
 const SEND_LOCK_WARN_MS = 30_000;
 const SEND_LOCK_BAIL_MS = 5 * 60_000;
 
@@ -127,7 +191,9 @@ function installSendToSessionLockEntry(
   run: Promise<unknown>,
   getStage?: () => string | undefined,
 ): Promise<unknown> {
+  trackRealSettlement(sessionId, run);
   const previous = sendToSessionLocks.get(sessionId);
+  if (previous && !installedEntries.has(previous)) unprovableSessions.add(sessionId);
   let bail!: () => void;
   const bailGate = new Promise<void>((resolve) => {
     bail = resolve;
@@ -171,6 +237,7 @@ function installSendToSessionLockEntry(
     Promise.all([Promise.resolve(previous).catch(() => undefined), run.catch(() => undefined)]),
     bailGate,
   ]);
+  installedEntries.add(entry);
   void entry.finally(() => {
     settled = true;
     clearTimeout(warnTimer);
@@ -267,7 +334,7 @@ export async function withSendToSessionLock<T>(
     return task();
   }
   const { release, entry } = await acquireSendToSessionLockEntry(sessionId, undefined, getStage, signal);
-  const record: HeldLockRecord = { entry, active: true };
+  const record: HeldLockRecord = { entry, active: true, running: true };
   // 条目结算（含 bail 强制结算）即视为不再持有：此时嵌套调用必须重新排队。
   void entry.then(() => {
     record.active = false;
@@ -281,6 +348,7 @@ export async function withSendToSessionLock<T>(
     return await heldLockKeys.run(nextHeld, task);
   } finally {
     record.active = false;
+    record.running = false;
     release();
   }
 }

@@ -11,9 +11,16 @@ import { createPersonalUpdateManifest, hashFile, personalReleaseAssets } from '.
 import { validatePersonalManifest } from '../src/main/personal-update/contract.mjs';
 
 export function assertPublicationContext(manifest, env) {
+  const currentRevision = personalRevisionForRun(env.GITHUB_RUN_ID, env.GITHUB_RUN_ATTEMPT);
+  const buildAttempt = env.CINDY_PERSONAL_BUILD_ATTEMPT;
+  const revision = buildAttempt === undefined ? currentRevision : personalRevisionForRun(env.GITHUB_RUN_ID, buildAttempt);
+  if (buildAttempt !== undefined && (manifest.platform !== 'darwin' || manifest.arch !== 'arm64'
+    || manifest.channel !== 'personal-macos-arm64' || revision > currentRevision)) {
+    throw new Error('Personal update build attempt is not valid for this workflow');
+  }
   if (env.GITHUB_ACTIONS !== 'true' || env.GITHUB_REPOSITORY !== manifest.repository
     || env.GITHUB_REF !== 'refs/heads/main' || env.GITHUB_SHA !== manifest.sourceCommit
-    || personalRevisionForRun(env.GITHUB_RUN_ID, env.GITHUB_RUN_ATTEMPT) !== manifest.revision) {
+    || revision !== manifest.revision) {
     throw new Error('Personal updates may only publish the trusted main workflow source and revision');
   }
 }

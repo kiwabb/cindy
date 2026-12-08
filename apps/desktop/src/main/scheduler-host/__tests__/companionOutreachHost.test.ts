@@ -1,4 +1,4 @@
-import { mkdtemp, realpath, rm } from 'node:fs/promises';
+import { mkdtemp, readFile, realpath, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
@@ -6,20 +6,38 @@ import Database from 'better-sqlite3';
 import { drizzle } from 'drizzle-orm/better-sqlite3';
 import { afterEach, expect, it, vi } from 'vitest';
 import type { CreateScheduleInput, Schedule } from '@cindy/maker-scheduler';
+import type { Maker, Session } from '@cindy/maker-core';
+import type { DbClient } from '../../localDb/client/DbClient.js';
+import type * as LoggerModule from '../../logger.js';
+import type * as CrossProcessLockModule from '../../device-link/crossProcessLock.js';
+import type * as OutreachLedgerDesktopModule from '../companionOutreachLedger.desktop.js';
 
 import { EMPTY_COMPANION_CLOUD_SNAPSHOT } from '../../../shared/companionCloud.js';
 import { companionHomes } from '../../companion-cloud/homes.js';
 import { runMigrationReplay } from '../../localDb/migrationRunner.js';
 import { createPrivatePlanning } from '../../companion-state/privatePlanning.js';
 import { botProfiles, botProfileVersions, botSessionLinks, messages, sessions } from '../../localDb/schema.js';
+import { createDbClientForHandle } from '../../localDb/client/createDbClientForHandle.js';
+import { createDbTransportError, DB_TRANSPORT_OUTCOME_UNKNOWN } from '../../localDb/client/DbTransport.js';
+import { writeMessageRow, type MessageWriteBody, type MessageWriteOptions } from '../../localDb/messageWrite.js';
+import { readPiCompanionEmptyTranscriptProof, readPiCompanionTranscriptProof } from '../piCompanionTranscript.js';
+import { CompanionOutreachLedger } from '../companionOutreachLedger.js';
+import { createHash } from 'node:crypto';
 import {
   companionAutonomousSettings, startCompanionAutonomous, createCompanionFollowUp, readCompanionOutreachNote, withCompanionFollowUps,
 } from '../companionOutreachHost.js';
 import { currentPersonalFollowUpBinding, withPersonalFollowUpBinding } from '../personalFollowUpBinding.js';
 
 const h = vi.hoisted(() => ({
-  db: {} as unknown, client: {} as unknown, ownerDir: '', generate: vi.fn(), publish: vi.fn(), plan: vi.fn(),
+  db: {} as unknown, client: {} as unknown, ownerDir: '', generate: vi.fn(), publish: vi.fn(), plan: vi.fn(), log: vi.fn(),
   mode: 'local' as 'local' | 'cloud', ownerScope: 'local:fixture:1', ownerId: 'owner-fixture',
+  maker: undefined as Maker | undefined, sourcePath: null as string | null, revision: 0, pendingInput: false,
+  writerBusy: false, recovery: null as { retire?(): Promise<void> } | null,
+  oldTestDone: undefined as Promise<void> | undefined,
+  fastHostPorts: false,
+  lockTails: new Map<string, Promise<void>>(),
+  claims: new Set<string>(),
+  publications: new Map<string, Map<string, number>>(),
 }));
 vi.mock('../../appSessionState.js', () => ({
   getActiveAppSession: () => ({ mode: h.mode, dataOwnerId: h.ownerId }), ownerScopedUserDataPath: () => h.ownerDir,
@@ -29,6 +47,64 @@ vi.mock('../../device-link/broadcast-tap.js', () => ({
   captureDataOwnerBroadcastScope: () => h.ownerScope,
   isDataOwnerBroadcastScopeCurrent: (scope: string) => scope === h.ownerScope,
 }));
+// The long legacy host scenario exercises decisions, not cross-process locks.
+// Keep per-path serialization while avoiding repeated durable lock operations;
+// Pi journal/SQLite cases below continue to use the real lock implementation.
+vi.mock('../../device-link/crossProcessLock.js', async importOriginal => {
+  const original = await importOriginal<typeof CrossProcessLockModule>();
+  async function local<T>(path: string, run: (status: { held: true }) => Promise<T>) {
+    const previous = h.lockTails.get(path);
+    const { promise, resolve } = Promise.withResolvers<void>();
+    h.lockTails.set(path, promise);
+    if (previous) await previous;
+    try { return await run({ held: true }); }
+    finally {
+      if (h.lockTails.get(path) === promise) h.lockTails.delete(path);
+      resolve();
+    }
+  }
+  return {
+    ...original,
+    withCrossProcessLock: (...args: Parameters<typeof original.withCrossProcessLock>) =>
+      h.fastHostPorts ? local(args[0], args[2]) : original.withCrossProcessLock(...args),
+    withSecurityBoundaryLock: (...args: Parameters<typeof original.withSecurityBoundaryLock>) =>
+      h.fastHostPorts ? local(args[0], args[2]) : original.withSecurityBoundaryLock(...args),
+  };
+});
+vi.mock('../companionOutreachLedger.desktop.js', async importOriginal => {
+  const original = await importOriginal<typeof OutreachLedgerDesktopModule>();
+  return {
+    ...original,
+    createCompanionOutreachLedger(root: string, botId: string) {
+      if (!h.fastHostPorts) return original.createCompanionOutreachLedger(root, botId);
+      const scope = JSON.stringify([root, botId]);
+      let ledger: CompanionOutreachLedger;
+      ledger = new CompanionOutreachLedger(root, botId, {
+        async readPublications(_botId, after) {
+          return [...(h.publications.get(scope) ?? new Map<string, number>())].filter(([, at]) => at >= after);
+        },
+        async recordPublication(_botId, key, at) {
+          let entries = h.publications.get(scope);
+          if (!entries) h.publications.set(scope, entries = new Map());
+          entries.set(ledger.clientId(key), at);
+        },
+        async hasClaim(_botId, key) { return h.claims.has(JSON.stringify([scope, key])); },
+        async claim(_botId, key) {
+          const claim = JSON.stringify([scope, key]);
+          if (h.claims.has(claim)) return false;
+          h.claims.add(claim);
+          return true;
+        },
+      });
+      return ledger;
+    },
+  };
+});
+vi.mock('../../logger.js', async importOriginal => {
+  const original = await importOriginal<typeof LoggerModule>();
+  return { ...original, createLogger: (scope: string) => scope === 'companion-follow-up'
+    ? { ...original.createLogger(scope), info: h.log } : original.createLogger(scope) };
+});
 vi.mock('../../localDb/client/current.js', () => ({ getDbClient: () => h.client }));
 vi.mock('../../localDb/ipc/bots.js', () => ({
   readBotSettingsProfile: async () => ({ enabled: true, currentVersion: 1, identitySource: 'Fixture companion' }),
@@ -36,6 +112,23 @@ vi.mock('../../localDb/ipc/bots.js', () => ({
 vi.mock('../../localDb/ipc/messages.js', () => ({ createMessage: h.publish }));
 vi.mock('../../maker-host/active-catalog.js', () => ({ getActiveCatalog: () => ({}) }));
 vi.mock('../../maker-host/model-disable-store.js', () => ({ readModelDisableOverrides: () => ({}) }));
+vi.mock('../../maker-host/index.js', () => ({ getMakerIfReady: () => h.maker }));
+vi.mock('../../maker-host/companionOfflineContext.js', () => ({
+  prepareColdPiCompanionOptions: async () => ({
+    agentKind: 'pi', workingDir: h.ownerDir, botProfilePrompt: 'Fixture companion',
+    resumeSessionId: h.sourcePath ?? undefined,
+  }),
+}));
+vi.mock('../piCompanionStartupRecovery.js', () => ({
+  getPiCompanionRuntimeClaim: () => 'fixture-claim',
+  withPiCompanionWriterExclusion: async (_root: string, _owner: string, _session: string, _claim: string, run: () => Promise<unknown>) => {
+    if (h.writerBusy) throw Error('PI_ADOPTION_WRITER_BUSY');
+    return run();
+  },
+}));
+vi.mock('../piCompanionRecovery.js', () => ({
+  retainPiCompanionRecovery: (_key: string, job: { retire?(): Promise<void> }) => { h.recovery = job; },
+}));
 vi.mock('../../utility-model/textOneshotPinOptions.js', () => ({
   buildTextOneshotPinOptions: () => [{ agentKind: 'codex', providerId: 'fixture-provider', modelId: 'fixture-model' }],
 }));
@@ -54,10 +147,25 @@ vi.mock('../../maker-ipc/register.js', () => ({
   ensureSchedulerQueueRestored: async () => true,
   getSessionLastUserActionAt: () => null,
   isSchedulerTargetSessionBusy: () => false,
+  hasPendingSchedulerTargetInput: () => h.pendingInput,
+  captureCompanionRouteGuard: () => () => true,
+  capturePiAdoptionInputRevision: () => ({ revision: h.revision }),
+  isPiAdoptionInputRevisionCurrent: (_id: string, token: { revision: number }) => token.revision === h.revision,
+  tryAcquirePiAdoptionInputBarrier: (_id: string, token: { revision: number }) =>
+    token.revision === h.revision && !h.pendingInput
+      ? { isCurrent: () => token.revision === h.revision && !h.pendingInput, release() {} } : null,
   withSendToSessionLock: async (_sessionId: string, run: () => Promise<unknown>) => run(),
 }));
 
 afterEach(async () => {
+  // Vitest can time out an I/O-heavy case before its async body finishes.
+  // Do not reuse this file's shared mocks/owner until its cleanup has settled.
+  await h.oldTestDone;
+  h.oldTestDone = undefined;
+  h.fastHostPorts = false;
+  h.lockTails.clear();
+  h.claims.clear();
+  h.publications.clear();
   vi.useRealTimers();
   vi.clearAllMocks();
   h.plan.mockReset();
@@ -65,6 +173,12 @@ afterEach(async () => {
   h.mode = 'local';
   h.ownerScope = 'local:fixture:1';
   h.ownerId = 'owner-fixture';
+  h.maker = undefined;
+  h.sourcePath = null;
+  h.revision = 0;
+  h.pendingInput = false;
+  h.writerBusy = false;
+  h.recovery = null;
 });
 
 it('expires a creation binding in detached asynchronous work', async () => {
@@ -81,6 +195,9 @@ it('expires a creation binding in detached asynchronous work', async () => {
 it.skipIf(process.platform !== 'darwin' && process.platform !== 'win32')('uses the current canonical route and stores only one assistant row across repeated host dispatch', async () => {
   const sqlite = new Database(':memory:');
   const root = await realpath(await mkdtemp(join(tmpdir(), 'cindy-follow-up-host-')));
+  const completion = Promise.withResolvers<void>();
+  h.oldTestDone = completion.promise;
+  h.fastHostPorts = true;
   h.ownerDir = root;
   companionHomes.bindOwner(() => h.ownerScope, () => []);
   try {
@@ -177,14 +294,23 @@ it.skipIf(process.platform !== 'darwin' && process.platform !== 'win32')('uses t
     try {
       await engine.tick();
       await companionAutonomousSettings(botId, { sharing: true });
+      engine.stop();
+      engine = startCompanionAutonomous(() => false);
       vi.setSystemTime(evening + fiveMinutes);
       await engine.tick();
+      expect(h.log).toHaveBeenCalledWith('Autonomous companion decision', expect.objectContaining({ reason: 'not-selected' }));
+      engine.stop();
+      engine = startCompanionAutonomous(() => true);
+      vi.setSystemTime(evening + fiveMinutes);
+      await engine.tick();
+      expect(h.log).toHaveBeenCalledWith('Autonomous companion decision', expect.objectContaining({ reason: 'no-sharing-plan' }));
       expect(h.publish).toHaveBeenCalledOnce();
       await companionAutonomousSettings(botId, { greeting: true });
       vi.setSystemTime(evening + 2 * fiveMinutes);
       await engine.tick();
       await engine.tick();
       expect(h.publish).toHaveBeenCalledTimes(2);
+      expect(h.log).toHaveBeenCalledWith('Autonomous companion decision', expect.objectContaining({ reason: 'delivered' }));
       engine.stop();
       engine = startCompanionAutonomous(() => true);
       await engine.tick();
@@ -345,8 +471,11 @@ it.skipIf(process.platform !== 'darwin' && process.platform !== 'win32')('uses t
       h.generate.mockImplementationOnce(async () => ({
         ok: true, providerId: 'fixture-provider', model: 'fixture-model', text: 'About another date.',
       }));
+      h.log.mockClear();
       h.publish.mockRejectedValueOnce(Error('publication acknowledgement lost'));
       await engine.tick();
+      expect(h.log).toHaveBeenCalledWith('Autonomous companion decision', expect.objectContaining({ reason: 'publication-failed' }));
+      expect(h.log).not.toHaveBeenCalledWith('Autonomous companion decision', expect.objectContaining({ reason: 'unknown-failure' }));
       expect(h.publish).toHaveBeenCalledTimes(8);
       vi.setSystemTime(evening + 96 * 3_600_000 + fiveMinutes);
       await engine.tick();
@@ -474,6 +603,214 @@ it.skipIf(process.platform !== 'darwin' && process.platform !== 'win32')('uses t
       engine.stop();
     }
   } finally {
+    try {
+      sqlite.close();
+      await rm(root, { recursive: true, force: true });
+    } finally {
+      completion.resolve();
+    }
+  }
+});
+
+// Production tick -> journal/bridge -> message.insert SQLite transaction (db tier).
+// Regression: the old host generated Pi outreach as a utility one-shot, losing
+// native history; adjacent host cases mock publication, and bridge cases fake DB.
+// Minimal inputs: one old native user entry or NULL source, an input/permission
+// change, a profile CAS race, or a lost commit reply. No profile or network access.
+it.skipIf(process.platform !== 'darwin' && process.platform !== 'win32').each([
+  ['cold', 'success'], ['live', 'success'], ['empty', 'success'],
+  ['cold', 'input'], ['cold', 'revoke'], ['cold', 'cancel'], ['cold', 'profile-cas'], ['cold', 'lost-reply'],
+  ['cold', 'writer-busy'], ['cold', 'source-unavailable'], ['cold', 'unverified'], ['cold', 'recovery-pending'],
+] as const)('adopts Pi %s source safely with %s', async (kind, scenario) => {
+  const sqlite = new Database(':memory:');
+  const root = await realpath(await mkdtemp(join(tmpdir(), 'cindy-pi-outreach-')));
+  const sourcePath = join(root, 'source.jsonl');
+  const forkPath = join(root, 'fork.jsonl');
+  const botId = 'bot_pi_fixture';
+  const sessionId = 'pi-business-session';
+  const now = Date.parse('2026-11-23T11:00:00Z');
+  const text = 'Hello from the native Pi fork.';
+  const base = [{ type: 'message', id: 'base', parentId: null, message: { role: 'user', content: 'Earlier conversation' } }];
+  const lines = (rows: object[]) => rows.map(row => JSON.stringify(row)).join('\n') + '\n';
+  h.ownerDir = root;
+  h.sourcePath = kind === 'empty' ? null : sourcePath;
+  companionHomes.bindOwner(() => h.ownerScope, () => []);
+  vi.useFakeTimers({ toFake: ['Date'] });
+  vi.setSystemTime(now);
+  let engine: { tick(): Promise<void>; stop(): void } | undefined;
+  try {
+    sqlite.loadExtension(join(process.cwd(), 'native', 'sqlite-vec',
+      `${process.platform}-${process.arch}`, process.platform === 'win32' ? 'vec0.dll' : 'vec0.dylib'));
+    runMigrationReplay(sqlite, { drizzleDir: join(process.cwd(), 'drizzle') });
+    const db = drizzle(sqlite);
+    const client = createDbClientForHandle({ db: sqlite, drizzle: db });
+    h.client = client;
+    db.insert(sessions).values({
+      id: sessionId, source: 'bot', agentKind: 'pi', model: 'fixture-model', providerId: 'fixture-provider',
+      sdkSessionId: h.sourcePath, createdAt: now - 3_600_000, updatedAt: now - 3_600_000,
+    }).run();
+    db.insert(botProfiles).values({
+      id: botId, displayName: 'Fixture', status: 'active', currentVersion: 1,
+      canonicalSessionId: sessionId, createdAt: now, updatedAt: now,
+    }).run();
+    db.insert(botProfileVersions).values({ id: 'profile-pi', botId, version: 1, identitySource: 'Active companion snapshot', createdAt: now }).run();
+    db.insert(botSessionLinks).values({ id: 'link-pi', botId, sessionId, role: 'canonical', profileVersion: 1, createdAt: now }).run();
+    if (kind !== 'empty') {
+      await writeFile(sourcePath, lines([{ type: 'session', version: 3, id: 'source' }, ...base]));
+      db.insert(messages).values({
+        id: 'old-user', clientId: 'old-user', sessionId, role: 'user',
+        content: JSON.stringify('Earlier conversation'), createdAt: now - 3_600_000,
+      }).run();
+    }
+    let nativePath = sourcePath;
+    let nativeLeaf = 'base';
+    let leased = false;
+    const stage = async (input: { beforeDispatch?: () => Promise<void> }) => {
+      await input.beforeDispatch?.();
+      const source = kind === 'empty' ? null : sourcePath;
+      await writeFile(forkPath, lines([
+        { type: 'session', version: 3, id: 'fork', timestamp: new Date(now).toISOString(), cwd: root, ...(source ? { parentSession: source } : {}) },
+        ...(source ? base : []),
+        { type: 'message', id: 'trigger', parentId: source ? 'base' : null, message: { role: 'user', content: 'internal prompt' } },
+        { type: 'message', id: 'assistant', parentId: 'trigger', message: { role: 'assistant', stopReason: 'stop', content: [{ type: 'text', text: scenario === 'unverified' ? 'tampered private reply' : text }] } },
+        { type: 'context_edit', id: 'edit', parentId: 'assistant', targetId: 'trigger', replacement: null },
+      ]));
+      if (scenario === 'input') {
+        h.revision++;
+        h.pendingInput = true;
+        db.insert(messages).values({
+          id: 'accepted-user', clientId: 'accepted-user', sessionId, role: 'user',
+          content: JSON.stringify('Please keep this input'), createdAt: now,
+        }).run();
+      } else if (scenario === 'revoke') {
+        await companionAutonomousSettings(botId, { greeting: false });
+      } else if (scenario === 'cancel') {
+        engine!.stop();
+        h.revision++;
+        db.insert(messages).values({
+          id: 'accepted-user', clientId: 'accepted-user', sessionId, role: 'user',
+          content: JSON.stringify('Please keep this input'), createdAt: now,
+        }).run();
+      }
+      return {
+        sourcePid: process.pid, producerPid: 2147483647, sourcePath: source, sourceLeafId: source ? 'base' : null,
+        forkPath, forkLeafId: 'edit', triggerEntryId: 'trigger', assistantEntryId: 'assistant', text,
+        discard: async () => { await rm(forkPath, { force: true }); },
+      };
+    };
+    const native = {
+      stageCompanionProactive: stage,
+      observeCompanionNative: async () => ({ path: nativePath, leafId: nativeLeaf, settled: true }),
+      switchCompanionNative: async (input: { targetPath: string; targetLeafId: string }) => {
+        nativePath = input.targetPath; nativeLeaf = input.targetLeafId;
+      },
+      restoreCompanionNative: async (input: { targetPath: string; targetLeafId: string }) => {
+        nativePath = input.targetPath; nativeLeaf = input.targetLeafId;
+      },
+      confirmCompanionNative: async () => {},
+      tryAcquireCompanionTurnLease: () => () => {},
+      close: async () => {},
+    };
+    let live = kind === 'live' ? native as unknown as Session : undefined;
+    h.maker = {
+      getSession: () => live,
+      closeSessionIfCurrent: async (session: Session) => { if (live === session) live = undefined; },
+      tryAcquireColdPiCommit: () => {
+        if (leased) return null;
+        leased = true;
+        return { release: () => { leased = false; } };
+      },
+      stageEmptyPiCompanion: async (_options: unknown, input: { beforeDispatch?: () => Promise<void> }) => stage(input),
+      openPiCompanionOfflineSource: async (options: { resumeSessionId: string; onPiCompanionWriterSpawned(pid: number): Promise<void> }) => {
+        nativePath = options.resumeSessionId;
+        await options.onPiCompanionWriterSpawned(process.pid);
+        return native;
+      },
+    } as unknown as Maker;
+    if (scenario === 'writer-busy') h.writerBusy = true;
+    if (scenario === 'source-unavailable') h.maker = undefined;
+    const tx = client.tx.bind(client);
+    let publishAttempts = 0;
+    client.tx = (async (name: string, args: Record<string, unknown>) => {
+      if (name === 'message.insert' && args.publication === 'publish') {
+        publishAttempts++;
+        expect(args.piSessionAdoption).toEqual({
+          expectedSourcePath: h.sourcePath, forkPath, botId, profileVersion: 1,
+        });
+        if (scenario === 'recovery-pending') {
+          throw createDbTransportError(DB_TRANSPORT_OUTCOME_UNKNOWN, 'fixture commit status unknown');
+        }
+        if (scenario === 'profile-cas') db.update(botProfiles).set({ currentVersion: 2 }).run();
+      }
+      const result = await Reflect.apply(tx, client, [name, args]);
+      if (scenario === 'lost-reply' && name === 'message.insert' && args.publication === 'publish') {
+        db.insert(messages).values({
+          id: 'accepted-user', clientId: 'accepted-user', sessionId, role: 'user',
+          content: JSON.stringify('Please keep this input'), createdAt: now,
+        }).run();
+        throw createDbTransportError(DB_TRANSPORT_OUTCOME_UNKNOWN, 'fixture reply lost after commit');
+      }
+      return result;
+    }) as DbClient['tx'];
+    h.publish.mockImplementation(async (id: string, body: MessageWriteBody, options: MessageWriteOptions) => {
+      const { row } = await writeMessageRow(client, id, body, options);
+      return { id: row.id, createdAt: new Date(row.createdAt).toISOString() };
+    });
+    h.generate.mockClear();
+    await companionAutonomousSettings(botId, { greeting: true });
+    h.log.mockClear();
+    engine = startCompanionAutonomous(() => true);
+    await engine.tick();
+    await engine.tick();
+    expect(h.generate).not.toHaveBeenCalled();
+    const expectedReason = scenario === 'writer-busy' ? 'pi-writer-busy'
+      : scenario === 'source-unavailable' ? 'pi-source-unavailable'
+      : scenario === 'unverified' ? 'pi-transcript-unverified'
+      : scenario === 'recovery-pending' ? 'pi-recovery-pending' : null;
+    if (expectedReason) {
+      expect(h.log).toHaveBeenCalledWith('Autonomous companion decision', expect.objectContaining({ reason: expectedReason }));
+      expect(h.log).not.toHaveBeenCalledWith('Autonomous companion decision', expect.objectContaining({ reason: 'unknown-failure' }));
+      const diagnostics = JSON.stringify(h.log.mock.calls);
+      expect(diagnostics).not.toContain(root);
+      expect(diagnostics).not.toContain(text);
+      expect(diagnostics).not.toContain('Earlier conversation');
+      expect(diagnostics).not.toContain('tampered private reply');
+    }
+    const rows = db.select().from(messages).all();
+    const assistant = rows.filter(row => row.role === 'assistant');
+    const pointer = db.select().from(sessions).get()!.sdkSessionId;
+    if (kind !== 'empty') {
+      expect(rows.find(row => row.id === 'old-user')?.content).toBe(JSON.stringify('Earlier conversation'));
+    }
+    if (scenario === 'lost-reply') {
+      expect(rows.find(row => row.id === 'accepted-user')?.content).toBe(JSON.stringify('Please keep this input'));
+    }
+    if (scenario === 'success' || scenario === 'lost-reply') {
+      expect(publishAttempts).toBe(1);
+      expect(pointer).toBe(forkPath);
+      expect(assistant).toHaveLength(1);
+      expect(assistant[0]!.content).toBe(text);
+      const proofArgs = {
+        forkPath, forkLeafId: 'edit', triggerEntryId: 'trigger', assistantEntryId: 'assistant',
+        responseHash: createHash('sha256').update(text).digest('hex'),
+      };
+      const proof = kind === 'empty'
+        ? await readPiCompanionEmptyTranscriptProof(proofArgs)
+        : await readPiCompanionTranscriptProof({ ...proofArgs, sourcePath, sourceLeafId: 'base' });
+      expect(proof.forkContentVerified).toBe(true);
+      expect(await readFile(pointer!, 'utf8')).toContain(text);
+    } else {
+      expect(pointer).toBe(sourcePath);
+      expect(assistant).toHaveLength(0);
+      expect(rows.find(row => row.id === 'old-user')?.content).toBe(JSON.stringify('Earlier conversation'));
+      if (scenario === 'profile-cas') expect(publishAttempts).toBe(1);
+      if (scenario === 'input' || scenario === 'cancel') {
+        expect(rows.find(row => row.id === 'accepted-user')?.content).toBe(JSON.stringify('Please keep this input'));
+      }
+    }
+  } finally {
+    engine?.stop();
+    await h.recovery?.retire?.();
     sqlite.close();
     await rm(root, { recursive: true, force: true });
   }

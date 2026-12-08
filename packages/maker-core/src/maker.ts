@@ -43,6 +43,8 @@ import type {
 import type { PiRuntimeCapabilityManifest } from './types/pi-runtime-capabilities.js';
 import { piExplicitSkillRuntimePath } from './agents/pi/skill-runtime-provenance.js';
 import { fingerprintPiProjectSkillEntrypoint } from './agents/pi/project-resource-assembly.js';
+import type { PiAgent, PiCompanionEmptyStage, PiCompanionOfflineStartOptions } from './agents/pi/index.js';
+import type { HostTurnContext } from './agents/shared/host-turn-context.js';
 import { Session, generateSessionId, type SessionStartupPreferences } from './session.js';
 import { withFastModePolicy } from './agents/shared/fast-mode-policy.js';
 import { NotSupportedError } from './types/capabilities.js';
@@ -548,6 +550,18 @@ export class Maker {
   >();
   /** All create paths, including anonymous ids, that may still publish or quarantine a handle. */
   private readonly pendingSessionCreations = new Set<Promise<Session>>();
+  /** Per-business-id exclusion for the host's offline Pi commit. */
+  private readonly coldPiCommits = new Map<string, Promise<void>>();
+  /** Native startups whose termination has not been confirmed. */
+  private readonly unconfirmedNativeStartups = new Map<string, Set<symbol>>();
+  private readonly shutdownSignal = new AbortController();
+  private readonly pendingOfflinePiSources = new Set<Promise<AgentSessionHandle>>();
+  private readonly pendingEmptyPiStages = new Set<Promise<PiCompanionEmptyStage>>();
+  private readonly failedEmptyPiDiscards = new Set<() => Promise<void>>();
+  private readonly offlinePiSources = new Set<{
+    sessionId: string;
+    close: (options?: AgentSessionTeardownOptions) => Promise<void>;
+  }>();
   /** Application-owned transcripts use the normal in-memory lifecycle without private storage. */
   private readonly localAgentSessions = new Set<Session>();
   /** Once shutdown starts, no new handle may race past its creation barrier. */
@@ -681,6 +695,164 @@ export class Maker {
       entry.onCleaned?.();
     }
   }
+  /**
+   * Reserve an idle business session while the host commits and closes its
+   * offline Pi source. The host must release only after native close completes.
+   */
+  tryAcquireColdPiCommit(sessionId: string): { release(): void } | null {
+    if (this.shutdownStarted || this.coldPiCommits.has(sessionId)
+      || this.activeSessions.has(sessionId) || this.inFlightSessionCreations.has(sessionId)
+      || this.failedHandleCleanups.has(sessionId) || this.unconfirmedNativeStartups.has(sessionId)
+      || this.sdkSessionPersistenceTails.has(sessionId)) {
+      return null;
+    }
+    const { promise: gate, resolve } = Promise.withResolvers<void>();
+    this.coldPiCommits.set(sessionId, gate);
+    return {
+      release: () => {
+        if (this.coldPiCommits.get(sessionId) !== gate) return;
+        this.coldPiCommits.delete(sessionId);
+        resolve();
+      },
+    };
+  }
+
+  private waitForColdPiCommit(gate: Promise<void>, signal?: AbortSignal): Promise<void> {
+    return new Promise<void>((resolve, reject) => {
+      const finish = (error?: unknown) => {
+        signal?.removeEventListener('abort', onAbort);
+        this.shutdownSignal.signal.removeEventListener('abort', onShutdown);
+        if (error !== undefined) reject(error); else resolve();
+      };
+      const onAbort = () => finish(signal!.reason);
+      const onShutdown = () => finish(new Error('Maker is shutting down; refusing to create a new session'));
+      signal?.addEventListener('abort', onAbort, { once: true });
+      this.shutdownSignal.signal.addEventListener('abort', onShutdown, { once: true });
+      if (signal?.aborted) onAbort();
+      else if (this.shutdownStarted) onShutdown();
+      else void gate.then(() => finish());
+    });
+  }
+
+  private trackUnconfirmedNativeStartup(sessionId: string): () => void {
+    const token = Symbol();
+    const pending = this.unconfirmedNativeStartups.get(sessionId) ?? new Set<symbol>();
+    pending.add(token);
+    this.unconfirmedNativeStartups.set(sessionId, pending);
+    return () => {
+      pending.delete(token);
+      if (pending.size === 0 && this.unconfirmedNativeStartups.get(sessionId) === pending) {
+        this.unconfirmedNativeStartups.delete(sessionId);
+      }
+    };
+  }
+
+  /**
+   * Generate a native first turn without creating a Session. The host holds the
+   * cold commit lease and checks that the durable native id is still null.
+   */
+  async stageEmptyPiCompanion(
+    options: StartSessionOptions & { sessionId: string },
+    input: { prompt: string; signal: AbortSignal; tempRoot: string; hostTurnContext?: HostTurnContext; beforeDispatch?: () => Promise<void> },
+  ): Promise<PiCompanionEmptyStage> {
+    input.signal.throwIfAborted();
+    if (this.shutdownStarted) throw new Error('Maker is shutting down; refusing to stage a Pi companion turn');
+    const signal = AbortSignal.any([input.signal, this.shutdownSignal.signal]);
+    const staging = Promise.resolve().then(async () => {
+      signal.throwIfAborted();
+      const agent = this.requireAgent('pi') as BaseAgent & Partial<Pick<PiAgent, 'stageCompanionProactiveEmpty'>>;
+      if (!agent.stageCompanionProactiveEmpty) throw new Error('Pi empty companion staging is unavailable');
+      const stage = await agent.stageCompanionProactiveEmpty(options, { ...input, signal });
+      if (signal.aborted) {
+        const discarded = Promise.withResolvers<void>();
+        let cleanup: Promise<void> | undefined;
+        const discard = (): Promise<void> => {
+          if (!cleanup) {
+            cleanup = Promise.resolve().then(() => stage.discard()).then(() => {
+              this.failedEmptyPiDiscards.delete(discard);
+              discarded.resolve();
+            }, error => {
+              cleanup = undefined;
+              throw error;
+            });
+          }
+          return cleanup;
+        };
+        this.failedEmptyPiDiscards.add(discard);
+        try {
+          await discard();
+        } catch (error) {
+          throw new AgentStartupCleanupPendingError('Pi empty companion discard remains unconfirmed', {
+            cause: error, whenStopped: discarded.promise, retryCleanup: discard,
+          });
+        }
+        signal.throwIfAborted();
+      }
+      return stage;
+    });
+    this.pendingEmptyPiStages.add(staging);
+    try {
+      return await staging;
+    } finally {
+      this.pendingEmptyPiStages.delete(staging);
+    }
+  }
+
+  /**
+   * Open a host-prepared snapshot without publishing a Session. Retain the
+   * native handle until close confirms exit, including after a failed close.
+   */
+  async openPiCompanionOfflineSource(
+    options: PiCompanionOfflineStartOptions & { sessionId: string },
+    signal?: AbortSignal,
+  ): Promise<AgentSessionHandle> {
+    signal?.throwIfAborted();
+    if (this.shutdownStarted) throw new Error('Maker is shutting down; refusing to open a Pi source');
+    const startup = Promise.resolve().then(async () => {
+      signal?.throwIfAborted();
+      if (this.shutdownStarted) throw new Error('Maker is shutting down; refusing to open a Pi source');
+      const handle = await this.requireAgent('pi').startSession(options);
+      const nativeClose = handle.close.bind(handle);
+      const stopped = Promise.withResolvers<void>();
+      let closing: Promise<void> | undefined;
+      const source = {
+        sessionId: options.sessionId,
+        close: (closeOptions?: AgentSessionTeardownOptions): Promise<void> => {
+          if (!closing) {
+            closing = Promise.resolve().then(() => nativeClose(closeOptions)).then(() => {
+              this.offlinePiSources.delete(source);
+              stopped.resolve();
+            }, error => {
+              closing = undefined;
+              throw error;
+            });
+          }
+          return closing;
+        },
+      };
+      this.offlinePiSources.add(source);
+      handle.close = source.close;
+      if (signal?.aborted || this.shutdownStarted) {
+        const cause = signal?.aborted ? signal.reason : new Error('Maker is shutting down');
+        try {
+          await source.close({ reason: 'navigation' });
+        } catch (error) {
+          throw new AgentStartupCleanupPendingError(
+            'Pi offline source cleanup remains unconfirmed',
+            { cause: error, whenStopped: stopped.promise, retryCleanup: () => source.close({ reason: 'navigation' }) },
+          );
+        }
+        throw cause;
+      }
+      return handle;
+    });
+    this.pendingOfflinePiSources.add(startup);
+    try {
+      return await startup;
+    } finally {
+      this.pendingOfflinePiSources.delete(startup);
+    }
+  }
 
   /**
    * 创建一个新会话。
@@ -727,15 +899,21 @@ export class Maker {
 
   private async createSessionWhileRunning(opts: CreateSessionOptions, signal?: AbortSignal): Promise<Session> {
     signal?.throwIfAborted();
+    if (this.shutdownStarted) throw new Error('Maker is shutting down; refusing to create a new session');
     if (!opts.id) {
       return this.createSessionOnce(opts, signal);
+    }
+    const gate = this.coldPiCommits.get(opts.id);
+    if (gate) {
+      await this.waitForColdPiCommit(gate, signal);
+      return this.createSessionWhileRunning(opts, signal);
     }
 
     // Any handle that failed cleanup before publication still owns this
     // business id. Confirm its shutdown before checking/starting live state.
     if (this.failedHandleCleanups.has(opts.id)) {
       await this.waitForSessionCleanup(this.retryFailedHandleCleanup(opts.id), signal);
-      signal?.throwIfAborted();
+      return this.createSessionWhileRunning(opts, signal);
     }
 
     // A cancelled creation still owns its native startup until cleanup settles.
@@ -764,7 +942,7 @@ export class Maker {
         throw error instanceof SessionCreationCleanupPendingError
           ? error : new SessionCreationCleanupPendingError({ cause: error });
       }
-      signal?.throwIfAborted();
+      return this.createSessionWhileRunning(opts, signal);
     }
     const reusable = this.activeSessions.get(opts.id);
     if (reusable) return reusable;
@@ -772,8 +950,12 @@ export class Maker {
     const inFlight = this.inFlightSessionCreations.get(opts.id);
     if (inFlight) return inFlight.promise;
 
-    const creation = { promise: this.createSessionOnce(opts, signal), signal };
+    // Install the singleflight before invoking startup: an adapter or hook can
+    // synchronously reenter Maker before createSessionOnce reaches its first await.
+    const { promise, resolve: resolveCreation } = Promise.withResolvers<Session>();
+    const creation = { promise, signal };
     this.inFlightSessionCreations.set(opts.id, creation);
+    resolveCreation(this.createSessionOnce(opts, signal));
     try {
       return await creation.promise;
     } finally {
@@ -971,6 +1153,8 @@ export class Maker {
       const resourcesReleased = runtimeStopped || error instanceof AgentStartupResourcesReleasedError;
       const authenticationFailed = error instanceof AgentNotAuthenticatedError;
       const startupError = resourcesReleased ? error.cause : error;
+      const confirmStopped = agentStartAttempted && !resourcesReleased && !authenticationFailed
+        ? this.trackUnconfirmedNativeStartup(id) : undefined;
       await notifyStartFailed(
         'agent-start',
         startupError,
@@ -980,13 +1164,13 @@ export class Maker {
         if (error.retryCleanup) {
           const retryCleanup = error.retryCleanup;
           this.failedHandleCleanups.set(id, {
-            handle: { close: async () => { await retryCleanup(); await notifyStartCleanupSucceeded(); } },
+            handle: { close: async () => { await retryCleanup(); confirmStopped?.(); await notifyStartCleanupSucceeded(); } },
             promise: null,
           });
         }
         // The adapter still owns this unpublished process. Its eventual close
         // must release only this startup's resources, even after a rebuild.
-        void error.whenStopped.then(notifyStartCleanupSucceeded).catch((cleanupError) => {
+        void error.whenStopped.then(() => { confirmStopped?.(); return notifyStartCleanupSucceeded(); }).catch((cleanupError) => {
           this.logger.warn('adapter startup cleanup remains unconfirmed', {
             sessionId: id, error: String(cleanupError),
           });
@@ -1582,6 +1766,7 @@ export class Maker {
   /** Reserve app exit synchronously, without aborting any process before the host reaper. */
   prepareForAppQuit(): void {
     this.shutdownStarted = true;
+    this.shutdownSignal.abort();
     for (const session of [...this.activeSessions.values(), ...this.localAgentSessions]) {
       if (!this.closeFacts.has(session)) {
         this.closeFacts.set(session, { reason: 'requested', transient: false });
@@ -1613,6 +1798,7 @@ export class Maker {
   async shutdown(opts?: { reason?: AgentSessionTeardownReason }): Promise<MakerShutdownReport> {
     if (opts?.reason === 'app-quit') this.prepareForAppQuit();
     this.shutdownStarted = true;
+    this.shutdownSignal.abort();
     // Fail closed: a caller that cannot name its boundary is treated as an
     // account boundary, so adapters with detached, credential-holding children
     // (Pi durable Subagents) always stop them rather than letting them run on
@@ -1668,6 +1854,19 @@ export class Maker {
     // before shutdown is active, closed, or present in failedHandleCleanups.
     const creationSnapshot = Array.from(this.pendingSessionCreations);
     await Promise.allSettled(creationSnapshot);
+    await Promise.allSettled(Array.from(this.pendingOfflinePiSources));
+    await Promise.allSettled(Array.from(this.pendingEmptyPiStages));
+    const emptyPiDiscards = Array.from(this.failedEmptyPiDiscards, discard =>
+      discard().catch(error => {
+        errors.push({ kind: 'empty-pi-discard', name: 'pi', error });
+      }),
+    );
+    const offlineSourceCloses = Array.from(this.offlinePiSources, source =>
+      source.close(teardown).catch(error => {
+        errors.push({ kind: 'offline-pi-source', name: source.sessionId, error });
+        sessionFailures.push({ sessionId: source.sessionId, agentKind: 'pi', error });
+      }),
+    );
 
     const finalAgentDisposes = agentEntries.map(([kind, agent], index) =>
       initialAgentDisposes[index]!
@@ -1698,6 +1897,8 @@ export class Maker {
       ...finalAgentDisposes,
       ...failedHandleCloses,
       ...lateSessionDetaches,
+      ...offlineSourceCloses,
+      ...emptyPiDiscards,
     ]);
 
     // Session close notifications enqueue host-owned cleanup (for example

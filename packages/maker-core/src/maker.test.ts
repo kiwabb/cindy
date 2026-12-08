@@ -1,4 +1,4 @@
-import { describe, expect, it, vi } from 'vitest';
+import { describe, expect, it, onTestFinished, vi } from 'vitest';
 import {
   mkdirSync,
   mkdtempSync,
@@ -30,6 +30,8 @@ import type { SessionMeta, SessionStorage } from './interfaces/session-storage.j
 import type { AgentKind, PermissionMode } from './types/common.js';
 import type { AgentEvent } from './types/events.js';
 import { fingerprintPiProjectSkillEntrypoint } from './agents/pi/project-resource-assembly.js';
+import { PI_COMPANION_OFFLINE_SOURCE } from './agents/pi/index.js';
+import type { PiCompanionEmptyStage } from './agents/pi/index.js';
 
 /** A generator that never completes — simulates a live session handle. */
 async function* neverEndingIterator(): AsyncGenerator<AgentEvent> {
@@ -354,6 +356,333 @@ function createDeferred<T = void>(): {
   });
   return { promise, resolve };
 }
+
+// Production Maker lease/createSession boundary: an offline Pi commit must not
+// race a live or unconfirmed writer (cold-commit exclusivity contract). Existing
+// startup tests do not exercise this host lease. Unit tier uses in-memory storage
+// and deferred handles; the minimal failing inputs are one id and a held writer.
+describe('Maker cold Pi commit lease', () => {
+  const options: CreateSessionOptions = { id: 'cold', agentKind: 'pi', workingDir: '/repo', model: 'm' };
+
+  it('waits before startup or storage, permits other ids, and releases idempotently', async () => {
+    const storage = createStorage();
+    const get = vi.spyOn(storage, 'get');
+    const start = vi.fn(async () => createHandle({ id: 'native', agentKind: 'pi' }));
+    const maker = new Maker({ agents: { pi: createAgent(start, 'pi') }, storage, logger: createLogger() });
+    const lease = maker.tryAcquireColdPiCommit('cold')!;
+    expect(lease).toBeTruthy();
+    expect(maker.tryAcquireColdPiCommit('cold')).toBeNull();
+    const controller = new AbortController();
+    const aborted = maker.createSession(options, controller.signal);
+    const waiting = maker.createSession(options);
+    controller.abort();
+    await expect(aborted).rejects.toBe(controller.signal.reason);
+    expect(start).not.toHaveBeenCalled();
+    expect(get).not.toHaveBeenCalled();
+    await maker.createSession({ ...options, id: 'other' });
+    expect(start).toHaveBeenCalledTimes(1);
+    lease.release();
+    const nextLease = maker.tryAcquireColdPiCommit('cold')!;
+    expect(nextLease).toBeTruthy();
+    lease.release();
+    await Promise.resolve();
+    expect(start).toHaveBeenCalledTimes(1);
+    nextLease.release();
+    const session = await waiting;
+    expect(session.id).toBe('cold');
+    expect(start).toHaveBeenCalledTimes(2);
+    expect(maker.tryAcquireColdPiCommit('cold')).toBeNull();
+    await maker.shutdown();
+  });
+
+  it('rejects acquisition synchronously during reentrant and in-flight startup', async () => {
+    const started = createDeferred<AgentSessionHandle>();
+    let reentrant: { release(): void } | null | undefined;
+    const maker = new Maker({
+      agents: { pi: createAgent(() => {
+        reentrant = maker.tryAcquireColdPiCommit('cold');
+        return started.promise;
+      }, 'pi') },
+      storage: createStorage(), logger: createLogger(),
+    });
+    const creating = maker.createSession(options);
+    expect(reentrant!).toBeNull();
+    expect(maker.tryAcquireColdPiCommit('cold')).toBeNull();
+    started.resolve(createHandle({ id: 'native', agentKind: 'pi' }));
+    await creating;
+    expect(maker.tryAcquireColdPiCommit('cold')).toBeNull();
+    await maker.closeSession('cold');
+    const lease = maker.tryAcquireColdPiCommit('cold');
+    expect(lease).not.toBeNull();
+    lease!.release();
+    await maker.shutdown();
+  });
+
+  it('refuses a failed native cleanup until a later creation confirms closure', async () => {
+    let canClose = false;
+    const handle = createHandle({ id: 'native', agentKind: 'pi' });
+    handle.close = async () => { if (!canClose) throw new Error('still alive'); };
+    const storage = createStorage();
+    const create = storage.create;
+    storage.create = vi.fn().mockRejectedValueOnce(new Error('storage failed')).mockImplementation(create);
+    const maker = new Maker({ agents: { pi: createAgent(async () => handle, 'pi') }, storage, logger: createLogger() });
+    await expect(maker.createSession(options)).rejects.toThrow('storage failed');
+    expect(maker.tryAcquireColdPiCommit('cold')).toBeNull();
+    canClose = true;
+    await maker.createSession(options);
+    await maker.closeSession('cold');
+    const lease = maker.tryAcquireColdPiCommit('cold');
+    expect(lease).not.toBeNull();
+    lease!.release();
+    await maker.shutdown();
+  });
+
+  it('keeps an adapter startup without retry cleanup fenced until stop is confirmed', async () => {
+    const stopped = createDeferred();
+    const maker = new Maker({
+      agents: { pi: createAgent(async () => {
+        throw new AgentStartupCleanupPendingError('pending', { cause: new Error('failed'), whenStopped: stopped.promise });
+      }, 'pi') },
+      storage: createStorage(), logger: createLogger(),
+    });
+    await expect(maker.createSession(options)).rejects.toThrow('pending');
+    expect(maker.tryAcquireColdPiCommit('cold')).toBeNull();
+    stopped.resolve();
+    await stopped.promise;
+    const lease = maker.tryAcquireColdPiCommit('cold');
+    expect(lease).not.toBeNull();
+    lease!.release();
+    await maker.shutdown();
+  });
+
+  it('rejects gated creation at shutdown without waiting for the lease holder', async () => {
+    const start = vi.fn(async () => createHandle({ id: 'native', agentKind: 'pi' }));
+    const maker = new Maker({ agents: { pi: createAgent(start, 'pi') }, storage: createStorage(), logger: createLogger() });
+    const lease = maker.tryAcquireColdPiCommit('cold')!;
+    const waiting = maker.createSession(options);
+    const rejected = expect(waiting).rejects.toThrow('shutting down');
+    await maker.shutdown();
+    await rejected;
+    expect(start).not.toHaveBeenCalled();
+    expect(maker.tryAcquireColdPiCommit('cold')).toBeNull();
+    lease.release();
+  });
+});
+
+// Maker's first-turn entry must stage only a native candidate under the host's
+// cold lease, not create a Session or mutate storage. Existing offline-snapshot
+// tests have a source file and do not cover an empty task. Unit tier uses a
+// deferred adapter and exercises abort/teardown at the producer boundary.
+describe('Maker empty Pi companion staging', () => {
+  const options = { sessionId: 'empty', workingDir: '/repo', model: 'm' };
+  const makeTempRoot = () => {
+    const root = mkdtempSync(path.join(tmpdir(), 'maker-pi-companion-'));
+    onTestFinished(() => rmSync(root, { recursive: true, force: true }));
+    return root;
+  };
+  const makeStage = (discard: () => Promise<void>): PiCompanionEmptyStage => ({
+    sourcePath: null, sourceLeafId: null, producerPid: 123, forkPath: '/candidate',
+    forkLeafId: 'leaf', triggerEntryId: 'trigger', assistantEntryId: 'assistant', text: 'hello', discard,
+  });
+
+  it('stages without storage, hooks or Session publication while ordinary creation waits', async () => {
+    const deferred = createDeferred<PiCompanionEmptyStage>();
+    const stage = vi.fn(() => deferred.promise);
+    const start = vi.fn(async () => createHandle({ id: 'ordinary', agentKind: 'pi' }));
+    const agent = Object.assign(createAgent(start, 'pi'), { stageCompanionProactiveEmpty: stage });
+    const storage = createStorage();
+    const get = vi.spyOn(storage, 'get');
+    const before = vi.fn();
+    const events = vi.fn();
+    const maker = new Maker({ agents: { pi: agent }, storage, logger: createLogger(), lifecycleHooks: { onBeforeStart: before } });
+    maker.on(events);
+    const lease = maker.tryAcquireColdPiCommit('empty')!;
+    const controller = new AbortController();
+    const beforeDispatch = vi.fn(async () => {});
+    const tempRoot = makeTempRoot();
+    const staging = maker.stageEmptyPiCompanion(options, { prompt: 'hello', signal: controller.signal, beforeDispatch, tempRoot });
+    const creating = maker.createSession({ id: 'empty', agentKind: 'pi', workingDir: '/repo', model: 'm' });
+    await Promise.resolve();
+    expect(stage).toHaveBeenCalledWith(options, expect.objectContaining({ prompt: 'hello', beforeDispatch, tempRoot }));
+    expect(start).not.toHaveBeenCalled();
+    expect(get).not.toHaveBeenCalled();
+    expect(before).not.toHaveBeenCalled();
+    expect(events).not.toHaveBeenCalled();
+    const result = makeStage(async () => {});
+    deferred.resolve(result);
+    expect(await staging).toBe(result);
+    expect(maker.getSession('empty')).toBeUndefined();
+    lease.release();
+    await creating;
+    expect(start).toHaveBeenCalledTimes(1);
+    await maker.shutdown();
+  });
+
+  it('cancels and waits for staging at shutdown before discarding an unreturned candidate', async () => {
+    const deferred = createDeferred<PiCompanionEmptyStage>();
+    let stageSignal: AbortSignal | undefined;
+    const agent = Object.assign(createAgent(async () => undefined, 'pi'), {
+      stageCompanionProactiveEmpty: (_options: unknown, input: { signal: AbortSignal }) => {
+        stageSignal = input.signal;
+        return deferred.promise;
+      },
+    });
+    const maker = new Maker({ agents: { pi: agent }, storage: createStorage(), logger: createLogger() });
+    const staging = maker.stageEmptyPiCompanion(options, { prompt: 'hello', signal: new AbortController().signal, tempRoot: makeTempRoot() });
+    const rejected = expect(staging).rejects.toBeDefined();
+    await Promise.resolve();
+    const shutdown = maker.shutdown();
+    expect(stageSignal?.aborted).toBe(true);
+    const discard = vi.fn(async () => {});
+    deferred.resolve(makeStage(discard));
+    await rejected;
+    await shutdown;
+    expect(discard).toHaveBeenCalledTimes(1);
+  });
+
+  it('retains a cancelled candidate when discard fails until retry succeeds', async () => {
+    const deferred = createDeferred<PiCompanionEmptyStage>();
+    const agent = Object.assign(createAgent(async () => undefined, 'pi'), {
+      stageCompanionProactiveEmpty: () => deferred.promise,
+    });
+    const maker = new Maker({ agents: { pi: agent }, storage: createStorage(), logger: createLogger() });
+    const controller = new AbortController();
+    const staging = maker.stageEmptyPiCompanion(options, { prompt: 'hello', signal: controller.signal, tempRoot: makeTempRoot() });
+    await Promise.resolve();
+    controller.abort();
+    const discard = vi.fn().mockRejectedValueOnce(new Error('still owned')).mockResolvedValue(undefined);
+    deferred.resolve(makeStage(discard));
+    const failure = await staging.catch(error => error);
+    expect(failure).toBeInstanceOf(AgentStartupCleanupPendingError);
+    await failure.retryCleanup();
+    await failure.whenStopped;
+    expect(discard).toHaveBeenCalledTimes(2);
+    await maker.shutdown();
+  });
+});
+
+// Production offline-source entry: the host stages without a Session,
+// storage writes or lifecycle hooks, and retains ownership after failed close.
+// Existing createSession coverage cannot exercise this isolated route. Unit
+// tier uses a deferred native handle and in-memory storage.
+describe('Maker Pi companion offline source', () => {
+  const makeOptions = () => {
+    const ownerRoot = mkdtempSync(path.join(tmpdir(), 'maker-pi-source-'));
+    onTestFinished(() => rmSync(ownerRoot, { recursive: true, force: true }));
+    const tempRoot = path.join(ownerRoot, 'pi-companion-private');
+    mkdirSync(tempRoot, { mode: 0o700 });
+    return {
+      sessionId: 'cold', workingDir: '/repo', model: 'm', resumeSessionId: path.join(ownerRoot, 'snapshot.jsonl'),
+      [PI_COMPANION_OFFLINE_SOURCE]: { sourcePath: '/original', tempRoot },
+    };
+  };
+
+  it('opens a native source without publishing or blocking an ordinary session', async () => {
+    const options = makeOptions();
+    const snapshot = createDeferred<AgentSessionHandle>();
+    const sourceHandle = createHandle({ id: 'snapshot', agentKind: 'pi' });
+    const start = vi.fn()
+      .mockImplementationOnce(() => snapshot.promise)
+      .mockResolvedValueOnce(createHandle({ id: 'ordinary', agentKind: 'pi' }));
+    const storage = createStorage();
+    const get = vi.spyOn(storage, 'get');
+    const before = vi.fn();
+    const events = vi.fn();
+    const maker = new Maker({
+      agents: { pi: createAgent(start, 'pi') }, storage, logger: createLogger(),
+      lifecycleHooks: { onBeforeStart: before },
+    });
+    maker.on(events);
+    const opening = maker.openPiCompanionOfflineSource(options);
+    await Promise.resolve();
+    expect(start).toHaveBeenCalledWith(options);
+    expect(get).not.toHaveBeenCalled();
+    expect(before).not.toHaveBeenCalled();
+    expect(events).not.toHaveBeenCalled();
+    const ordinary = await maker.createSession({ id: 'cold', agentKind: 'pi', workingDir: '/repo', model: 'm' });
+    snapshot.resolve(sourceHandle);
+    const source = await opening;
+    expect(maker.getSession('cold')).toBe(ordinary);
+    expect(maker.listActiveSessions()).toEqual([ordinary]);
+    expect(maker.tryAcquireColdPiCommit('cold')).toBeNull();
+    await source.close();
+    await maker.shutdown();
+  });
+
+  it('does not overwrite ordinary cleanup ownership with an offline startup failure', async () => {
+    const options = makeOptions();
+    const stopped = createDeferred();
+    const failure = new AgentStartupCleanupPendingError('offline pending', {
+      cause: new Error('offline failed'),
+      whenStopped: stopped.promise,
+      retryCleanup: async () => { stopped.resolve(); },
+    });
+    let canClose = false;
+    const handle = createHandle({ id: 'ordinary', agentKind: 'pi' });
+    handle.close = async () => { if (!canClose) throw new Error('ordinary still alive'); };
+    const storage = createStorage();
+    const originalCreate = storage.create;
+    storage.create = vi.fn().mockRejectedValueOnce(new Error('storage failed')).mockImplementation(originalCreate);
+    const start = vi.fn().mockRejectedValueOnce(failure).mockResolvedValue(handle);
+    const maker = new Maker({ agents: { pi: createAgent(start, 'pi') }, storage, logger: createLogger() });
+    await expect(maker.openPiCompanionOfflineSource(options)).rejects.toBe(failure);
+    await expect(maker.createSession({ id: 'cold', agentKind: 'pi', workingDir: '/repo', model: 'm' }))
+      .rejects.toThrow('storage failed');
+    await failure.retryCleanup!();
+    await failure.whenStopped;
+    expect(maker.tryAcquireColdPiCommit('cold')).toBeNull();
+    canClose = true;
+    await maker.createSession({ id: 'cold', agentKind: 'pi', workingDir: '/repo', model: 'm' });
+    await maker.shutdown();
+  });
+
+  it('retries a source close that failed after publication when Maker shuts down', async () => {
+    const options = makeOptions();
+    const handle = createHandle({ id: 'snapshot', agentKind: 'pi' });
+    const close = vi.fn().mockRejectedValueOnce(new Error('still alive')).mockResolvedValue(undefined);
+    handle.close = close;
+    const maker = new Maker({
+      agents: { pi: createAgent(async () => handle, 'pi') },
+      storage: createStorage(), logger: createLogger(),
+    });
+    const source = await maker.openPiCompanionOfflineSource(options);
+    await expect(source.close()).rejects.toThrow('still alive');
+    await maker.shutdown();
+    expect(close).toHaveBeenCalledTimes(2);
+    await source.close();
+    expect(close).toHaveBeenCalledTimes(2);
+  });
+
+  it('retains an aborted startup handle until a failed close is retried', async () => {
+    const options = makeOptions();
+    const startup = createDeferred<AgentSessionHandle>();
+    let canClose = false;
+    const handle = createHandle({ id: 'snapshot', agentKind: 'pi' });
+    const close = vi.fn(async () => { if (!canClose) throw new Error('still alive'); });
+    handle.close = close;
+    const maker = new Maker({
+      agents: { pi: createAgent(() => startup.promise, 'pi') },
+      storage: createStorage(), logger: createLogger(),
+    });
+    const controller = new AbortController();
+    const opening = maker.openPiCompanionOfflineSource(options, controller.signal);
+    await Promise.resolve();
+    controller.abort();
+    startup.resolve(handle);
+    const failure = await opening.catch(error => error);
+    expect(failure).toBeInstanceOf(AgentStartupCleanupPendingError);
+    let stopped = false;
+    void failure.whenStopped.then(() => { stopped = true; });
+    await Promise.resolve();
+    expect(stopped).toBe(false);
+    canClose = true;
+    await failure.retryCleanup();
+    await failure.whenStopped;
+    expect(stopped).toBe(true);
+    expect(close).toHaveBeenCalledTimes(2);
+    await maker.shutdown();
+  });
+});
 
 describe('application-owned session lifecycle', () => {
   // PR #7697 / 4401270741: visible apps enter createSession, not the already

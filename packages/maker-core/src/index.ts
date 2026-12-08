@@ -26,6 +26,9 @@ export {
 export { workspaceSettingsFiles, parseClaudeSettingsJson } from './agents/claude-code/workspace-settings-guard.js';
 export * from './agents/pi/managed-command.js';
 export { evaluatePiProjectTrust, piProjectKey } from './agents/pi/project-trust.js';
+export { PI_COMPANION_OFFLINE_SOURCE } from './agents/shared/companion-proactive.js';
+export { sweepPiCompanionStageDirectories } from './agents/pi/companion-stage-storage.js';
+export type { PiCompanionOfflineStartOptions, PiCompanionEmptyStage } from './agents/pi/index.js';
 export {
   assertReviewMessageContentPaths,
   buildReviewReadGrants,
@@ -60,6 +63,7 @@ export type {
 } from './agents/pi/transport.js';
 // pi 远端 agentHome 文件操作原语(host 经 SSH 实现)。
 export type { PiRemoteFileOps } from './agents/base-agent.js';
+export type { AgentSessionHandle, CompanionProactiveNativeState, CompanionProactiveStage } from './agents/base-agent.js';
 // 设备托管会话的链路往来快照(host 的任务隧道记录)。
 export type { DeviceHostedLinkActivity } from './agents/base-agent.js';
 
@@ -73,6 +77,7 @@ export * from './types/context-usage.js';
 export * from './memory/types.js';
 export {
   MemoryStorage,
+  formatMemoryIndex,
   sanitizeWorkdir,
   buildMemoryScopeKey,
   buildBotMemoryScopeKey,

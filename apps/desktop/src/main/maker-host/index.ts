@@ -45,8 +45,10 @@ import { builtinAgentKindOrNull, requireBuiltinAgentKind } from './engineKind.js
 import { readCodexThreadStorageReadOnly, prepareCodexResumeSession, resolveCodexThreadStorage, recordCodexThreadLocation } from './codex-thread-storage.js';
 import { createSessionArchiveSync, prepareArchiveSessions } from './session-archive-sync.js';
 import { getCurrentDbClientSnapshot } from '../localDb/client/current.js';
+import { createPiCompanionSnapshotCleanup, createPiCompanionStartupRecovery } from '../scheduler-host/piCompanionStartupRecovery.js';
 import { setSessionArchiveSyncRequester } from '../localDb/sessionArchiveSync.js';
-import { getActiveAppSession, activeOwnerScopeKey, isAppSessionBoundaryPending } from '../appSessionState.js';
+import { getActiveAppSession, activeOwnerScopeKey, isAppSessionBoundaryPending, onAppSessionInvalidated } from '../appSessionState.js';
+import { getUserDataDir } from '../userDataPath.js';
 import { remoteCodexProvider } from './ssh-codex-models.js';
 import { getActiveAuthRealm, getAuthState } from '../authManager.js';
 import { getCustomProvider, updateCustomProviderIfUnchanged } from './custom-provider-store.js';
@@ -63,6 +65,7 @@ import path from 'node:path';
 
 import {
   Maker,
+  sweepPiCompanionStageDirectories,
   type Session,
   isBotMcpServerAllowed,
   ClaudeCodeAgent,
@@ -156,6 +159,7 @@ import {
   isSessionInTurn,
   wireSessionToIpc,
   releaseSessionBindingsForOwnerBoundary,
+  resumeAfterPiAdoptionRecovery,
 } from '../maker-ipc/register.js';
 import { captureCompanionOwnerTurn } from '../companion-state/nativeTurns.js';
 import { MAKER_PUSH } from '../maker-ipc/channels.js';
@@ -441,6 +445,9 @@ type RemoteCcQuery = Awaited<
 >;
 
 let _maker: Maker | null = null;
+const schedulePiSnapshotCleanup = createPiCompanionSnapshotCleanup(onAppSessionInvalidated, error => {
+  desktopMakerLogger.warn('Pi snapshot cleanup postponed', { code: (error as NodeJS.ErrnoException).code });
+});
 setPluginModelPickerAgentProvider(() => _maker?.listAvailableAgents() ?? []);
 setPluginRouteAgentStatusProvider(async (agent) => _maker?.getAgentStatus(agent as AgentKind));
 let remoteWorkerBridge: ReturnType<typeof createOrcaRemoteWorkerBridge> | null = null;
@@ -2554,6 +2561,40 @@ export function getMaker(): Maker {
       },
     });
 
+    const piWriterClaims = new WeakMap<object, { setNativePid(pid: number): Promise<void>; release(): Promise<void> }>();
+    const releasePiWriterClaim = async (options: object, delay = 1_000): Promise<void> => {
+      const claim = piWriterClaims.get(options);
+      if (!claim) return;
+      try {
+        await claim.release();
+        if (piWriterClaims.get(options) === claim) piWriterClaims.delete(options);
+      } catch (error) {
+        desktopMakerLogger.warn('Pi writer claim release postponed', { code: (error as NodeJS.ErrnoException).code });
+        const timer = setTimeout(() => { void releasePiWriterClaim(options, Math.min(delay * 2, 30_000)); }, delay);
+        timer.unref?.();
+      }
+    };
+    const guardPiCompanionStartup = createPiCompanionStartupRecovery(() => {
+      const ownerId = getActiveAppSession().dataOwnerId;
+      const ownerKey = activeOwnerScopeKey();
+      const ownerRoot = ownerScopedUserDataPath();
+      const snapshot = getCurrentDbClientSnapshot();
+      const maker = _maker;
+      if (!ownerId || !snapshot || !maker || isAppSessionBoundaryPending()) throw Error('PI_ADOPTION_OWNER_CHANGED');
+      const context = {
+        ownerId, ownerKey: `${ownerKey}:${snapshot.clientEpoch}`, ownerRoot, db: snapshot.client, maker,
+        piSessionsRoot: path.join(app.getPath('userData'), 'pi-agent-home', 'sessions'),
+        userDataRoot: getUserDataDir(),
+        sweepStages: sweepPiCompanionStageDirectories,
+        onRecovered: resumeAfterPiAdoptionRecovery,
+        isCurrent: () => !isAppSessionBoundaryPending() && _maker === maker &&
+          activeOwnerScopeKey() === ownerKey && getActiveAppSession().dataOwnerId === ownerId &&
+          getCurrentDbClientSnapshot() === snapshot && ownerScopedUserDataPath() === ownerRoot,
+      };
+      schedulePiSnapshotCleanup(context);
+      return context;
+    });
+
     _maker = new Maker({
       createOneShotUsageRecorder,
       agents: makerAgents,
@@ -2609,6 +2650,13 @@ export function getMaker(): Maker {
       lifecycleHooks: {
         beforeTurn: applyProjectDirectoriesForTurn,
         prepareStartOptions: async (sessionId, opts) => {
+          const piWriter = await guardPiCompanionStartup(
+            sessionId, opts.agentKind === 'pi' && !opts.remoteHostId && !opts.agentDeviceId,
+          );
+          if (piWriter) {
+            piWriterClaims.set(opts, piWriter);
+            opts.onPiCompanionWriterSpawned = pid => piWriter.setNativePid(pid);
+          }
           pendingBotRuntimeSnapshots.delete(sessionId);
           // Agent 在另一台电脑上运行的任务：所有入口(界面、定时任务、IM、协同等)恢复时都以任务
           // 记录为准，Agent 回到原来那台电脑。读失败按本机任务处理(本机任务的启动与原来完全一致；
@@ -2803,6 +2851,7 @@ export function getMaker(): Maker {
           }
         },
         onStartFailed: async ({ sessionId, options, stage, error, runtimeMayBeAlive }) => {
+          if (!runtimeMayBeAlive) await releasePiWriterClaim(options);
           const lease = worktreeRuntimeLeases.get(options);
           if (lease && !runtimeMayBeAlive) {
             await releaseWorktreeRuntimeLease(lease).catch((error) => {
@@ -2825,6 +2874,7 @@ export function getMaker(): Maker {
           }
         },
         onStartCleanupSucceeded: async (sessionId, options) => {
+          await releasePiWriterClaim(options);
           const lease = worktreeRuntimeLeases.get(options);
           if (lease) {
             await releaseWorktreeRuntimeLease(lease).catch((error) => {
@@ -2846,6 +2896,7 @@ export function getMaker(): Maker {
             close,
             rehydrateCloseSuppression.isSuppressed(sessionId),
           );
+          await releasePiWriterClaim(options);
           clearUsagePricing(sessionId);
           const lease = worktreeRuntimeLeases.get(options);
           if (lease) {

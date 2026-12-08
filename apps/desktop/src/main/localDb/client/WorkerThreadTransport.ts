@@ -864,8 +864,15 @@ function messageInsert(readyDb, args) {
   const createdAt = expectNumber(payload.createdAt, 'createdAt');
   const sceneWindow = payload.sceneWindow;
   // Bind the deadline to the existing connection-local staged receipt.
+  const adoption = payload.piSessionAdoption === undefined ? undefined : asRecord(payload.piSessionAdoption, 'piSessionAdoption');
+  if (adoption && (payload.finalAdmission !== true || payload.userActivitySnapshot === undefined ||
+      payload.publicationDeadline === undefined || role !== 'assistant' || agentKind !== 'pi' ||
+      (adoption.expectedSourcePath !== null && (typeof adoption.expectedSourcePath !== 'string' || !adoption.expectedSourcePath.trim())) ||
+      typeof adoption.forkPath !== 'string' || !adoption.forkPath.trim() ||
+      adoption.expectedSourcePath === adoption.forkPath || typeof adoption.botId !== 'string' || !adoption.botId.trim() ||
+      !Number.isSafeInteger(adoption.profileVersion) || Number(adoption.profileVersion) < 1)) throw new Error('Invalid Pi session adoption');
   const sceneWindowJson = payload.userActivitySnapshot !== undefined
-    ? JSON.stringify({ sceneWindow: sceneWindow ?? null, publicationDeadline: payload.publicationDeadline ?? null, userActivitySnapshot: payload.userActivitySnapshot })
+    ? JSON.stringify({ sceneWindow: sceneWindow ?? null, publicationDeadline: payload.publicationDeadline ?? null, userActivitySnapshot: payload.userActivitySnapshot, ...(adoption ? { piSessionAdoption: adoption } : {}) })
     : payload.publicationDeadline === undefined
       ? (sceneWindow === undefined ? null : JSON.stringify(sceneWindow))
       : JSON.stringify({ sceneWindow: sceneWindow ?? null, publicationDeadline: payload.publicationDeadline });
@@ -904,8 +911,8 @@ function messageInsert(readyDb, args) {
     if (payload.publication === 'seal') {
       if (payload.finalAdmission !== true) throw new Error('Final admission is required to seal');
       changes = readyDb.prepare(
-        'UPDATE temp.cindy_pending_message_publications SET sealed = 1 WHERE id = ? AND session_id = ? AND client_id = ? AND sealed = 0',
-      ).run(id, sessionId, clientId).changes;
+        "UPDATE temp.cindy_pending_message_publications SET sealed = 1 WHERE id = ? AND session_id = ? AND client_id = ? AND sealed = 0 AND ((? = 0 AND json_type(scene_window, '$.piSessionAdoption') IS NULL) OR (role = ? AND content = ? AND tool_use_id IS ? AND agent_meta IS ? AND agent_kind IS ? AND created_at = ? AND scene_window IS ?))",
+      ).run(id, sessionId, clientId, adoption ? 1 : 0, role, content, toolUseId, agentMeta, agentKind, createdAt, sceneWindowJson).changes;
     } else if (payload.publication === 'publish') {
       if (payload.publicationDeadline !== undefined &&
           (payload.finalAdmission !== true || !Number.isSafeInteger(payload.publicationDeadline) ||
@@ -922,6 +929,14 @@ function messageInsert(readyDb, args) {
         'INSERT INTO messages (id, client_id, session_id, role, content, tool_use_id, agent_meta, agent_kind, created_at) SELECT id, client_id, session_id, role, content, tool_use_id, agent_meta, agent_kind, created_at FROM temp.cindy_pending_message_publications WHERE id = ? AND session_id = ? AND client_id = ? AND sealed = ? AND role = ? AND content = ? AND tool_use_id IS ? AND agent_meta IS ? AND agent_kind IS ? AND created_at = ? AND scene_window IS ?',
       ).run(id, sessionId, clientId, payload.finalAdmission === true ? 1 : 0,
         role, content, toolUseId, agentMeta, agentKind, createdAt, sceneWindowJson).changes;
+      if (adoption) {
+        if (changes !== 1) throw new Error('Pi adoption lost its pending row');
+        const adopted = readyDb.prepare(
+          "UPDATE sessions SET sdk_session_id = ? WHERE id = ? AND sdk_session_id IS ? AND agent_kind = 'pi' AND status = 'active' AND source = 'bot' AND remote_host_id IS NULL AND agent_device_id IS NULL AND NOT EXISTS (SELECT 1 FROM sessions WHERE id <> ? AND sdk_session_id = ?) AND EXISTS (SELECT 1 FROM bot_profiles p JOIN bot_session_links l ON l.bot_id = p.id WHERE p.id = ? AND p.status = 'active' AND p.canonical_session_id = sessions.id AND p.current_version = ? AND l.session_id = sessions.id AND l.role = 'canonical' AND l.archived_at IS NULL AND l.profile_version = ?)",
+        ).run(adoption.forkPath, sessionId, adoption.expectedSourcePath, sessionId, adoption.forkPath,
+          adoption.botId, adoption.profileVersion, adoption.profileVersion).changes;
+        if (adopted !== 1) throw new Error('PI_SESSION_ADOPTION_CONFLICT');
+      }
       if (changes > 0) readyDb.prepare('DELETE FROM temp.cindy_pending_message_publications WHERE id = ? AND session_id = ?').run(id, sessionId);
     } else if (payload.publication === 'rollback') {
       // CAS the complete published row; never remove a replacement or edited row.

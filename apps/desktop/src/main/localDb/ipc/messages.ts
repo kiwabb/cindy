@@ -8,7 +8,7 @@ import { parseAgentMetaRecord, patchMessageAgentMetaWithResultRow, findVisibleTo
   writeMessageContentRow, rollbackAssistantMessageRow, readVisiblePiUserEntry } from '../messageMutations.js';
 import type { MessageAgentMetaPatchResult, VisibleToolUseMessageLink } from '../messageMutations.js';
 export type { MessageAgentMetaPatchResult, VisibleToolUseMessageLink } from '../messageMutations.js';
-import type { CompanionPhotoPublication, UserActivitySnapshot } from '../client/tx/types.js';
+import type { CompanionPhotoPublication, PiSessionAdoption, UserActivitySnapshot } from '../client/tx/types.js';
 import { writeMessageRow } from '../messageWrite.js';
 import { scheduleNativeHistoryBackupCleanup } from '../../remote-agent/controller/nativeHistoryBackup.js';
 /**
@@ -1430,6 +1430,8 @@ export async function createMessage(
     userActivitySnapshot?: UserActivitySnapshot;
     /** Exclusive deadline enforced inside that transaction. */
     publicationDeadline?: number;
+    /** Host-only atomic native Pi session adoption. */
+    piSessionAdoption?: PiSessionAdoption;
     /** Host-only fresh publication proof. An idempotency readback is not a
      * result of this attempt. Requires the guarded publication transaction. */
     requireNewPublication?: true;

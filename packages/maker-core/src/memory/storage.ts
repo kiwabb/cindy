@@ -255,6 +255,31 @@ export interface MemoryStorageMeta {
   lastUsedAt: string;
 }
 
+/** Format the same derived index for persistent stores and read-only projections. */
+export function formatMemoryIndex(records: readonly MemoryRecord[]): string {
+  const grouped = new Map<MemoryType, MemoryRecord[]>();
+  for (const rec of records) {
+    const arr = grouped.get(rec.frontmatter.type) ?? [];
+    arr.push(rec);
+    grouped.set(rec.frontmatter.type, arr);
+  }
+  const lines: string[] = ['# Memory Index', ''];
+  if (records.length === 0) {
+    lines.push('_(empty — no memories saved yet for this workdir)_', '');
+  } else {
+    for (const type of CURATED_MEMORY_TYPES) {
+      const items = grouped.get(type);
+      if (!items || items.length === 0) continue;
+      lines.push(`## ${type}`);
+      for (const r of items) {
+        lines.push(`- [${r.filename}] ${r.frontmatter.title} — ${r.frontmatter.description}`);
+      }
+      lines.push('');
+    }
+  }
+  return lines.join('\n');
+}
+
 export class MemoryStorage {
   private indexCache: string | null = null;
   /**
@@ -673,32 +698,7 @@ export class MemoryStorage {
   }
 
   private async rebuildIndexInner(): Promise<void> {
-    const records = await this.list();
-    const grouped = new Map<MemoryType, MemoryRecord[]>();
-    for (const rec of records) {
-      const arr = grouped.get(rec.frontmatter.type) ?? [];
-      arr.push(rec);
-      grouped.set(rec.frontmatter.type, arr);
-    }
-    const lines: string[] = ['# Memory Index', ''];
-    if (records.length === 0) {
-      lines.push('_(empty — no memories saved yet for this workdir)_', '');
-    } else {
-      // 固定顺序 user → feedback → project → reference。**只列 curated 类型** ——
-      // `digest`(系统内部,如 pi 压缩摘要)故意排除:进 FTS 可 memory_search,但不进
-      // MEMORY.md、不进 system prompt(见 types.ts MEMORY_TYPES 注释)。新增 curated
-      // 类型时改 CURATED_MEMORY_TYPES;不要把 digest 加进来。
-      for (const type of CURATED_MEMORY_TYPES) {
-        const items = grouped.get(type);
-        if (!items || items.length === 0) continue;
-        lines.push(`## ${type}`);
-        for (const r of items) {
-          lines.push(`- [${r.filename}] ${r.frontmatter.title} — ${r.frontmatter.description}`);
-        }
-        lines.push('');
-      }
-    }
-    const content = lines.join('\n');
+    const content = formatMemoryIndex(await this.list());
     // 索引写盘前复核 (review #2388 Codex 13th P1): rebuildIndex 自身有多次
     // awaited shard reads, 边界不得在旧 owner 下重写 MEMORY.md。
     this.beforeFileWrite?.();
