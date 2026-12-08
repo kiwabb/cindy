@@ -530,8 +530,12 @@ it('uses committed affect and trusted silence through the scheduler draft bounda
   expect(draft).toMatchObject({
     candidate: { kind: 'random', probability: 2 / 288 * 2.5 },
     thread: { eventId: event.id, topic: 'Fixture', summary: 'Fixture summary' },
+    emotion: { sentiment: 'negative', observedAt: at },
   });
   expect(await draft?.isCurrent()).toBe(true);
+  const stale = await prepareOriginalCompanionDraft({ ...selection, now: at + 25 * 3_600_000, roll: 0 }, authorization);
+  expect(stale?.candidate.kind).toBe('random');
+  expect(stale?.emotion).toBeUndefined();
   await disk.transact(assertCurrent, state => {
     delete state.attempts[event.id];
     return { value: undefined, changed: true };

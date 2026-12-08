@@ -12,8 +12,8 @@ interface Binding {
     workspaceKind: string; sdkSessionId: string | null; model: string; providerId: string; effort: string;
     fastMode: boolean; permissionMode: string; title: string; remoteHostId: string | null;
     agentDeviceId: string | null; clearedAt: number; extraDirs: string; writableDirs: string };
-  link: { botId: string; role: string; routeKey: string | null; profileVersion: number };
-  profile: { id: string; displayName: string; description: string; currentVersion: number; status: string };
+  link: { botId: string; role: string; routeKey: string | null; profileVersion: number; archivedAt: number | null };
+  profile: { id: string; displayName: string; description: string; currentVersion: number; status: string; canonicalSessionId: string | null };
   version: { version: number; identitySource: string; capabilitiesJson: string };
 }
 interface Query {
@@ -25,15 +25,16 @@ interface Query {
 }
 
 const state = vi.hoisted(() => ({ root: '', binding: null as Binding | null, valid: true, ready: true, tx: vi.fn(),
-  tracker: vi.fn(), stage: undefined as undefined | (() => void) }));
+  owner: 'owner', tracker: vi.fn(), gate: vi.fn(), gateBefore: undefined as undefined | (() => void),
+  gateDone: undefined as undefined | (() => void), stage: undefined as undefined | (() => void) }));
 const processCalls = vi.hoisted(() => ({ spawn: vi.fn<typeof ChildProcess.spawn>() }));
 vi.mock('node:child_process', async importOriginal => {
   const actual = await importOriginal<typeof ChildProcess>();
   processCalls.spawn.mockImplementation(actual.spawn);
   return { ...actual, spawn: processCalls.spawn, default: { ...actual, spawn: processCalls.spawn } };
 });
-vi.mock('../../appSessionState.js', () => ({ activeOwnerScopeKey: () => 'owner:1:1',
-  getActiveAppSession: () => ({ dataOwnerId: 'owner' }), isAppSessionBoundaryPending: () => false,
+vi.mock('../../appSessionState.js', () => ({ activeOwnerScopeKey: () => `owner:${state.owner}:1`,
+  getActiveAppSession: () => ({ dataOwnerId: state.owner }), isAppSessionBoundaryPending: () => false,
   ownerScopedUserDataPath: () => state.root }));
 vi.mock('../../authManager.js', () => ({ getAuthState: () => ({ user: { name: 'Alex' } }) }));
 vi.mock('../../localDb/client/current.js', () => {
@@ -59,7 +60,13 @@ vi.mock('../../localDb/client/current.js', () => {
 vi.mock('../../maker-ipc/botLearningTracker.js', () => ({ botLearningTracker: { prepareProjectTeammate: state.tracker } }));
 vi.mock('../../localDb/botHistoryScope.js', () => ({ listBotTeammates: async () => [] }));
 vi.mock('../../companion-cloud/memoryCloudGate.js', () => ({
-  withLegacyMemoryAccess: async (_scope: string, work: () => Promise<unknown>) => work(),
+  withLegacyMemoryAccess: async (scope: string, work: () => Promise<unknown>) => {
+    state.gate(scope);
+    state.gateBefore?.();
+    const result = await work();
+    state.gateDone?.();
+    return result;
+  },
 }));
 vi.mock('../account-provider-readiness-barrier.js', () => ({ accountProviderReadinessBarrier: {
   hasScope: () => true, isCurrentAdoptable: () => true, waitForScope: async () => state.ready,
@@ -71,7 +78,7 @@ vi.mock('../model-context-settings.js', () => ({ resolveDesktopModelContextProvi
   applySessionContextWindowBudgetToCreateOpts: async (_: string, opts: { contextWindowBudget?: number | null }) => { opts.contextWindowBudget = 4096; } }));
 vi.mock('../newMakerDefaultsCache.js', () => ({ getThinkingEnabledFromMemory: () => false }));
 
-import { prepareColdPiCompanionOptions } from '../companionOfflineContext.js';
+import { prepareColdPiCompanionOptions, readPiCompanionOutreachMemory } from '../companionOfflineContext.js';
 import { hydrateBotProfileRuntime } from '../../maker-ipc/botProfileRuntime.js';
 import { createCompanionLifeContextReader } from '../../maker-ipc/companionLifeSchedule.js';
 
@@ -80,7 +87,9 @@ beforeEach(async () => {
   vi.useFakeTimers();
   vi.setSystemTime(new Date('2026-12-08T10:00:00Z'));
   state.root = await mkdtemp(path.join(os.tmpdir(), 'cold-pi-context-'));
-  state.valid = true; state.ready = true; state.stage = undefined; state.tx.mockClear(); state.tracker.mockClear();
+  state.valid = true; state.ready = true; state.owner = 'owner'; state.stage = undefined;
+  state.gateBefore = undefined; state.gateDone = undefined;
+  state.tx.mockClear(); state.tracker.mockClear(); state.gate.mockClear();
   processCalls.spawn.mockClear();
   const home = path.join(state.root, 'bots', 'bot');
   const cwd = path.join(home, 'workspace');
@@ -96,8 +105,8 @@ beforeEach(async () => {
     workspaceKind: 'project', sdkSessionId: '/history.jsonl', model: 'm', providerId: 'p', effort: 'high',
     fastMode: true, permissionMode: 'ask', title: 'chat', remoteHostId: null, agentDeviceId: null, clearedAt: 3,
     extraDirs: '[]', writableDirs: '[]' },
-    link: { botId: 'bot', role: 'canonical', routeKey: null, profileVersion: 1 },
-    profile: { id: 'bot', displayName: '小满', description: '老搭档', currentVersion: 1, status: 'active' },
+    link: { botId: 'bot', role: 'canonical', routeKey: null, profileVersion: 1, archivedAt: null },
+    profile: { id: 'bot', displayName: '小满', description: '老搭档', currentVersion: 1, status: 'active', canonicalSessionId: 's' },
     version: { version: 1, identitySource: soul, capabilitiesJson: JSON.stringify({ projectMode: true, memory: false,
       userContextSource: '时区：America/Los_Angeles\n对话时钟：开启' }) } };
 });
@@ -195,3 +204,108 @@ it('invalidates the delayed full-day reader when the bound profile changes', asy
   state.binding!.profile = { ...state.binding!.profile, currentVersion: 2 };
   await expect(opts!.readPiCompanionLifeSlot!()).rejects.toThrow('COMPANION_SCOPE_CHANGED');
 });
+
+it('does not open memory for a disabled, project-scoped or invalid companion', async () => {
+  const read = () => readPiCompanionOutreachMemory('s', () => {});
+  expect(await read()).toBeUndefined();
+  state.binding!.version.capabilitiesJson = JSON.stringify({ memory: false });
+  expect(await read()).toBeUndefined();
+  state.binding!.version.capabilitiesJson = JSON.stringify({ memory: true, projectMode: true });
+  expect(await read()).toBeUndefined();
+  state.binding!.version.capabilitiesJson = JSON.stringify({ memory: true });
+  state.binding!.link.role = 'thread';
+  expect(await read()).toBeUndefined();
+  state.binding!.link.role = 'canonical';
+  state.binding!.profile.canonicalSessionId = 'another-session';
+  expect(await read()).toBeUndefined();
+  state.binding!.profile.canonicalSessionId = 's';
+  state.binding!.session.agentDeviceId = 'remote';
+  expect(await read()).toBeUndefined();
+  state.binding!.session.agentDeviceId = null;
+  state.binding!.profile.currentVersion = 2;
+  expect(await read()).toBeUndefined();
+  expect(state.gate).not.toHaveBeenCalled();
+});
+
+it('returns undefined for empty memory without creating a store', async () => {
+  state.binding!.version.capabilitiesJson = JSON.stringify({ memory: true });
+  expect(await readPiCompanionOutreachMemory('s', () => {})).toBeUndefined();
+  expect(state.gate).toHaveBeenCalledWith(buildBotMemoryScopeKey('bot'));
+  expect(await readdir(path.join(state.root, 'bots', 'bot'))).toEqual(['workspace']);
+  expect(state.tx).not.toHaveBeenCalled();
+  expect(processCalls.spawn).not.toHaveBeenCalled();
+});
+
+it('returns bounded real bot memory excerpts with migration precedence and no foreign data', async () => {
+  state.binding!.version.capabilitiesJson = JSON.stringify({ memory: true });
+  const home = path.join(state.root, 'bots', 'bot', 'memories');
+  const legacy = path.join(state.root, 'maker-memory', memoryScopeDirName(buildBotMemoryScopeKey('bot')));
+  const foreign = path.join(state.root, 'bots', 'another-bot', 'memories');
+  const current = new MemoryStorage(home);
+  const old = new MemoryStorage(legacy);
+  const other = new MemoryStorage(foreign);
+  await current.init('bot:bot'); await old.init('bot:bot'); await other.init('bot:another-bot');
+  await current.write({ type: 'user', name: 'tea', title: 'Tea', description: 'Preference', body: 'Private jasmine tea preference' });
+  await old.write({ type: 'user', name: 'tea', title: 'Old', description: 'Old', body: 'Obsolete private preference' });
+  await old.write({ type: 'feedback', name: 'care', title: 'Care', description: 'Style', body: 'Private reassurance preference' });
+  await other.write({ type: 'user', name: 'secret', title: 'Foreign', description: 'Foreign', body: 'Foreign private data' });
+  const beforeHome = await readdir(home);
+  const beforeLegacy = await readdir(legacy);
+  const result = await readPiCompanionOutreachMemory('s', () => {});
+  expect(result).toBeDefined();
+  expect(result!.length).toBeLessThanOrEqual(8000);
+  expect(JSON.parse(result!).memories).toEqual(expect.arrayContaining([
+    expect.objectContaining({ file: 'user_tea.md', excerpt: 'Private jasmine tea preference' }),
+    expect.objectContaining({ file: 'feedback_care.md', excerpt: 'Private reassurance preference' }),
+  ]));
+  expect(result).not.toContain('Obsolete private preference');
+  expect(result).not.toContain('Foreign private data');
+  expect(await readdir(home)).toEqual(beforeHome);
+  expect(await readdir(legacy)).toEqual(beforeLegacy);
+  expect(state.gate).toHaveBeenCalledWith(buildBotMemoryScopeKey('bot'));
+  expect(state.tx).not.toHaveBeenCalled();
+  expect(processCalls.spawn).not.toHaveBeenCalled();
+});
+
+it('bounds escaped content and the number of memory excerpts', async () => {
+  state.binding!.version.capabilitiesJson = JSON.stringify({ memory: true });
+  const store = new MemoryStorage(path.join(state.root, 'bots', 'bot', 'memories'));
+  await store.init('bot:bot');
+  for (let i = 0; i < 8; i++) {
+    await store.write({ type: 'user', name: `item${i}`, title: `Private ${i}`,
+      description: 'Private', body: '\u0001'.repeat(600) });
+  }
+  const result = await readPiCompanionOutreachMemory('s', () => {});
+  expect(result).toBeDefined();
+  expect(result!.length).toBeLessThanOrEqual(8000);
+  const memories = JSON.parse(result!).memories;
+  expect(memories.length).toBeGreaterThan(0);
+  expect(memories.length).toBeLessThanOrEqual(5);
+  expect(memories[0].excerpt).toBe('\u0001'.repeat(500));
+});
+
+it('rechecks the binding after acquiring the migration gate before reading', async () => {
+  state.binding!.version.capabilitiesJson = JSON.stringify({ memory: true });
+  state.gateBefore = () => { state.binding!.version.capabilitiesJson = JSON.stringify({ memory: false }); };
+  await expect(readPiCompanionOutreachMemory('s', () => {})).rejects.toThrow('COMPANION_SCOPE_CHANGED');
+  expect(await readdir(path.join(state.root, 'bots', 'bot'))).toEqual(['workspace']);
+});
+
+it.each(['owner', 'route', 'profile', 'memory', 'canonical', 'cancel'] as const)(
+  'rejects stale memory when %s changes while the store is read', async change => {
+    state.binding!.version.capabilitiesJson = JSON.stringify({ memory: true });
+    const store = new MemoryStorage(path.join(state.root, 'bots', 'bot', 'memories'));
+    await store.init('bot:bot');
+    await store.write({ type: 'user', name: 'private', title: 'Private', description: 'Private', body: 'Private fixture' });
+    state.gateDone = () => {
+      if (change === 'owner') state.owner = 'other';
+      if (change === 'route' || change === 'cancel') state.valid = false;
+      if (change === 'profile') state.binding!.profile.currentVersion = 2;
+      if (change === 'memory') state.binding!.version.capabilitiesJson = JSON.stringify({ memory: false });
+      if (change === 'canonical') state.binding!.link.role = 'history';
+    };
+    await expect(readPiCompanionOutreachMemory('s', () => {
+      if (change === 'cancel' && !state.valid) throw new Error('cancelled');
+    })).rejects.toThrow(change === 'cancel' ? 'cancelled' : 'COMPANION_SCOPE_CHANGED');
+  },
+);

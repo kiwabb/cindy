@@ -36,6 +36,7 @@ const h = vi.hoisted(() => ({
   writerBusy: false, recovery: null as { retire?(): Promise<void> } | null,
   oldTestDone: undefined as Promise<void> | undefined,
   fastHostPorts: false,
+  memory: vi.fn(),
   lockTails: new Map<string, Promise<void>>(),
   claims: new Set<string>(),
   publications: new Map<string, Map<string, number>>(),
@@ -119,6 +120,7 @@ vi.mock('../../maker-host/companionOfflineContext.js', () => ({
     agentKind: 'pi', workingDir: h.ownerDir, botProfilePrompt: 'Fixture companion',
     resumeSessionId: h.sourcePath ?? undefined,
   }),
+  readPiCompanionOutreachMemory: (...args: unknown[]) => h.memory(...args),
 }));
 vi.mock('../piCompanionStartupRecovery.js', () => ({
   getPiCompanionRuntimeClaim: () => 'fixture-claim',
@@ -180,6 +182,7 @@ afterEach(async () => {
   h.pendingInput = false;
   h.writerBusy = false;
   h.recovery = null;
+  h.memory.mockReset();
 });
 
 it('expires a creation binding in detached asynchronous work', async () => {
@@ -620,7 +623,7 @@ it.skipIf(process.platform !== 'darwin' && process.platform !== 'win32')('uses t
 // change, a profile CAS race, or a lost commit reply. No profile or network access.
 it.skipIf(process.platform !== 'darwin' && process.platform !== 'win32').each([
   ['cold', 'success'], ['live', 'success'], ['empty', 'success'],
-  ['cold', 'input'], ['cold', 'revoke'], ['cold', 'cancel'], ['cold', 'profile-cas'], ['cold', 'lost-reply'], ['cold', 'lost-wish-reply'],
+  ['cold', 'input'], ['cold', 'revoke'], ['cold', 'cancel'], ['cold', 'profile-cas'], ['cold', 'lost-reply'], ['cold', 'lost-wish-reply'], ['cold', 'memory-revoked'],
   ['cold', 'writer-busy'], ['cold', 'source-unavailable'], ['cold', 'unverified'], ['cold', 'recovery-pending'],
 ] as const)('adopts Pi %s source safely with %s', async (kind, scenario) => {
   const sqlite = new Database(':memory:');
@@ -633,6 +636,8 @@ it.skipIf(process.platform !== 'darwin' && process.platform !== 'win32').each([
   const text = 'Hello from the native Pi fork.';
   const base = [{ type: 'message', id: 'base', parentId: null, message: { role: 'user', content: 'Earlier conversation' } }];
   const lines = (rows: object[]) => rows.map(row => JSON.stringify(row)).join('\n') + '\n';
+  h.memory.mockResolvedValue('Fixture private memory');
+  if (scenario === 'memory-revoked') h.memory.mockResolvedValueOnce('Fixture private memory').mockResolvedValueOnce(undefined);
   h.ownerDir = root;
   h.sourcePath = kind === 'empty' ? null : sourcePath;
   companionHomes.bindOwner(() => h.ownerScope, () => []);
@@ -666,7 +671,12 @@ it.skipIf(process.platform !== 'darwin' && process.platform !== 'win32').each([
     let nativePath = sourcePath;
     let nativeLeaf = 'base';
     let leased = false;
-    const stage = async (input: { beforeDispatch?: () => Promise<void> }) => {
+    const stage = async (input: { hostTurnContext?: { text: string }; beforeDispatch?: () => Promise<void> }) => {
+      if (scenario === 'lost-wish-reply' || scenario === 'memory-revoked') {
+        expect(input.hostTurnContext?.text).toBe('Fixture private memory');
+      } else {
+        expect(input.hostTurnContext).toBeUndefined();
+      }
       await input.beforeDispatch?.();
       const source = kind === 'empty' ? null : sourcePath;
       await writeFile(forkPath, lines([
@@ -759,7 +769,7 @@ it.skipIf(process.platform !== 'darwin' && process.platform !== 'win32').each([
       return messageToCamel(row);
     });
     h.generate.mockClear();
-    const planning = scenario === 'lost-wish-reply' ? createPrivatePlanning({
+    const planning = scenario === 'lost-wish-reply' || scenario === 'memory-revoked' ? createPrivatePlanning({
       ownerRoot: root,
       binding: { ownerId: 'owner-fixture', botId, sessionId, ownerEpoch: 'local:fixture:1',
         instanceId: 'fixture', deviceId: 'local' },

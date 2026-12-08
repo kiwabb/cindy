@@ -9270,7 +9270,7 @@ export class PiAgent extends BaseAgent {
                 }
                 let relationshipTone: PiCompanionTurnContext['relationshipTone'];
                 const readTone = opts.readPiCompanionRelationshipTone;
-                if (localCompanionTurn && desktopOwnerInput && handle.supportsHostTurnContext && readTone) {
+                if (localCompanionTurn && (desktopOwnerInput || proactive) && handle.supportsHostTurnContext && readTone) {
                   const stage = await awaitPiCompanionContextIO(Promise.resolve().then(() => readTone(now)).catch(() => undefined), () => undefined);
                   const remainingChars = availableChars - (characterClock ? clockSize : 0)
                     - (ownerClock ? JSON.stringify(ownerClock.reading).length : 0)
