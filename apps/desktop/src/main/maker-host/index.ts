@@ -2473,6 +2473,13 @@ export function getMaker(): Maker {
         return markCindyOfficialSkills(result.skills, remoteHostId);
       },
       listMcpServers: (input) => listBotRuntimeMcpServers({ ...input, agentKind: requireBuiltinAgentKind(input.agentKind, 'teammate runtime') }),
+      // 每一轮开始前把伙伴家里的文件收进数据库；动态引入是因为 bots.ts 反过来依赖本文件。
+      reconcileProfileFolder: async (botId) => {
+        const { reconcileBotProfileFolder, broadcastBotProfileChanged } = await import('../localDb/ipc/bots.js');
+        const derived = await reconcileBotProfileFolder(botId);
+        if (derived) broadcastBotProfileChanged({ botId, change: 'updated' });
+        return derived;
+      },
       // 伙伴绑了哪些平台的机器人(不含凭证): 主任务据此挂渠道原生 API 工具(见 hydrate 内注释)。
       listBotImChannels: ({ botId }) =>
         [...new Set(listBotImConnectionsForBot(botId).map((connection) => connection.channel))],
