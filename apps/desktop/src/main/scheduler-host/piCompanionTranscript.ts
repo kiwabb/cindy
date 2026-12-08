@@ -6,10 +6,12 @@ import { TextDecoder } from 'node:util';
 import type { PiCompanionNativeVersion } from './piCompanionAdoption.js';
 
 export type PiTranscriptProofErrorCode = 'INVALID_PATH' | 'UNAVAILABLE' | 'CHANGED' | 'LINE_TOO_LARGE' | 'INVALID_TRANSCRIPT' | 'UNVERIFIED';
+type PiTranscriptProofStage = 'unspecified' | 'arguments' | 'branch' | 'parent' | 'source-prefix' |
+  'empty-header' | 'unexpected-entry' | 'trigger' | 'assistant' | 'edit' | 'trigger-edit' | 'missing-edit';
 
 /** The message and code are deliberately independent of file names and transcript contents. */
 export class PiTranscriptProofError extends Error {
-  constructor(readonly code: PiTranscriptProofErrorCode) {
+  constructor(readonly code: PiTranscriptProofErrorCode, readonly stage: PiTranscriptProofStage = 'unspecified') {
     super(`Pi transcript proof: ${code}`);
     this.name = 'PiTranscriptProofError';
   }
@@ -21,7 +23,7 @@ type Scan = { entries: Map<string, Entry>; parentSession: unknown; emptyHeaderVa
 const MAX_LINE_BYTES = 8 * 1024 * 1024;
 const CHUNK_BYTES = 64 * 1024;
 
-function fail(code: PiTranscriptProofErrorCode): never { throw new PiTranscriptProofError(code); }
+function fail(code: PiTranscriptProofErrorCode, stage?: PiTranscriptProofStage): never { throw new PiTranscriptProofError(code, stage); }
 function object(value: unknown): Row | null {
   return value !== null && typeof value === 'object' && !Array.isArray(value) ? value as Row : null;
 }
@@ -151,7 +153,7 @@ function branch(entries: Map<string, Entry>, leaf: string | null): Array<[string
   const result: Array<[string, Entry]> = [];
   for (let id = leaf; id !== null;) {
     const entry = entries.get(id);
-    if (!entry) fail('UNVERIFIED');
+    if (!entry) fail('UNVERIFIED', 'branch');
     result.push([id, entry]);
     id = entry.parent;
   }
@@ -160,7 +162,7 @@ function branch(entries: Map<string, Entry>, leaf: string | null): Array<[string
 
 /** Only pass paths captured directly from a trusted local Pi handle, never renderer paths. */
 export async function readPiCompanionNativeVersion({ path: filePath, leaf }: { path: string; leaf: string | null }): Promise<PiCompanionNativeVersion> {
-  if (leaf !== null && !validId(leaf)) fail('UNVERIFIED');
+  if (leaf !== null && !validId(leaf)) fail('UNVERIFIED', 'arguments');
   const file = await openTranscript(filePath);
   try {
     const data = await scan(file);
@@ -180,7 +182,7 @@ export async function readPiCompanionTranscriptProof(input: {
 }): Promise<{ source: PiCompanionNativeVersion; fork: PiCompanionNativeVersion; forkContentVerified: true }> {
   if ((input.sourceLeafId !== null && !validId(input.sourceLeafId)) || !validId(input.forkLeafId) ||
       !validId(input.triggerEntryId) || !validId(input.assistantEntryId) || input.triggerEntryId === input.assistantEntryId ||
-      typeof input.responseHash !== 'string' || !/^[a-f0-9]{64}$/.test(input.responseHash)) fail('UNVERIFIED');
+      typeof input.responseHash !== 'string' || !/^[a-f0-9]{64}$/.test(input.responseHash)) fail('UNVERIFIED', 'arguments');
   if (path.dirname(input.sourcePath) !== path.dirname(input.forkPath) || input.sourcePath === input.forkPath) fail('INVALID_PATH');
   // The fork is the DB-authorized file during recovery. Do not touch the
   // journal's source path until its parent relationship has been established.
@@ -188,33 +190,33 @@ export async function readPiCompanionTranscriptProof(input: {
   let source: OpenTranscript | undefined;
   try {
     const forkData = await scan(fork, { trigger: input.triggerEntryId, assistant: input.assistantEntryId, responseHash: input.responseHash });
-    if (forkData.parentSession !== input.sourcePath) fail('UNVERIFIED');
+    if (forkData.parentSession !== input.sourcePath) fail('UNVERIFIED', 'parent');
     await checkUnchanged(fork);
     source = await openTranscript(input.sourcePath);
     const sourceData = await scan(source);
     const sourceBranch = branch(sourceData.entries, input.sourceLeafId);
     const forkBranch = branch(forkData.entries, input.forkLeafId);
     if (forkBranch.length <= sourceBranch.length ||
-        sourceBranch.some(([id, entry], i) => forkBranch[i]?.[0] !== id || forkBranch[i]?.[1].digest !== entry.digest)) fail('UNVERIFIED');
+        sourceBranch.some(([id, entry], i) => forkBranch[i]?.[0] !== id || forkBranch[i]?.[1].digest !== entry.digest)) fail('UNVERIFIED', 'source-prefix');
     let state: 'before' | 'trigger' | 'assistant' | 'edited' = 'before';
     for (const [, entry] of forkBranch.slice(sourceBranch.length)) {
-      if (entry.kind === 'forbidden') fail('UNVERIFIED');
+      if (entry.kind === 'forbidden') fail('UNVERIFIED', 'unexpected-entry');
       if (entry.kind === 'trigger') {
-        if (state !== 'before' || !entry.valid) fail('UNVERIFIED');
+        if (state !== 'before' || !entry.valid) fail('UNVERIFIED', 'trigger');
         state = 'trigger';
       } else if (entry.kind === 'assistant') {
-        if (state !== 'trigger' || !entry.valid) fail('UNVERIFIED');
+        if (state !== 'trigger' || !entry.valid) fail('UNVERIFIED', 'assistant');
         state = 'assistant';
       } else if (entry.kind === 'edit') {
-        if (!entry.valid) fail('UNVERIFIED');
-        if (entry.target === input.assistantEntryId) fail('UNVERIFIED');
+        if (!entry.valid) fail('UNVERIFIED', 'edit');
+        if (entry.target === input.assistantEntryId) fail('UNVERIFIED', 'edit');
         if (entry.target === input.triggerEntryId) {
-          if (entry.replacement !== null || (state !== 'assistant' && state !== 'edited')) fail('UNVERIFIED');
+          if (entry.replacement !== null || (state !== 'assistant' && state !== 'edited')) fail('UNVERIFIED', 'trigger-edit');
           state = 'edited';
         }
       }
     }
-    if (state !== 'edited') fail('UNVERIFIED');
+    if (state !== 'edited') fail('UNVERIFIED', 'missing-edit');
     await Promise.all([checkUnchanged(source), checkUnchanged(fork)]);
     return {
       source: { path: source.path, leaf: input.sourceLeafId, version: sourceData.version },
@@ -235,27 +237,27 @@ export async function readPiCompanionEmptyTranscriptProof(input: {
 }): Promise<{ fork: PiCompanionNativeVersion; forkContentVerified: true }> {
   if (!validId(input.forkLeafId) || !validId(input.triggerEntryId) || !validId(input.assistantEntryId) ||
       input.triggerEntryId === input.assistantEntryId || typeof input.responseHash !== 'string' ||
-      !/^[a-f0-9]{64}$/.test(input.responseHash)) fail('UNVERIFIED');
+      !/^[a-f0-9]{64}$/.test(input.responseHash)) fail('UNVERIFIED', 'arguments');
   const fork = await openTranscript(input.forkPath);
   try {
     const data = await scan(fork, { trigger: input.triggerEntryId, assistant: input.assistantEntryId, responseHash: input.responseHash });
-    if (!data.emptyHeaderValid) fail('UNVERIFIED');
+    if (!data.emptyHeaderValid) fail('UNVERIFIED', 'empty-header');
     let state: 'before' | 'trigger' | 'assistant' | 'edited' = 'before';
     for (const [, entry] of branch(data.entries, input.forkLeafId)) {
-      if (entry.kind === 'forbidden') fail('UNVERIFIED');
+      if (entry.kind === 'forbidden') fail('UNVERIFIED', 'unexpected-entry');
       if (entry.kind === 'trigger') {
-        if (state !== 'before' || !entry.valid) fail('UNVERIFIED');
+        if (state !== 'before' || !entry.valid) fail('UNVERIFIED', 'trigger');
         state = 'trigger';
       } else if (entry.kind === 'assistant') {
-        if (state !== 'trigger' || !entry.valid) fail('UNVERIFIED');
+        if (state !== 'trigger' || !entry.valid) fail('UNVERIFIED', 'assistant');
         state = 'assistant';
       } else if (entry.kind === 'edit') {
         if (!entry.valid || entry.target !== input.triggerEntryId || entry.replacement !== null ||
-            (state !== 'assistant' && state !== 'edited')) fail('UNVERIFIED');
+            (state !== 'assistant' && state !== 'edited')) fail('UNVERIFIED', 'edit');
         state = 'edited';
       }
     }
-    if (state !== 'edited') fail('UNVERIFIED');
+    if (state !== 'edited') fail('UNVERIFIED', 'missing-edit');
     await checkUnchanged(fork);
     return { fork: { path: fork.path, leaf: input.forkLeafId, version: data.version }, forkContentVerified: true };
   } catch (error) {
