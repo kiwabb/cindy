@@ -791,6 +791,9 @@ it.skipIf(process.platform !== 'darwin' && process.platform !== 'win32').each([
       : scenario === 'recovery-pending' ? 'pi-recovery-pending' : null;
     if (expectedReason) {
       expect(h.log).toHaveBeenCalledWith('Autonomous companion decision', expect.objectContaining({ reason: expectedReason }));
+      if (scenario === 'unverified') {
+        expect(h.log).toHaveBeenCalledWith('Pi companion transcript proof failed', { code: 'UNVERIFIED', stage: 'assistant' });
+      }
       expect(h.log).not.toHaveBeenCalledWith('Autonomous companion decision', expect.objectContaining({ reason: 'unknown-failure' }));
       const diagnostics = JSON.stringify(h.log.mock.calls);
       expect(diagnostics).not.toContain(root);

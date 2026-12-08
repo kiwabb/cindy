@@ -163,7 +163,14 @@ it.each(['off-branch assistant', 'off-branch trigger', 'missing edit', 'reverted
       case 'missing parent': trigger.parentId = 'missing'; break;
     }
     await f.save();
-    await expect(readPiCompanionTranscriptProof(f.input)).rejects.toMatchObject({ code: scenario === 'missing parent' ? 'INVALID_TRANSCRIPT' : 'UNVERIFIED' });
+    const stages: Record<string, string> = {
+      'wrong text': 'assistant', 'failed assistant': 'assistant', 'missing edit': 'missing-edit',
+      'rewritten base': 'source-prefix', 'tool result': 'unexpected-entry', 'invalid hash': 'arguments',
+    };
+    await expect(readPiCompanionTranscriptProof(f.input)).rejects.toMatchObject({
+      code: scenario === 'missing parent' ? 'INVALID_TRANSCRIPT' : 'UNVERIFIED',
+      ...(stages[scenario] ? { stage: stages[scenario] } : {}),
+    });
   },
 );
 

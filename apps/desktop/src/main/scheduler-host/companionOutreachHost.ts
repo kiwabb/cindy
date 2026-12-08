@@ -769,6 +769,9 @@ async function fireCompanionOutreach(botId: string, request: OutreachRequest, ct
         if (!row) throw new Error('Pi companion receipt is unavailable');
         return messageToCamel(row);
       } catch (error) {
+        if (error instanceof PiTranscriptProofError) {
+          log.info('Pi companion transcript proof failed', { code: error.code, stage: error.stage });
+        }
         request.reportFailure?.(signal.aborted ? 'cancelled' : error instanceof PiTranscriptProofError ? 'pi-transcript-unverified'
           : error instanceof Error && (error as NodeJS.ErrnoException).code === 'PI_ADOPTION_RECOVERY_PENDING' ? 'pi-recovery-pending' : 'publication-failed');
         throw error;
