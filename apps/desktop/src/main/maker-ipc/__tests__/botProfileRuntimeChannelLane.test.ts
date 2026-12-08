@@ -454,3 +454,41 @@ describe('IM channel lanes hydrate the full Bot profile', () => {
     await expect(hydrateBotProfileRuntime(opts, {}, { persistSnapshot: false })).resolves.toBeNull();
   });
 });
+
+describe('profile folder edits reach the next turn of an existing task', () => {
+  const linkRow = (role: string, profileVersion: number) => [{ botId: 'bot', role, routeKey: null, profileVersion }];
+  const profileRow = [{ displayName: '小满', description: '老搭档' }];
+  const versionRow = (userContextSource: string) => [{
+    identitySource: SOUL,
+    capabilitiesJson: JSON.stringify({ memory: false, mcpMode: 'inherit', toolsetMode: 'inherit', userContextSource }),
+  }];
+
+  // The owner's partner edited memories/USER.md and kept talking in the same main task.
+  // Reconciling only when a main task is created left the injected profile on the old version.
+  it('folds an edited USER.md into the turn that follows it', async () => {
+    state.rows = [linkRow('canonical', 3), linkRow('canonical', 4), profileRow, versionRow('新的画像')];
+    const reconcileProfileFolder = vi.fn(async () => ({ from: 3, to: 4 }));
+    const opts = { id: 'main', agentKind: 'pi', workingDir: '/bots/bot/workspace', model: 'm' } as MakerSessionCreateOpts;
+    await hydrateBotProfileRuntime(opts, { reconcileProfileFolder }, { persistSnapshot: false });
+    expect(reconcileProfileFolder).toHaveBeenCalledWith('bot');
+    expect(opts.botUserProfilePrompt).toContain('新的画像');
+  });
+
+  it('reads the link once when the folder matches the stored version', async () => {
+    state.rows = [linkRow('canonical', 3), profileRow, versionRow('原来的画像')];
+    const reconcileProfileFolder = vi.fn(async () => null);
+    const opts = { id: 'main', agentKind: 'pi', workingDir: '/bots/bot/workspace', model: 'm' } as MakerSessionCreateOpts;
+    await hydrateBotProfileRuntime(opts, { reconcileProfileFolder }, { persistSnapshot: false });
+    expect(reconcileProfileFolder).toHaveBeenCalledTimes(1);
+    expect(opts.botUserProfilePrompt).toContain('原来的画像');
+  });
+
+  // Delegation children stay frozen on the version they were created with.
+  it('leaves a delegated task on its frozen version', async () => {
+    state.rows = [linkRow('delegation', 3), profileRow, versionRow('原来的画像')];
+    const reconcileProfileFolder = vi.fn(async () => ({ from: 3, to: 4 }));
+    const opts = { id: 'child', agentKind: 'pi', workingDir: '/bots/bot/workspace', model: 'm' } as MakerSessionCreateOpts;
+    await hydrateBotProfileRuntime(opts, { reconcileProfileFolder }, { persistSnapshot: false });
+    expect(reconcileProfileFolder).not.toHaveBeenCalled();
+  });
+});
