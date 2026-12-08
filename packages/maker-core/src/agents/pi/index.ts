@@ -1,5 +1,7 @@
 import { piToolMarkupProjection } from './tool-markup-projection.js';
-import { HOST_TURN_CONTEXT, HOST_TURN_CONTEXT_TEXT_LIMIT, validateHostTurnContext } from '../shared/host-turn-context.js';
+import { HOST_TURN_CONTEXT, HOST_TURN_CONTEXT_TEXT_LIMIT, validateHostTurnContext, type HostTurnContext } from '../shared/host-turn-context.js';
+import { PI_COMPANION_OFFLINE_SOURCE } from '../shared/companion-proactive.js';
+export { PI_COMPANION_OFFLINE_SOURCE } from '../shared/companion-proactive.js';
 import { estimatePiContext, type PiPromptSource } from './context-estimate.js';
 import {
   CINDY_PI_COMPANION_IDENTITY_EXTENSION,
@@ -42,9 +44,12 @@ import path from 'node:path';
 import { constants as fsConstants, promises as fs } from 'node:fs';
 import { createHash, createHmac, randomBytes } from 'node:crypto';
 import { piSupportedEfforts } from '@cindy/model-providers/pi-thinking-levels';
-import { readPiGlobalContext } from './global-context.js';
+import { readPiGlobalContext, type PiGlobalContextFile } from './global-context.js';
 import { findPiCloudContextFile, piCloudContextDisplayPath } from './startup-context-diagnostic.js';
 import { scanPiSessionJsonl } from './session-jsonl-scan.js';
+import { createPiCompanionStageDirectory, type PiCompanionStageDirectory } from './companion-stage-storage.js';
+import { PI_PROACTIVE_STAGE_EXTENSION_SOURCE } from './proactive-stage-source.js';
+import { discardPiFork, persistPiForkParent, publishPiFork, publishPiForkInDirectory, verifyPiForkTranscript, type PiForkOwnership } from './proactive-fork.js';
 
 const PI_COMPANION_CONTEXT_IO_MS = 1500;
 const PI_COMPANION_SCHEDULE_MAX_CHARS = 32_768;
@@ -1866,6 +1871,56 @@ export function buildPiSettingsJsonContent(
     ...(packages.length > 0 ? { packages: [...packages] } : {}),
   }, null, 2) + '\n';
 }
+const PI_PROACTIVE_STAGE = Symbol('pi-proactive-stage');
+const PI_COMPANION_SOURCE_TEMP: unique symbol = Symbol('pi-companion-source-temp');
+const PI_PROACTIVE_BEFORE_DISPATCH: unique symbol = Symbol('pi-proactive-before-dispatch');
+type PiProactiveSendOptions = SendOptions & { [PI_PROACTIVE_BEFORE_DISPATCH]?: () => Promise<void> };
+/** Host-only: resume an isolated snapshot while publishing forks against its real source. */
+export type PiCompanionOfflineStartOptions = StartSessionOptions & {
+  [PI_COMPANION_OFFLINE_SOURCE]: { sourcePath: string; tempRoot: string };
+};
+export interface PiCompanionEmptyStage {
+  sourcePath: null;
+  sourceLeafId: null;
+  producerPid: number;
+  forkPath: string;
+  forkLeafId: string;
+  triggerEntryId: string;
+  assistantEntryId: string;
+  text: string;
+  /** Host calls only after proving the branch was not adopted or opened. */
+  discard(): Promise<void>;
+}
+type PiProactiveRuntimeSetup = {
+  sessionDir: string;
+  binaryPath: string | undefined;
+  appendSystemPrompt?: string;
+  globalContextFiles?: PiGlobalContextFile[];
+  capture(control: { proc: PiRpcProcess; setSessionPath(path: string): void }): void;
+};
+type PiProactiveStartOptions = StartSessionOptions & {
+  [PI_PROACTIVE_STAGE]?: PiProactiveRuntimeSetup;
+  [PI_COMPANION_OFFLINE_SOURCE]?: { sourcePath: string; tempRoot: string };
+  [PI_COMPANION_SOURCE_TEMP]?: PiCompanionStageDirectory;
+};
+
+function piTranscriptHasToolActivity(entries: Array<{ type?: unknown; message?: { role?: unknown; content?: unknown } }>): boolean {
+  return entries.some((entry) => {
+    if (entry.type !== 'message') return false;
+    if (entry.message?.role === 'toolResult' || entry.message?.role === 'tool') return true;
+    return Array.isArray(entry.message?.content) && entry.message.content.some((block: { type?: unknown }) =>
+      block?.type === 'toolCall' || block?.type === 'tool_use');
+  });
+}
+
+function piStartupCleanupKey(opts: StartSessionOptions): string {
+  const isolated = opts as PiProactiveStartOptions;
+  if (isolated[PI_PROACTIVE_STAGE] || isolated[PI_COMPANION_OFFLINE_SOURCE]) {
+    return `\0pi-companion:${isolated[PI_PROACTIVE_STAGE]?.sessionDir ?? opts.resumeSessionId ?? '<missing>'}`;
+  }
+  return opts.sessionId ?? '<anonymous>';
+}
+
 
 export class PiAgent extends BaseAgent {
   readonly kind: AgentKind = 'pi';
@@ -2203,6 +2258,7 @@ export class PiAgent extends BaseAgent {
     onProcessSpawned?: (pid: number) => void | (() => void),
     remoteHostId?: string | null,
     runtimeBinaryPath?: string,
+    onWriterSpawned?: (pid: number) => void,
   ): Promise<{ transport: PiTransport; remoteBinaryPath: string | undefined }> {
     if (remoteHostId && this.deps.getRemotePiTransport) {
       const transport = await this.deps.getRemotePiTransport(remoteHostId, {
@@ -2229,6 +2285,7 @@ export class PiAgent extends BaseAgent {
         env: opts.env,
         logger: this.deps.logger,
         onProcessSpawned,
+        onWriterSpawned,
       }),
       remoteBinaryPath: undefined,
     };
@@ -2713,6 +2770,212 @@ export class PiAgent extends BaseAgent {
     };
   }
 
+  private cleanupCompanionDirectoryAfterStop(stopped: Promise<void>, lease: PiCompanionStageDirectory): void {
+    void stopped.then(() => lease.cleanup()).catch(() => {
+      this.deps.logger.warn('pi companion temporary directory cleanup failed');
+    });
+  }
+
+  private quarantineCompanionWriter(
+    handle: AgentSessionHandle, sessions: string, lease: PiCompanionStageDirectory, cause: unknown,
+  ): AgentStartupCleanupPendingError {
+    const key = `\0pi-companion:${sessions}`;
+    const { promise: whenStopped, resolve: confirmStopped } = Promise.withResolvers<void>();
+    this.failedStartupCleanups.set(key, {
+      proc: { close: () => handle.close({ reason: 'navigation' }) },
+      promise: null,
+      confirmStopped,
+    });
+    this.cleanupCompanionDirectoryAfterStop(whenStopped, lease);
+    return new AgentStartupCleanupPendingError('Pi companion writer exit is unconfirmed', {
+      cause, whenStopped, retryCleanup: () => this.retryFailedStartupCleanup(key),
+    });
+  }
+
+  /** Host-only first turn for a business session whose native session id is still null. */
+  async stageCompanionProactiveEmpty(
+    opts: StartSessionOptions,
+    { prompt, signal, hostTurnContext, beforeDispatch, tempRoot }: {
+      prompt: string; signal: AbortSignal; hostTurnContext?: HostTurnContext; beforeDispatch?: () => Promise<void>; tempRoot: string;
+    },
+  ): Promise<PiCompanionEmptyStage> {
+    if (!opts.sessionId || opts.resumeSessionId != null || opts.remoteHostId || opts.deviceHosted
+        || opts[LOCAL_AGENT_CLIENT] || (opts as PiProactiveStartOptions)[PI_COMPANION_OFFLINE_SOURCE]) {
+      throw new Error('Pi empty companion generation requires a new local session');
+    }
+    signal.throwIfAborted();
+    if (hostTurnContext) validateHostTurnContext(hostTurnContext);
+    const agentHome = this.resolveAgentHome();
+    await fs.mkdir(agentHome, { recursive: true, mode: 0o700 });
+    signal.throwIfAborted();
+    const lease = await createPiCompanionStageDirectory(tempRoot, path.join(agentHome, 'sessions'));
+    const directory = lease.directory;
+    const sessions = path.join(directory, 'sessions');
+    let candidate: AgentSessionHandle | undefined;
+    let startupAttempted = false;
+    let stopped = true;
+    let published = false;
+    let ownership: PiForkOwnership | undefined;
+    let removeAbortListener: (() => void) | undefined;
+    const control: { current?: { proc: PiRpcProcess; setSessionPath(path: string): void } } = {};
+    try {
+      const stageOptions: PiProactiveStartOptions = {
+        ...opts,
+        permissionMode: 'ask',
+        planMode: false,
+        makerMemoryEnabled: false,
+        onInvalidResumeSession: undefined,
+        onPiCompanionWriterSpawned: pid => lease.bindProducer(pid),
+        [PI_PROACTIVE_STAGE]: {
+          sessionDir: sessions,
+          binaryPath: this.deps.binaryPath,
+          capture(value) { control.current = value; },
+        },
+      };
+      signal.throwIfAborted();
+      startupAttempted = true;
+      stopped = false;
+      try {
+        candidate = await this.startSession(stageOptions);
+      } catch (error) {
+        stopped = error instanceof AgentStartupStoppedError || error instanceof AgentNotAuthenticatedError;
+        if (error instanceof AgentStartupCleanupPendingError) this.cleanupCompanionDirectoryAfterStop(error.whenStopped, lease);
+        throw error;
+      }
+      const native = control.current;
+      const producerPid = native?.proc.pid;
+      if (!native || typeof producerPid !== 'number' || !Number.isSafeInteger(producerPid) || producerPid <= 0) {
+        throw new Error('Pi empty companion producer identity is unavailable');
+      }
+      const onAbort = () => { void candidate?.abort().catch(() => undefined); };
+      signal.addEventListener('abort', onAbort, { once: true });
+      removeAbortListener = () => signal.removeEventListener('abort', onAbort);
+      signal.throwIfAborted();
+      const initial = await native.proc.request({ type: 'get_state' });
+      const initialData = initial.data as {
+        sessionFile?: unknown; isStreaming?: unknown; isCompacting?: unknown; pendingMessageCount?: unknown;
+      } | undefined;
+      const initialFile = initialData?.sessionFile;
+      if (initial.command !== 'get_state' || initial.success !== true
+          || (initialFile != null && (typeof initialFile !== 'string' || !path.isAbsolute(initialFile)))
+          || initialData?.isStreaming !== false || initialData.isCompacting !== false || initialData.pendingMessageCount !== 0) {
+        throw new Error('Pi empty companion session is unavailable');
+      }
+      if (typeof initialFile === 'string') {
+        const initialRelative = path.relative(sessions, initialFile);
+        if (!initialRelative || initialRelative === '..' || initialRelative.startsWith(`..${path.sep}`)
+            || path.isAbsolute(initialRelative)) {
+          throw new Error('Pi empty companion session escaped its private directory');
+        }
+      }
+      const initialEntries = await native.proc.request({ type: 'get_entries' });
+      const initialRows = (initialEntries.data as { entries?: unknown } | undefined)?.entries;
+      if (initialEntries.command !== 'get_entries' || initialEntries.success !== true || !Array.isArray(initialRows)
+          || initialRows.some((entry: { type?: unknown; message?: { role?: unknown } }) =>
+            entry?.type === 'message' && (entry.message?.role === 'user' || entry.message?.role === 'assistant'))) {
+        throw new Error('Pi empty companion session already contains conversation');
+      }
+      const terminal = (async () => {
+        for await (const event of candidate!.events()) {
+          const data = event.data as Record<string, unknown> | undefined;
+          if (event.type === 'error' && data?.isTerminal === true) throw new Error('Pi companion generation failed');
+          if (event.type === 'done') {
+            if (data?.type !== 'pi/agent_settled' || data.status !== 'completed'
+                || typeof data.result !== 'string' || !data.result.trim()) {
+              throw new Error('Pi companion generation did not complete');
+            }
+            return data.result;
+          }
+        }
+        throw new Error('Pi companion runtime ended without a terminal response');
+      })().then(value => ({ value }), error => ({ error }));
+      await candidate.send({ type: 'user', content: `[Cindy internal proactive turn]\n${prompt}` }, {
+        toolsDisabled: true, signal, planMode: false,
+        ...(hostTurnContext ? { [HOST_TURN_CONTEXT]: hostTurnContext } : {}),
+        ...(beforeDispatch ? { [PI_PROACTIVE_BEFORE_DISPATCH]: beforeDispatch } : {}),
+      } as PiProactiveSendOptions);
+      const completed = await terminal;
+      if ('error' in completed) throw completed.error;
+      signal.throwIfAborted();
+      const entries = await native.proc.request({ type: 'get_entries' });
+      const data = entries.data as { entries?: unknown; leafId?: unknown } | undefined;
+      if (entries.command !== 'get_entries' || entries.success !== true || !Array.isArray(data?.entries)
+          || typeof data.leafId !== 'string') {
+        throw new Error('Pi empty companion transcript could not be verified');
+      }
+      const finalState = await native.proc.request({ type: 'get_state' });
+      const finalData = finalState.data as {
+        sessionFile?: unknown; isStreaming?: unknown; isCompacting?: unknown; pendingMessageCount?: unknown;
+      } | undefined;
+      const forkPath = finalData?.sessionFile;
+      const finalTree = await native.proc.request({ type: 'get_tree' });
+      if (finalState.command !== 'get_state' || finalState.success !== true
+          || typeof forkPath !== 'string' || !path.isAbsolute(forkPath)
+          || (initialFile != null && initialFile !== forkPath)
+          || finalData?.isStreaming !== false || finalData.isCompacting !== false || finalData.pendingMessageCount !== 0
+          || finalTree.command !== 'get_tree' || finalTree.success !== true
+          || (finalTree.data as { leafId?: unknown } | undefined)?.leafId !== data.leafId) {
+        throw new Error('Pi empty companion terminal state could not be verified');
+      }
+      const relative = path.relative(sessions, forkPath);
+      if (!relative || relative === '..' || relative.startsWith(`..${path.sep}`) || path.isAbsolute(relative)) {
+        throw new Error('Pi empty companion session escaped its private directory');
+      }
+      const rows = data.entries as Array<{
+        type?: unknown; id?: unknown; targetId?: unknown; replacement?: unknown;
+        message?: { role?: unknown; stopReason?: unknown; content?: unknown };
+      }>;
+      const users = rows.filter(entry => entry.type === 'message' && entry.message?.role === 'user');
+      const assistants = rows.filter(entry => entry.type === 'message' && entry.message?.role === 'assistant');
+      const trigger = users[0];
+      const assistant = assistants[assistants.length - 1];
+      const edit = rows.find(entry => entry.type === 'context_edit' && entry.targetId === trigger?.id && entry.replacement === null);
+      const blocks = assistant?.message?.content;
+      const text = Array.isArray(blocks) ? blocks.filter((block): block is { type: 'text'; text: string } =>
+        block?.type === 'text' && typeof block.text === 'string').map(block => block.text).join('') : '';
+      if (users.length !== 1 || assistants.length !== 1 || piTranscriptHasToolActivity(rows)
+          || typeof trigger?.id !== 'string' || typeof assistant?.id !== 'string'
+          || assistant.message?.stopReason !== 'stop' || text !== completed.value || !edit || edit.id !== data.leafId) {
+        throw new Error('Pi empty companion transcript did not prove the completed response and context edit');
+      }
+      await candidate.close({ reason: 'navigation' });
+      stopped = true;
+      await verifyPiForkTranscript(forkPath, {
+        triggerEntryId: trigger.id, assistantEntryId: assistant.id, forkLeafId: data.leafId, text,
+      });
+      removeAbortListener();
+      removeAbortListener = undefined;
+      signal.throwIfAborted();
+      const sessionDirectory = path.join(agentHome, 'sessions');
+      await fs.mkdir(sessionDirectory, { recursive: true, mode: 0o700 });
+      const publishedForkPath = await publishPiForkInDirectory(forkPath, sessionDirectory, value => { ownership = value; });
+      signal.throwIfAborted();
+      await lease.cleanup();
+      if (!ownership) throw new Error('Pi empty companion publication was not recorded');
+      const owned = ownership;
+      let discardPromise: Promise<void> | undefined;
+      published = true;
+      return {
+        sourcePath: null, sourceLeafId: null, producerPid, forkPath: publishedForkPath,
+        forkLeafId: data.leafId, triggerEntryId: trigger.id, assistantEntryId: assistant.id, text,
+        discard: () => discardPromise ??= discardPiFork(owned).catch(error => { discardPromise = undefined; throw error; }),
+      };
+    } finally {
+      removeAbortListener?.();
+      if (candidate && !stopped) {
+        try { await candidate.close({ reason: 'navigation' }); stopped = true; }
+        catch (error) { throw this.quarantineCompanionWriter(candidate, sessions, lease, error); }
+      }
+      if (!published && (!startupAttempted || stopped)) {
+        try {
+          if (stopped && ownership) await discardPiFork(ownership);
+        } finally {
+          await lease.cleanup();
+        }
+      }
+    }
+  }
+
   override async startSession(opts: StartSessionOptions): Promise<AgentSessionHandle> {
     if (this.disposeStarted) {
       throw new AgentStartupStoppedError(new Error('Pi agent is disposing; refusing to start a new session'));
@@ -2727,14 +2990,47 @@ export class PiAgent extends BaseAgent {
   }
 
   private async startSessionWhileRunning(opts: StartSessionOptions): Promise<AgentSessionHandle> {
-    const startupCleanupKey = opts.sessionId ?? '<anonymous>';
+    const startupCleanupKey = piStartupCleanupKey(opts);
     // A previous pre-publication Pi process for this business session must be
     // confirmed dead before another spawn can begin.
     await this.retryFailedStartupCleanup(startupCleanupKey);
     let runtimeStartAttempted = false;
+    let sourceLease: PiCompanionStageDirectory | undefined;
     try {
-      return await this.startSessionPrepared(opts, () => { runtimeStartAttempted = true; });
+      const offline = (opts as PiProactiveStartOptions)[PI_COMPANION_OFFLINE_SOURCE];
+      let effective = opts as PiProactiveStartOptions;
+      if (offline) {
+        if (!opts.onPiCompanionWriterSpawned) throw new Error('Pi offline companion source requires a host writer claim');
+        sourceLease = await createPiCompanionStageDirectory(offline.tempRoot, path.join(this.resolveAgentHome(), 'sessions'));
+        const lease = sourceLease;
+        const registerSource = opts.onPiCompanionWriterSpawned;
+        effective = {
+          ...opts,
+          [PI_COMPANION_SOURCE_TEMP]: lease,
+          onPiCompanionWriterSpawned: async pid => {
+            await lease.bindProducer(pid);
+            await registerSource(pid);
+          },
+        };
+      }
+      const handle = await this.startSessionPrepared(effective, () => { runtimeStartAttempted = true; });
+      if (sourceLease) {
+        const lease = sourceLease;
+        const close = handle.close.bind(handle);
+        handle.close = async closeOpts => {
+          await close(closeOpts);
+          await lease.cleanup();
+        };
+      }
+      return handle;
     } catch (error) {
+      if (sourceLease) {
+        if (error instanceof AgentStartupCleanupPendingError) {
+          this.cleanupCompanionDirectoryAfterStop(error.whenStopped, sourceLease);
+        } else if (!runtimeStartAttempted || error instanceof AgentStartupStoppedError || error instanceof AgentNotAuthenticatedError) {
+          await sourceLease.cleanup();
+        }
+      }
       // Keep a previous quarantined process outside this boundary. Only this
       // attempt's pre-spawn failures are proof that it has no workdir writer.
       if (!runtimeStartAttempted
@@ -2751,14 +3047,36 @@ export class PiAgent extends BaseAgent {
     opts: StartSessionOptions,
     onRuntimeStartAttempted: () => void,
   ): Promise<AgentSessionHandle> {
+    const proactive = (opts as PiProactiveStartOptions)[PI_PROACTIVE_STAGE];
+    const offline = (opts as PiProactiveStartOptions)[PI_COMPANION_OFFLINE_SOURCE];
+    const sourceTemp = (opts as PiProactiveStartOptions)[PI_COMPANION_SOURCE_TEMP];
+    const companionIsolated = Boolean(proactive || offline);
+    if (offline) {
+      const snapshot = opts.resumeSessionId;
+      if (proactive || opts.remoteHostId || opts.deviceHosted || opts[LOCAL_AGENT_CLIENT] || !sourceTemp
+          || typeof offline.sourcePath !== 'string' || !path.isAbsolute(offline.sourcePath)
+          || typeof snapshot !== 'string' || !path.isAbsolute(snapshot) || snapshot === offline.sourcePath) {
+        throw new Error('Pi offline companion source requires distinct local absolute paths');
+      }
+      const [sourceStat, snapshotStat] = await Promise.all([
+        fs.lstat(offline.sourcePath, { bigint: true }), fs.lstat(snapshot, { bigint: true }),
+      ]);
+      if (!sourceStat.isFile() || !snapshotStat.isFile()
+          || (sourceStat.dev === snapshotStat.dev && sourceStat.ino === snapshotStat.ino)) {
+        throw new Error('Pi offline companion snapshot must be an independent regular file');
+      }
+    }
     const startupTraceId = randomBytes(8).toString('hex');
-    const startupCleanupKey = opts.sessionId ?? '<anonymous>';
+    const startupCleanupKey = piStartupCleanupKey(opts);
     // 轮 22 LOW-6:空串 remoteHostId 规范化 —— Boolean('') 是 false 会让会话
     // 被判定本地但后续仍把 '' 传给 resolvePiNativeProviders 等, 行为分裂。
     if (opts.remoteHostId === '') opts.remoteHostId = undefined;
+    if (opts.remoteHostId && opts.onPiCompanionWriterSpawned) {
+      throw new Error('Pi companion writer registration requires a local process');
+    }
     // Freeze the local runtime identity before the first await. Desktop may
     // install a newer managed Pi while this task remains alive.
-    const sessionRuntimeBinaryPath = opts.remoteHostId ? undefined : this.deps.binaryPath;
+    const sessionRuntimeBinaryPath = opts.remoteHostId ? undefined : proactive?.binaryPath ?? this.deps.binaryPath;
     if (opts.remoteHostId && !this.deps.getRemotePiTransport) {
       throw new NotSupportedError('remoteSession', {
         supported: false,
@@ -3306,14 +3624,14 @@ export class PiAgent extends BaseAgent {
         message: 'remote pi sessions require getRemotePiFileOps — host must provide SSH file primitives',
       });
     }
-    if (!remote) {
+    if (!remote && !companionIsolated) {
       scheduleStaleLocalConfigHomeSweep(
         agentHome,
         this.deps.logger,
       );
     }
     // 受邀者不能在本机安装 / 更新 / 移除 Pi 包：包装进本机共享的包目录，会在本机执行并影响本机用户自己的任务。
-    const allowPiPackageManagement = !reviewMode && !remote && !hostedGuest && Boolean(this.deps.mutatePiManagedPackage);
+    const allowPiPackageManagement = !companionIsolated && !reviewMode && !remote && !hostedGuest && Boolean(this.deps.mutatePiManagedPackage);
     // The UI-request title is visible to every extension in the Pi process.
     // Authenticate the host-backed mutation channel with a per-runtime bearer
     // kept only in Cindy's bridge closure so third-party extensions cannot
@@ -3386,16 +3704,16 @@ export class PiAgent extends BaseAgent {
     // Bot contexts remain profile-only. SSH tasks use the remote user's rules,
     // never the controlling desktop's personal instructions.
     // 受邀者会话不带本机用户的全局说明(~/.pi/agent/AGENTS.md 等)。
-    const globalContextFiles = isolatedBotProfile(opts.botRuntimeProfile) || hostedGuest ? [] : await readPiGlobalContext(
+    const globalContextFiles = proactive?.globalContextFiles ?? (isolatedBotProfile(opts.botRuntimeProfile) || hostedGuest ? [] : await readPiGlobalContext(
       this.deps.resolvePiGlobalContextHome?.(opts.remoteHostId),
       fileOps,
-    );
+    ));
     const globalContextHash = globalContextFiles.length > 0
       ? createHash('sha256').update(JSON.stringify(globalContextFiles)).digest('hex').slice(0, 16)
       : '';
     let configHome = remote
       ? joinRemotePosixPath(agentHome, 'run-tmp', stableSessionPathSegment(opts.sessionId))
-      : joinRemotePosixPath(agentHome, 'run-tmp', localConfigHomeRuntimeId!);
+      : joinRemotePosixPath(proactive ? path.dirname(proactive.sessionDir) : sourceTemp?.directory ?? agentHome, 'run-tmp', localConfigHomeRuntimeId!);
     let configHomeCleaned = false;
     let configHomeCleanupPromise: Promise<void> | undefined;
     const cleanupConfigHome = (): Promise<void> => {
@@ -3489,7 +3807,7 @@ export class PiAgent extends BaseAgent {
     }
     const bashPackageHome = joinRemotePosixPath(configHome, 'bash-package-home');
     await mkdirp(bashPackageHome);
-    const sessionDir = guestSessionDir ?? joinRemotePosixPath(agentHome, 'sessions');
+    const sessionDir = proactive?.sessionDir ?? guestSessionDir ?? joinRemotePosixPath(agentHome, 'sessions');
     await mkdirp(sessionDir);
 
     // cindy-bridge extension:每次 startSession 覆写,保证桥代码与本版本一致。
@@ -3504,6 +3822,8 @@ export class PiAgent extends BaseAgent {
     // 会导致 bridge/subagent 静默失效)。
     const bridgeExtensionPath = joinRemotePosixPath(extensionsDir, CINDY_BRIDGE_EXTENSION_FILENAME);
     await writeFile(bridgeExtensionPath, CINDY_BRIDGE_EXTENSION_SOURCE);
+    const proactiveExtensionPath = companionIsolated ? joinRemotePosixPath(extensionsDir, 'companion-stage.ts') : undefined;
+    if (proactiveExtensionPath) await writeFile(proactiveExtensionPath, PI_PROACTIVE_STAGE_EXTENSION_SOURCE);
     const companionIdentityExtensionPath =
       !reviewMode && !hostedGuest && !opts[LOCAL_AGENT_CLIENT]?.hostToolsOnly
       && opts.botRuntimeProfile?.piOwnerPrivateChat === true && opts.botProfilePrompt?.trim()
@@ -3554,7 +3874,7 @@ export class PiAgent extends BaseAgent {
     // directory. Keep the capability absent until the wire protocol owns those
     // files remotely end-to-end.
     const localSubagentSupported = Boolean(
-      !reviewMode && !opts[LOCAL_AGENT_CLIENT]?.hostToolsOnly
+      !companionIsolated && !reviewMode && !opts[LOCAL_AGENT_CLIENT]?.hostToolsOnly
       && !remote
       // 设备托管：子代理进程继承 CINDY_PI_HOSTED 与同一份 cindy-bridge，文件与命令工具同样经
       // 隧道回到任务所在电脑(隧道随任务关闭，任务结束后仍在后台跑的子代理会失去工具)。
@@ -3575,7 +3895,7 @@ export class PiAgent extends BaseAgent {
     }
 
     // 权限档文件:extension 每次 tool_call 现读(热切换);读不到按 ask fail-closed。
-    const runtimeDir = joinRemotePosixPath(agentHome, 'runtime');
+    const runtimeDir = joinRemotePosixPath(proactive ? path.dirname(proactive.sessionDir) : sourceTemp?.directory ?? agentHome, 'runtime');
     await mkdirp(runtimeDir);
     // 防御:sessionId 会拼进文件名,不能含路径分隔符 / 上级引用 —— 否则可逃出 runtimeDir
     // 覆盖任意文件(codex review)。IPC 边界已统一校验,这里对所有 startSession 调用方
@@ -3917,7 +4237,9 @@ export class PiAgent extends BaseAgent {
       opts.remoteHostId && this.deps.remotePiSkipMcpBridge?.(opts.remoteHostId));
     const mcpReadyStartedAt = Date.now();
     let mcpReadyStatus: 'ok' | 'degraded' | 'skipped' = 'skipped';
-    if (opts[LOCAL_AGENT_CLIENT]) {
+    if (companionIsolated) {
+      // The isolated text-only runtime never creates a host or external MCP route.
+    } else if (opts[LOCAL_AGENT_CLIENT]) {
       const client = opts[LOCAL_AGENT_CLIENT]!;
       mcpBridge = { token: client.token, servers: [{ name: client.mcpName ?? 'client', url: client.url }] };
       registeredMcpServerNames.add(client.mcpName ?? 'client');
@@ -3985,7 +4307,7 @@ export class PiAgent extends BaseAgent {
     // memoryScopeKey / compactionMemoryEnabled 已在 MCP 注册前解析并冻进 ctx。
     let makerMemoryIndex = '';
     let makerMemoryRules = '';
-    if (makerMemoryPromptEnabled) {
+    if (!companionIsolated && makerMemoryPromptEnabled) {
       try {
         const memoryContext = await loadMemoryContext({
           manager: this.deps.makerMemory, scopeKey: memoryScopeKey, hosted: !!opts.deviceHosted,
@@ -4034,7 +4356,7 @@ export class PiAgent extends BaseAgent {
     // 与用户段。前缀稳定(默认 prompt 静态),易变内容禁止进入(缓存规则 3.1)。
     // 设备托管(含受邀者)用任务所在电脑给的花名册：插件工具经隧道在那台，本机装的插件不进这个任务。
     const localGhostRoster = () => this.deps.getGhostRosterPrompt?.({ workingDir: opts.workingDir }) ?? '';
-    const ghostRosterPrompt = reviewMode || isolatedBotProfile(opts.botRuntimeProfile)
+    const ghostRosterPrompt = companionIsolated || reviewMode || isolatedBotProfile(opts.botRuntimeProfile)
       ? ''
       : hosted
         ? deviceHostedGhostRoster(hosted, opts.ghostRosterSnapshot, localGhostRoster)
@@ -4054,7 +4376,7 @@ export class PiAgent extends BaseAgent {
     const promptSources: PiPromptSource[] = promptSourceEntries.flatMap(([source, text]) =>
       text ? [{ source, text }] : []);
     const appendSections = promptSources.map(({ text }) => text);
-    const appendSystemPrompt = appendSections.join('\n\n');
+    const appendSystemPrompt = proactive?.appendSystemPrompt ?? appendSections.join('\n\n');
 
     // 远端会话先 resolve 远端 pi 二进制路径(probe;plan-mode 扩展路径 / subagent
     // spawn env 都依赖它)。本地场景即 this.deps.binaryPath,无额外开销。
@@ -4086,7 +4408,7 @@ export class PiAgent extends BaseAgent {
       : path.join(path.dirname(effectivePiBinaryPath), 'examples', 'extensions', 'plan-mode', 'index.ts');
     let planModeExtAvailable = false;
     try {
-      planModeExtAvailable = (await statFile(planModeExtPath))?.isFile === true;
+      planModeExtAvailable = !companionIsolated && (await statFile(planModeExtPath))?.isFile === true;
     } catch {
       /* 缺失 → 不挂载 plan-mode */
     }
@@ -4229,6 +4551,7 @@ export class PiAgent extends BaseAgent {
       const scoped = guestRoot ? restrictPiGuestProjectResources(collected, guestRoot) : collected;
       return {
         ...scoped,
+        extensions: companionIsolated ? [] : scoped.extensions,
         skills: filterPiProjectCliSkills(scoped.skills, disabledSkillPathsAtLaunch),
       };
     };
@@ -4296,9 +4619,10 @@ export class PiAgent extends BaseAgent {
         // --prompt-template / --extension pass original in-repo paths without
         // trusting `.pi/settings.json` or auto-installing project packages.
         '--no-approve',
-        ...(nativePackagePaths.length === 0 ? ['--no-extensions'] : []),
+        ...(companionIsolated || nativePackagePaths.length === 0 ? ['--no-extensions'] : []),
         '--session-dir',
         sessionDir,
+        ...(companionIsolated ? ['--no-mcp', '--no-tools'] : []),
         '--provider',
         initialProvider,
         '--model',
@@ -4325,6 +4649,7 @@ export class PiAgent extends BaseAgent {
         '--extension',
         bridgeExtensionPath,
         ...(companionIdentityExtensionPath ? ['--extension', companionIdentityExtensionPath] : []),
+        ...(proactiveExtensionPath ? ['--extension', proactiveExtensionPath] : []),
         ...(localSubagentSupported ? ['--extension', subagentExtensionPath] : []),
         ...(!reviewMode && !opts[LOCAL_AGENT_CLIENT]?.hostToolsOnly && planModeExtAvailable ? ['--extension', planModeExtPath] : []),
         ...(loadProjectResourcesInPlace ? projectResourceArgs : []),
@@ -4375,11 +4700,13 @@ export class PiAgent extends BaseAgent {
     }
 
     const queue: AsyncQueue<AgentEvent> = createAsyncQueue<AgentEvent>();
+    let companionPublicationHeld = false;
     // Reviewer context only: the agent's public text and tool calls, in the order the user sees them.
     const autoReviewAgentText = createAutoReviewAgentTextTracker();
     {
       const push = queue.push.bind(queue);
       queue.push = (event) => {
+        if (companionPublicationHeld) return true;
         // Only events the queue accepted count: a refused (ended-queue) event never reaches the user.
         const accepted = push(event);
         if (accepted) autoReviewAgentText.observe(event);
@@ -5882,7 +6209,23 @@ export class PiAgent extends BaseAgent {
       const companionEnvironment = opts.botRuntimeProfile && !remote && opts.sessionId
         ? await this.deps.resolveSessionEnvironment?.(opts.sessionId) : undefined;
       const spawnEnv: NodeJS.ProcessEnv = {
-        ...(remote ? {} : process.env),
+        ...(remote ? {} : companionIsolated ? {
+          PATH: process.env.PATH,
+          SYSTEMROOT: process.env.SYSTEMROOT,
+          WINDIR: process.env.WINDIR,
+          TMPDIR: process.env.TMPDIR,
+          TMP: process.env.TMP,
+          TEMP: process.env.TEMP,
+          HTTP_PROXY: process.env.HTTP_PROXY,
+          HTTPS_PROXY: process.env.HTTPS_PROXY,
+          NO_PROXY: process.env.NO_PROXY,
+          http_proxy: process.env.http_proxy,
+          https_proxy: process.env.https_proxy,
+          no_proxy: process.env.no_proxy,
+          HOME: process.env.HOME,
+          USERPROFILE: process.env.USERPROFILE,
+          XDG_CONFIG_HOME: process.env.XDG_CONFIG_HOME,
+        } : process.env),
         ...(typeof this.deps.runtimeConfig.behaviorFlags === 'function'
           ? this.deps.runtimeConfig.behaviorFlags({
               credentialMode,
@@ -5900,7 +6243,7 @@ export class PiAgent extends BaseAgent {
         // 且这些键已进入 piSecretEnvNames，LLM 可调用的 bash 子进程拿不到。
         ...mcpEnv,
         // Input handoff askpass, owner's own local tasks only (deterministic per session).
-        ...(!remote && !hosted && !reviewMode && opts.sessionId
+        ...(!companionIsolated && !remote && !hosted && !reviewMode && opts.sessionId
           ? this.deps.runtimeConfig.taskShellEnv?.({ sessionId: opts.sessionId })
           : {}),
         [PI_SESSION_ID_ENV]: opts.sessionId ?? '',
@@ -5912,7 +6255,7 @@ export class PiAgent extends BaseAgent {
         ...(hosted ? { [DEVICE_HOSTED_PI_ENV]: deviceHostedPiEnvValue(hosted) } : {}),
         ...(fastModels.length > 0 ? { CINDY_PI_FAST_MODELS: JSON.stringify(fastModels) } : {}),
         CINDY_PI_TURN_TOOL_POLICY: remote ? '' : runtimeInstanceId,
-        CINDY_PI_TOOL_LIFECYCLE: !remote && !hosted && !reviewMode && opts.sessionId
+        CINDY_PI_TOOL_LIFECYCLE: !companionIsolated && !remote && !hosted && !reviewMode && opts.sessionId
           ? (['call', 'result'] as const).filter(phase => this.deps.toolLifecycleControl?.enabled(opts.sessionId!, phase)).join(',') : '',
         ...(allowPiPackageManagement ? { [PI_PACKAGE_MANAGEMENT_ENV]: piPackageManagementToken } : {}),
         // 轮 40-w4-t12 HIGH-1:review-only 启动标记 —— 独立于权限文件(文件损坏/
@@ -5938,6 +6281,7 @@ export class PiAgent extends BaseAgent {
         // 支持者（如 Anthropic）可避免较长会话在短 TTL 后重新计费。
         PI_CACHE_RETENTION: 'long',
         ...(mcpBridge && mcpBridge.servers.length > 0 ? { [PI_MCP_BRIDGE_ENV]: JSON.stringify(mcpBridge) } : {}),
+        ...(companionIsolated ? { [PI_MCP_BRIDGE_ENV]: '' } : {}),
         CINDY_LOCAL_HOST_TOOLS_ONLY: opts[LOCAL_AGENT_CLIENT]?.hostToolsOnly ? '1' : '',
       };
       // 不继承宿主进程里碰巧存在的同名变量；Windows 环境键大小写不敏感，必须先清掉
@@ -5990,6 +6334,17 @@ export class PiAgent extends BaseAgent {
       // A remote rejection may lose the reply after spawning. Local spawning is
       // synchronous and its process observer marks the boundary before returning.
       if (remote) onRuntimeStartAttempted();
+      const writerRegistration: { current?: Promise<{ ok: true } | { ok: false; error: unknown }> } = {};
+      const onWriterSpawned = opts.onPiCompanionWriterSpawned ? (pid: number): void => {
+        try {
+          writerRegistration.current = Promise.resolve(opts.onPiCompanionWriterSpawned!(pid)).then(
+            () => ({ ok: true as const }),
+            error => ({ ok: false as const, error }),
+          );
+        } catch (error) {
+          writerRegistration.current = Promise.resolve({ ok: false, error });
+        }
+      } : undefined;
       const { transport } = await this.createTransport(
         {
           args,
@@ -6010,8 +6365,14 @@ export class PiAgent extends BaseAgent {
         },
         opts.remoteHostId,
         effectivePiBinaryPath,
+        onWriterSpawned,
       );
       sessionTransport = transport;
+      if (opts.onPiCompanionWriterSpawned) {
+        if (!writerRegistration.current) throw new Error('Pi companion writer pid is unavailable');
+        const registration = await writerRegistration.current;
+        if (!registration.ok) throw registration.error;
+      }
       onRuntimeStartAttempted();
       proc = new PiRpcProcess({
         transport,
@@ -6450,13 +6811,23 @@ export class PiAgent extends BaseAgent {
           });
           throw new AgentStartupCleanupPendingError(
             `pi startup failed and transport cleanup remains unconfirmed: ${String(closeError)}`,
-            { cause: err, whenStopped },
+            { cause: err, whenStopped, retryCleanup: () => this.retryFailedStartupCleanup(startupCleanupKey) },
           );
         }
       } else if (remote || localProcessSpawned) {
         // No handle after dispatch/spawn is not proof of exit. Keep runtime
         // files too: an unpublished local writer may still be reading them.
         if (!remote) configHomeCleanupDeferredToQuarantine = true;
+        if ((companionIsolated || opts.onPiCompanionWriterSpawned) && localProcessSpawned) {
+          // There is no transport or ChildProcess handle to close. Never
+          // represent this as a stopped startup or let the owner delete its
+          // snapshot on the strength of an ordinary error.
+          const { promise: whenStopped } = Promise.withResolvers<void>();
+          throw new AgentStartupCleanupPendingError(
+            'Pi companion startup lost its process handle; exit is unconfirmed',
+            { cause: err, whenStopped },
+          );
+        }
         throw err;
       }
       // 轮 42 P1:远端失败也不清理 runtime 文件(可能与并发存活会话共享/复用)。
@@ -6683,7 +7054,7 @@ export class PiAgent extends BaseAgent {
           ),
           projectResources: reconcilePiProjectResourceRuntime(projectResourceAssembly, captured),
         };
-        if (!closed && generation === runtimeCapabilityGeneration) publishRuntimeCapabilities(manifest);
+        if (!closed && !companionPublicationHeld && generation === runtimeCapabilityGeneration) publishRuntimeCapabilities(manifest);
       };
       const capturedManifest = await capturePiRuntimeCapabilitiesWithRetry(
         proc,
@@ -6908,7 +7279,7 @@ export class PiAgent extends BaseAgent {
           resumeFileExists = false;
         }
         if (!resumeFileExists) {
-          if (opts.vendorOptions?._cindyRequireNativeResume === true) {
+          if (offline || opts.vendorOptions?._cindyRequireNativeResume === true) {
             throw new Error('Native Pi history is unavailable; refusing an empty replacement');
           }
           // 轮 25 CRITICAL:session 文件缺失 = 历史数据已不存在, fresh 是唯一
@@ -6925,8 +7296,8 @@ export class PiAgent extends BaseAgent {
             type: 'switch_session',
             sessionPath: opts.resumeSessionId,
           }, { timeoutMs: PI_RESUME_TIMEOUT_MS });
-          if (!switched.success) {
-            if (opts.vendorOptions?._cindyRequireNativeResume === true) {
+          if (!switched.success || (offline && (switched.data as { cancelled?: unknown } | undefined)?.cancelled !== false)) {
+            if (offline || opts.vendorOptions?._cindyRequireNativeResume === true) {
               throw new Error(`Native Pi history could not be restored: ${switched.error ?? 'switch_session failed'}`);
             }
             // 轮 25 CRITICAL:switch 失败也允许 fallback(同文件缺失理由)——
@@ -6981,7 +7352,7 @@ export class PiAgent extends BaseAgent {
       // Pi owns threshold and overflow compaction. Cindy consumes the native
       // compaction events and only rebuilds the session after a deterministic failure.
       {
-        const resp = await proc.request({ type: 'set_auto_compaction', enabled: true });
+        const resp = await proc.request({ type: 'set_auto_compaction', enabled: !companionIsolated });
         if (!resp.success) {
           throw new Error(
             `pi set_auto_compaction failed: ${resp.error ?? 'unknown'} — refusing to start without native auto-compaction`,
@@ -7014,6 +7385,9 @@ export class PiAgent extends BaseAgent {
         // 轮 40-w4-t4:不再用 pi-${Date.now()} 掩盖 —— 拿不到真实 session 身份
         // 就 fail-closed(伪 id 会让 resume 指向不存在的路径)。
         throw new Error('pi get_state returned no sessionFile/sessionId — refusing to start');
+      }
+      if (offline && stateData.sessionFile !== opts.resumeSessionId) {
+        throw new Error('Pi offline companion snapshot was not resumed');
       }
       sdkSessionId = validateSdkSessionId(stateData.sessionFile || stateData.sessionId!);
       queue.push({ type: 'session_id', data: sdkSessionId, source: 'pi' });
@@ -7075,7 +7449,7 @@ export class PiAgent extends BaseAgent {
         const whenStopped = new Promise<void>((resolve) => { confirmStopped = resolve; });
         cleanupPending = new AgentStartupCleanupPendingError(
           `pi startup failed and process cleanup remains unconfirmed: ${error instanceof Error ? error.message : String(error)}`,
-          { cause: err, whenStopped },
+          { cause: err, whenStopped, retryCleanup: () => this.retryFailedStartupCleanup(startupCleanupKey) },
         );
         this.failedStartupCleanups.set(startupCleanupKey, {
           proc,
@@ -8090,8 +8464,490 @@ export class PiAgent extends BaseAgent {
         }
       }
     };
+    // A dispatched session switch with an unknown outcome invalidates this
+    // runtime as a writer. Its old id is only the last confirmed observation,
+    // never evidence that the native switch did not happen.
+    let companionSwitchUnconfirmed = false;
+    let companionSwitchPending: {
+      sourcePath: string; sourceLeafId: string | null; targetPath: string; targetLeafId: string;
+    } | null = null;
+    const companionOwnedForks = new Map<string, { attempted: boolean; discarded: boolean }>();
+    const observeCompanionNativeInLane = async (): Promise<{ path: string; leafId: string | null; settled: boolean }> => {
+      if (companionSwitchUnconfirmed || closed || piProcessExited || proc.isClosed) {
+        return { path: sdkSessionId, leafId: null, settled: false };
+      }
+      const state = await proc.request({ type: 'get_state' });
+      const file = (state.data as { sessionFile?: unknown } | undefined)?.sessionFile;
+      if (state.command !== 'get_state' || state.success !== true || typeof file !== 'string' || file !== sdkSessionId) {
+        return { path: sdkSessionId, leafId: null, settled: false };
+      }
+      const tree = await proc.request({ type: 'get_tree' });
+      const leafId = (tree.data as { leafId?: unknown } | undefined)?.leafId;
+      if (tree.command !== 'get_tree' || tree.success !== true || (leafId !== null && typeof leafId !== 'string')) {
+        return { path: sdkSessionId, leafId: null, settled: false };
+      }
+      return { path: file, leafId, settled: true };
+    };
+
+    const stageCompanionProactive = async ({ prompt, signal, hostTurnContext, beforeDispatch, tempRoot }: {
+      prompt: string; signal: AbortSignal; hostTurnContext?: HostTurnContext; beforeDispatch?: () => Promise<void>; tempRoot: string;
+    }) => {
+      if (proactive || remote || hosted || reviewMode || opts[LOCAL_AGENT_CLIENT]) {
+        throw new Error('Pi companion generation requires a local ordinary session');
+      }
+      signal.throwIfAborted();
+      if (hostTurnContext) validateHostTurnContext(hostTurnContext);
+      const source = await runExclusivePiRpc(async () => {
+        if (closed || piProcessExited || proc.isClosed || companionSwitchUnconfirmed || companionSwitchPending
+            || ctx.isStreaming || ctx.pendingHostTurnStartToken !== null) {
+          throw new Error('Pi companion source is unavailable or busy');
+        }
+        const sourcePid = proc.pid;
+        if (typeof sourcePid !== 'number' || !Number.isSafeInteger(sourcePid) || sourcePid <= 0) {
+          throw new Error('Pi companion source process identity is unavailable');
+        }
+        const observed = await observeCompanionNativeInLane();
+        const state = await proc.request({ type: 'get_state' });
+        const stateData = state.data as {
+          sessionFile?: unknown; isStreaming?: unknown; isCompacting?: unknown; pendingMessageCount?: unknown;
+        } | undefined;
+        if (!observed.settled || !path.isAbsolute(observed.path)
+            || (offline && observed.path !== opts.resumeSessionId)
+            || state.command !== 'get_state' || state.success !== true
+            || stateData?.sessionFile !== observed.path || stateData.isStreaming !== false
+            || stateData.isCompacting !== false || stateData.pendingMessageCount !== 0) {
+          throw new Error('Pi companion source session could not be verified');
+        }
+        return {
+          path: offline?.sourcePath ?? observed.path,
+          nativePath: observed.path,
+          pid: sourcePid,
+          leafId: observed.leafId,
+          lifecycle: piAgentLifecycleSequence,
+          model: mutableModel,
+          providerId: mutableProviderId,
+          effort: mutableEffort,
+          thinkingOff: thinkingExplicitlyOff,
+          budget: sessionContextWindowBudget,
+        };
+      });
+      const assertSourceUnchanged = async (): Promise<void> => {
+        signal.throwIfAborted();
+        await runExclusivePiRpc(async () => {
+          if (closed || piProcessExited || proc.isClosed || proc.pid !== source.pid || companionSwitchUnconfirmed || companionSwitchPending
+              || ctx.isStreaming || ctx.pendingHostTurnStartToken !== null
+              || piAgentLifecycleSequence !== source.lifecycle
+              || mutableModel !== source.model || mutableProviderId !== source.providerId
+              || mutableEffort !== source.effort || thinkingExplicitlyOff !== source.thinkingOff
+              || sessionContextWindowBudget !== source.budget) {
+            throw new Error('Pi companion source changed during generation');
+          }
+          const observed = await observeCompanionNativeInLane();
+          if (!observed.settled || observed.path !== source.nativePath || observed.leafId !== source.leafId) {
+            throw new Error('Pi companion source changed during generation');
+          }
+        });
+        signal.throwIfAborted();
+      };
+      const lease = await createPiCompanionStageDirectory(tempRoot, path.join(agentHome, 'sessions'));
+      const directory = lease.directory;
+      // switch_session opens a SessionManager rooted at the resumed file's
+      // parent; native clone writes beside that file, not necessarily beside
+      // the process's original --session-dir. Keep both inside the private
+      // sessions directory so cloning can never create a source-side file.
+      const sessions = path.join(directory, 'sessions');
+      const snapshot = path.join(sessions, 'source.jsonl');
+      let candidate: AgentSessionHandle | undefined;
+      let startupAttempted = false;
+      let stopped = true;
+      let published = false;
+      let ownership: PiForkOwnership | undefined;
+      const control: { current?: { proc: PiRpcProcess; setSessionPath(path: string): void } } = {};
+      let removeAbortListener: (() => void) | undefined;
+      try {
+        await fs.mkdir(sessions, { recursive: true, mode: 0o700 });
+        await fs.copyFile(source.nativePath, snapshot, fsConstants.COPYFILE_EXCL);
+        await assertSourceUnchanged();
+        const stageOptions: PiProactiveStartOptions = {
+          ...opts,
+          [PI_COMPANION_OFFLINE_SOURCE]: undefined,
+          [PI_COMPANION_SOURCE_TEMP]: undefined,
+          model: source.model,
+          providerId: source.providerId,
+          effort: source.effort ?? undefined,
+          thinkingEnabled: source.thinkingOff ? false : undefined,
+          contextWindowBudget: source.budget ?? undefined,
+          resumeSessionId: snapshot,
+          onInvalidResumeSession: undefined,
+          onPiCompanionWriterSpawned: pid => lease.bindProducer(pid),
+          permissionMode: 'ask',
+          planMode: false,
+          makerMemoryEnabled: false,
+          extraDirs: [...mutableExtraDirs],
+          writableDirs: [...mutableWritableDirs],
+          vendorOptions: { ...opts.vendorOptions, _cindyRequireNativeResume: true },
+          [PI_PROACTIVE_STAGE]: {
+            sessionDir: sessions,
+            binaryPath: sessionRuntimeBinaryPath,
+            appendSystemPrompt,
+            globalContextFiles,
+            capture(value) { control.current = value; },
+          },
+        };
+        startupAttempted = true;
+        stopped = false;
+        try {
+          candidate = await this.startSession(stageOptions);
+        } catch (error) {
+          stopped = error instanceof AgentStartupStoppedError || error instanceof AgentNotAuthenticatedError;
+          if (error instanceof AgentStartupCleanupPendingError) this.cleanupCompanionDirectoryAfterStop(error.whenStopped, lease);
+          throw error;
+        }
+        const native = control.current;
+        if (!native) throw new Error('Pi companion runtime control is unavailable');
+        const onAbort = () => { void candidate?.abort().catch(() => undefined); };
+        signal.addEventListener('abort', onAbort, { once: true });
+        removeAbortListener = () => signal.removeEventListener('abort', onAbort);
+        signal.throwIfAborted();
+        const snapshotState = await native.proc.request({ type: 'get_state' });
+        const snapshotData = snapshotState.data as {
+          sessionFile?: unknown; isStreaming?: unknown; isCompacting?: unknown; pendingMessageCount?: unknown;
+        } | undefined;
+        if (snapshotState.command !== 'get_state' || snapshotState.success !== true
+            || snapshotData?.sessionFile !== snapshot || snapshotData.isStreaming !== false
+            || snapshotData.isCompacting !== false || snapshotData.pendingMessageCount !== 0) {
+          throw new Error('Pi companion source snapshot was not resumed');
+        }
+        let tree = await native.proc.request({ type: 'get_tree' });
+        if (tree.command !== 'get_tree' || tree.success !== true) throw new Error('Pi companion source snapshot is unavailable');
+        let leaf = (tree.data as { leafId?: unknown } | undefined)?.leafId;
+        if (leaf !== source.leafId) {
+          if (source.leafId === null) throw new Error('Pi companion source leaf cannot be restored');
+          const payload = encodeURIComponent(JSON.stringify({ entryId: source.leafId }));
+          const navigation = await native.proc.request({ type: 'prompt', message: `/cindy-branch-switch ${payload}` });
+          if (navigation.command !== 'prompt' || navigation.success !== true) throw new Error('Pi companion source leaf navigation failed');
+          tree = await native.proc.request({ type: 'get_tree' });
+          leaf = (tree.data as { leafId?: unknown } | undefined)?.leafId;
+          if (tree.command !== 'get_tree' || tree.success !== true || leaf !== source.leafId) throw new Error('Pi companion source leaf was not restored');
+        }
+        signal.throwIfAborted();
+        const cloned = await native.proc.request({ type: 'clone' });
+        if (cloned.command !== 'clone' || cloned.success !== true || (cloned.data as { cancelled?: unknown } | undefined)?.cancelled !== false) {
+          throw new Error('Pi companion native clone was not confirmed');
+        }
+        const forkState = await native.proc.request({ type: 'get_state' });
+        const forkPath = (forkState.data as { sessionFile?: unknown } | undefined)?.sessionFile;
+        if (forkState.command !== 'get_state' || forkState.success !== true || typeof forkPath !== 'string' || !path.isAbsolute(forkPath)) {
+          throw new Error('Pi companion native clone path is unavailable');
+        }
+        const relative = path.relative(sessions, forkPath);
+        if (!relative || relative === '..' || relative.startsWith(`..${path.sep}`) || path.isAbsolute(relative)) {
+          throw new Error('Pi companion native clone escaped its private directory');
+        }
+        native.setSessionPath(forkPath);
+        tree = await native.proc.request({ type: 'get_tree' });
+        leaf = (tree.data as { leafId?: unknown } | undefined)?.leafId;
+        if (tree.command !== 'get_tree' || tree.success !== true || leaf !== source.leafId) throw new Error('Pi companion clone has a different source leaf');
+        const baseLeaf = source.leafId;
+        await assertSourceUnchanged();
+        const terminal = (async () => {
+          for await (const event of candidate!.events()) {
+            const data = event.data as Record<string, unknown> | undefined;
+            if (event.type === 'error' && data?.isTerminal === true) throw new Error('Pi companion generation failed');
+            if (event.type === 'done') {
+              if (data?.type !== 'pi/agent_settled' || data.status !== 'completed'
+                  || typeof data.result !== 'string' || !data.result.trim()) {
+                throw new Error('Pi companion generation did not complete');
+              }
+              return data.result;
+            }
+          }
+          throw new Error('Pi companion runtime ended without a terminal response');
+        })().then(value => ({ value }), error => ({ error }));
+        await candidate.send({ type: 'user', content: `[Cindy internal proactive turn]\n${prompt}` }, {
+          toolsDisabled: true, signal, planMode: false,
+          ...(hostTurnContext ? { [HOST_TURN_CONTEXT]: hostTurnContext } : {}),
+          ...(beforeDispatch ? { [PI_PROACTIVE_BEFORE_DISPATCH]: beforeDispatch } : {}),
+        } as PiProactiveSendOptions);
+        const completed = await terminal;
+        if ('error' in completed) throw completed.error;
+        signal.throwIfAborted();
+        const entries = await native.proc.request({
+          type: 'get_entries',
+          ...(baseLeaf ? { since: baseLeaf } : {}),
+        });
+        const data = entries.data as { entries?: unknown; leafId?: unknown } | undefined;
+        if (entries.command !== 'get_entries' || entries.success !== true || !Array.isArray(data?.entries) || typeof data.leafId !== 'string') {
+          throw new Error('Pi companion transcript could not be verified');
+        }
+        const appended = data.entries as Array<{
+          type?: unknown; id?: unknown; targetId?: unknown; replacement?: unknown;
+          message?: { role?: unknown; stopReason?: unknown; content?: unknown };
+        }>;
+        const users = appended.filter(entry => entry.type === 'message' && entry.message?.role === 'user');
+        const assistants = appended.filter(entry => entry.type === 'message' && entry.message?.role === 'assistant');
+        const trigger = users[0];
+        const assistant = assistants[assistants.length - 1];
+        const edit = appended.find(entry => entry.type === 'context_edit' && entry.targetId === trigger?.id && entry.replacement === null);
+        const blocks = assistant?.message?.content;
+        const text = Array.isArray(blocks) ? blocks.filter((block): block is { type: 'text'; text: string } =>
+          block?.type === 'text' && typeof block.text === 'string').map(block => block.text).join('') : '';
+        if (users.length !== 1 || assistants.length !== 1 || piTranscriptHasToolActivity(appended)
+            || typeof trigger?.id !== 'string' || typeof assistant?.id !== 'string'
+            || assistant.message?.stopReason !== 'stop' || text !== completed.value
+            || !edit || edit.id !== data.leafId) {
+          throw new Error('Pi companion transcript did not prove the completed response and context edit');
+        }
+        await candidate.close({ reason: 'navigation' });
+        stopped = true;
+        await verifyPiForkTranscript(forkPath, {
+          triggerEntryId: trigger.id, assistantEntryId: assistant.id, forkLeafId: data.leafId, text,
+        });
+        removeAbortListener();
+        removeAbortListener = undefined;
+        await persistPiForkParent(forkPath, snapshot, source.path);
+        await fs.rm(snapshot);
+        await assertSourceUnchanged();
+        signal.throwIfAborted();
+        const publishedForkPath = await publishPiFork(forkPath, source.path, value => { ownership = value; });
+        signal.throwIfAborted();
+        await lease.cleanup();
+        if (!ownership) throw new Error('Pi companion fork publication was not recorded');
+        const owned = ownership;
+        const forkUse = { attempted: false, discarded: false };
+        companionOwnedForks.set(publishedForkPath, forkUse);
+        published = true;
+        return {
+          sourcePath: source.path, sourceLeafId: source.leafId, sourcePid: source.pid,
+          forkPath: publishedForkPath, forkLeafId: data.leafId,
+          triggerEntryId: trigger.id, assistantEntryId: assistant.id, text,
+          discard: async () => runExclusivePiRpc(async () => {
+            if (forkUse.discarded) return;
+            if (forkUse.attempted || companionSwitchUnconfirmed || companionSwitchPending
+                || closed || piProcessExited || proc.isClosed) {
+              throw new Error('Pi companion fork cannot be discarded while its adoption is unresolved');
+            }
+            const observed = await observeCompanionNativeInLane();
+            if (!observed.settled || observed.path !== source.nativePath) {
+              throw new Error('Pi companion source is not confirmed and fork cannot be discarded');
+            }
+            await discardPiFork(owned);
+            forkUse.discarded = true;
+            companionOwnedForks.delete(publishedForkPath);
+          }),
+        };
+      } finally {
+        removeAbortListener?.();
+        if (candidate && !stopped) {
+          try { await candidate.close({ reason: 'navigation' }); stopped = true; }
+          catch (error) { throw this.quarantineCompanionWriter(candidate, sessions, lease, error); }
+        }
+        if (!published && (!startupAttempted || stopped)) {
+          try {
+            if (stopped && ownership) await discardPiFork(ownership);
+          } finally {
+            await lease.cleanup();
+          }
+        }
+      }
+    };
 
     const handle: AgentSessionHandle = {
+      stageCompanionProactive,
+      async observeCompanionNative() {
+        return runExclusivePiRpc(async () => {
+          try {
+            return await observeCompanionNativeInLane();
+          } catch {
+            return { path: sdkSessionId, leafId: null, settled: false };
+          }
+        });
+      },
+      async switchCompanionNative({ expectedPath, expectedLeafId, targetPath, targetLeafId }) {
+        if (remote || hosted || reviewMode) throw new Error('Pi companion switching requires a local ordinary session');
+        if (!path.isAbsolute(targetPath) || targetPath === expectedPath) {
+          throw new Error('Invalid Pi companion target session');
+        }
+        await runExclusivePiRpc(async () => {
+          if (closed || piProcessExited || proc.isClosed || companionSwitchUnconfirmed || companionSwitchPending
+              || ctx.isStreaming || ctx.pendingHostTurnStartToken !== null) {
+            throw new Error('Pi companion source is unavailable or busy');
+          }
+          const target = await fs.stat(targetPath);
+          if (!target.isFile()) throw new Error('Pi companion target session is unavailable');
+          const before = await observeCompanionNativeInLane();
+          if (!before.settled || before.path !== expectedPath || before.leafId !== expectedLeafId) {
+            throw new Error('Pi companion source session changed');
+          }
+          const state = await proc.request({ type: 'get_state' });
+          const stateData = state.data as {
+            sessionFile?: unknown; isStreaming?: unknown; isCompacting?: unknown; pendingMessageCount?: unknown;
+          } | undefined;
+          if (state.command !== 'get_state' || state.success !== true
+              || stateData?.sessionFile !== expectedPath || stateData.isStreaming !== false
+              || stateData.isCompacting !== false || stateData.pendingMessageCount !== 0
+              || ctx.isStreaming || ctx.pendingHostTurnStartToken !== null) {
+            throw new Error('Pi companion source is unavailable or busy');
+          }
+          companionPublicationHeld = true;
+          // Stop older discovery from publishing a source snapshot after the
+          // native identity changes; do not notify listeners before commit.
+          runtimeCapabilityGeneration++;
+          const ownedFork = companionOwnedForks.get(targetPath);
+          if (ownedFork) {
+            ownedFork.attempted = true;
+            // Retain the capability until a confirmed rollback or discard.
+          }
+          let outcomeUnknown = true;
+          try {
+            const switched = await proc.request({ type: 'switch_session', sessionPath: targetPath },
+              { timeoutMs: PI_RESUME_TIMEOUT_MS });
+            if (switched.command !== 'switch_session' || switched.success !== true
+                || (switched.data as { cancelled?: unknown } | undefined)?.cancelled !== false) {
+              // An RPC failure can follow a partial native transition. Do not
+              // treat an error response as proof the source remained selected.
+              throw new Error('Pi companion session switch was not confirmed');
+            }
+            const after = await proc.request({ type: 'get_state' });
+            const afterData = after.data as {
+              sessionFile?: unknown; isStreaming?: unknown; isCompacting?: unknown; pendingMessageCount?: unknown;
+            } | undefined;
+            if (after.command !== 'get_state' || after.success !== true
+                || afterData?.sessionFile !== targetPath || afterData.isStreaming !== false
+                || afterData.isCompacting !== false || afterData.pendingMessageCount !== 0) {
+              throw new Error('Pi companion target session could not be verified');
+            }
+            const tree = await proc.request({ type: 'get_tree' });
+            const leafId = (tree.data as { leafId?: unknown } | undefined)?.leafId;
+            if (tree.command !== 'get_tree' || tree.success !== true || leafId !== targetLeafId) {
+              throw new Error('Pi companion target tree could not be verified');
+            }
+            companionSwitchPending = { sourcePath: expectedPath, sourceLeafId: expectedLeafId, targetPath, targetLeafId };
+            sdkSessionId = validateSdkSessionId(targetPath);
+            outcomeUnknown = false;
+          } catch (error) {
+            if (outcomeUnknown) {
+              companionSwitchUnconfirmed = true;
+              // Fence writes synchronously. Only actual process exit can settle
+              // this writer; the host journal must recover an unknown outcome.
+              void proc.close().catch(() => undefined);
+            } else {
+              companionPublicationHeld = false;
+            }
+            throw error;
+          }
+          planModeRevision++;
+          if (planModeExtAvailable) {
+            try { planModeActive = await readPersistedPlanMode(); }
+            catch { planModeActive = null; }
+            armedPlanMode = planModeActive;
+          }
+          // Product-visible identity, plan and capability notifications remain
+          // unchanged until the host commits and explicitly confirms.
+        });
+      },
+      async restoreCompanionNative({ expectedPath, expectedLeafId, targetPath, targetLeafId }) {
+        await runExclusivePiRpc(async () => {
+          const pending = companionSwitchPending;
+          if (!pending || pending.targetPath !== expectedPath || pending.targetLeafId !== expectedLeafId
+              || pending.sourcePath !== targetPath || pending.sourceLeafId !== targetLeafId
+              || companionSwitchUnconfirmed || closed || piProcessExited || proc.isClosed) {
+            throw new Error('Pi companion restore does not match the pending switch');
+          }
+          try {
+            if (ctx.isStreaming || ctx.pendingHostTurnStartToken !== null) {
+              throw new Error('Pi companion restore source is busy');
+            }
+            const target = await fs.stat(targetPath);
+            if (!target.isFile()) throw new Error('Pi companion restore target is unavailable');
+            const before = await observeCompanionNativeInLane();
+            if (!before.settled || before.path !== expectedPath || before.leafId !== expectedLeafId) {
+              throw new Error('Pi companion pending fork changed before restore');
+            }
+            const state = await proc.request({ type: 'get_state' });
+            const stateData = state.data as {
+              sessionFile?: unknown; isStreaming?: unknown; isCompacting?: unknown; pendingMessageCount?: unknown;
+            } | undefined;
+            if (state.command !== 'get_state' || state.success !== true || stateData?.sessionFile !== expectedPath
+                || stateData.isStreaming !== false || stateData.isCompacting !== false || stateData.pendingMessageCount !== 0
+                || ctx.isStreaming || ctx.pendingHostTurnStartToken !== null) {
+              throw new Error('Pi companion restore source is unavailable or busy');
+            }
+            runtimeCapabilityGeneration++;
+            const restored = await proc.request({ type: 'switch_session', sessionPath: targetPath },
+              { timeoutMs: PI_RESUME_TIMEOUT_MS });
+            if (restored.command !== 'switch_session' || restored.success !== true
+                || (restored.data as { cancelled?: unknown } | undefined)?.cancelled !== false) {
+              throw new Error('Pi companion restore was not confirmed');
+            }
+            const after = await proc.request({ type: 'get_state' });
+            const afterData = after.data as {
+              sessionFile?: unknown; isStreaming?: unknown; isCompacting?: unknown; pendingMessageCount?: unknown;
+            } | undefined;
+            if (after.command !== 'get_state' || after.success !== true || afterData?.sessionFile !== targetPath
+                || afterData.isStreaming !== false || afterData.isCompacting !== false || afterData.pendingMessageCount !== 0) {
+              throw new Error('Pi companion restored session could not be verified');
+            }
+            const tree = await proc.request({ type: 'get_tree' });
+            if (tree.command !== 'get_tree' || tree.success !== true
+                || (tree.data as { leafId?: unknown } | undefined)?.leafId !== targetLeafId) {
+              throw new Error('Pi companion restored tree could not be verified');
+            }
+            sdkSessionId = validateSdkSessionId(targetPath);
+            planModeRevision++;
+            if (planModeExtAvailable) {
+              try { planModeActive = await readPersistedPlanMode(); }
+              catch { planModeActive = null; }
+              armedPlanMode = planModeActive;
+            }
+            companionSwitchPending = null;
+            const ownedFork = companionOwnedForks.get(expectedPath);
+            if (ownedFork) ownedFork.attempted = false;
+            companionPublicationHeld = false;
+            publishRuntimeCapabilities(undefined);
+            if (planModeActive !== null) {
+              queue.push({ type: 'plan_mode_changed', data: { enabled: planModeActive }, source: 'pi' });
+            }
+            void scheduleRuntimeCapabilityRefresh('switch_session');
+          } catch (error) {
+            // A switch may have taken effect even when its reply was lost.
+            // Retire the writer; only journal recovery may settle its identity.
+            companionSwitchUnconfirmed = true;
+            void proc.close().catch(() => undefined);
+            throw error;
+          }
+        });
+      },
+      async confirmCompanionNative({ targetPath, targetLeafId }) {
+        await runExclusivePiRpc(async () => {
+          const pending = companionSwitchPending;
+          if (!pending || pending.targetPath !== targetPath || pending.targetLeafId !== targetLeafId
+              || companionSwitchUnconfirmed || closed || proc.isClosed) {
+            throw new Error('Pi companion switch is not awaiting this confirmation');
+          }
+          let observed: { path: string; leafId: string | null; settled: boolean };
+          try {
+            observed = await observeCompanionNativeInLane();
+          } catch {
+            companionSwitchUnconfirmed = true;
+            void proc.close().catch(() => undefined);
+            throw new Error('Pi companion target confirmation is unknown');
+          }
+          if (!observed.settled || observed.path !== targetPath || observed.leafId !== targetLeafId) {
+            companionSwitchUnconfirmed = true;
+            void proc.close().catch(() => undefined);
+            throw new Error('Pi companion target changed before confirmation');
+          }
+          companionPublicationHeld = false;
+          companionSwitchPending = null;
+          companionOwnedForks.delete(targetPath);
+          publishRuntimeCapabilities(undefined);
+          if (planModeActive !== null) {
+            queue.push({ type: 'plan_mode_changed', data: { enabled: planModeActive }, source: 'pi' });
+          }
+          void scheduleRuntimeCapabilityRefresh('switch_session');
+        });
+      },
       reviewAutoPermissionAction: async (action) => {
         const decision = await reviewAutoAction(action);
         if (decision.unavailable) autoReviewUnavailableNotice.notify(decision);
@@ -8102,7 +8958,7 @@ export class PiAgent extends BaseAgent {
       // 固定复制会让切模后 Orca listWorkers 仍报旧模型、rewind 后宿主仍读旧 session 文件
       // (与 Claude/Codex handle 同款 getter,codex review)。
       get id() {
-        return sdkSessionId;
+        return companionSwitchPending?.sourcePath ?? sdkSessionId;
       },
       agentKind,
       get model() {
@@ -8176,7 +9032,7 @@ export class PiAgent extends BaseAgent {
         await waitForSessionRpcIdle();
         updateRequestPrefs();
         rejectIfCancelled(sendOpts, 'send');
-        if (closed || piProcessExited || proc.isClosed) {
+        if (closed || piProcessExited || proc.isClosed || companionSwitchPending || companionSwitchUnconfirmed) {
           throw new TurnDispatchRejectedError('Pi RPC is unavailable before prompt dispatch');
         }
         if (sendOpts) handle.validateSendOptions?.(sendOpts);
@@ -8430,6 +9286,17 @@ export class PiAgent extends BaseAgent {
                   rejectIfCancelled(sendOpts, 'send');
                 }
               }
+              const proactiveBeforeDispatch = (sendOpts as PiProactiveSendOptions | undefined)?.[PI_PROACTIVE_BEFORE_DISPATCH];
+              if (proactiveBeforeDispatch) {
+                if (!proactive || managedPackageRoute.accepted) {
+                  throw new TurnDispatchRejectedError('Pi proactive dispatch guard requires an isolated turn');
+                }
+                await proactiveBeforeDispatch();
+                rejectIfCancelled(sendOpts, 'send');
+                if (closed || piProcessExited || proc.isClosed) {
+                  throw new TurnDispatchRejectedError('Pi RPC is unavailable before prompt dispatch');
+                }
+              }
               const pendingTurnStartToken = markPiHostTurnStartPending(ctx);
               promptRequestStarted = true;
               const firstPromptRpcStartedAt = firstPromptRpcLogged ? undefined : Date.now();
@@ -8634,7 +9501,7 @@ export class PiAgent extends BaseAgent {
 
       async steer(message: UserMessage, sendOpts?: SendOptions): Promise<void> {
         const answerLifecycle = piAgentLifecycleSequence;
-        const rpcUnavailable = () => closed || piProcessExited || rpcDisconnected || proc.isClosed;
+        const rpcUnavailable = () => closed || piProcessExited || rpcDisconnected || proc.isClosed || companionSwitchPending !== null || companionSwitchUnconfirmed;
         const rejectIfUnavailable = (): void => {
           if (!rpcUnavailable()) return;
           // isTurnRunning also fences new sends during unconfirmed cleanup.
@@ -8770,7 +9637,7 @@ export class PiAgent extends BaseAgent {
       },
 
       hasPendingHostOperation() {
-        return hostOperationsInFlight > 0;
+        return hostOperationsInFlight > 0 || companionSwitchPending !== null;
       },
 
       async requestGracefulStop(): Promise<void> {
@@ -9303,6 +10170,7 @@ export class PiAgent extends BaseAgent {
         };
       },
     };
+    proactive?.capture({ proc, setSessionPath: (value) => { sdkSessionId = validateSdkSessionId(value); } });
 
     configHomeLifecycleTransferred = true;
     return handle;

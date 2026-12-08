@@ -3,7 +3,9 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
   acquireSendToSessionLock,
   hasSendToSessionLock,
+  sendToSessionLocks,
   trackSendToSessionLockRun,
+  withCompanionAdoptionLock,
   withSendToSessionLock,
   withSessionRestartLock,
 } from '../sendToSessionLock';
@@ -404,5 +406,87 @@ describe('sendToSessionLock', () => {
     releaseRestart();
     await restartDone;
     expect(nestedRan).toBe(false);
+  });
+
+  // Unit: the public adoption fence must protect native session state after the
+  // normal watchdog releases a still-running holder. Existing watchdog tests
+  // only check ordinary sends. Minimal failure: two bailed runs and adoption.
+  it('waits for every real bailed holder and fences only the adopted session', async () => {
+    const first = Promise.withResolvers<void>();
+    const second = Promise.withResolvers<void>();
+    trackSendToSessionLockRun('adoption', first.promise);
+    await vi.advanceTimersByTimeAsync(5 * 60_000);
+    trackSendToSessionLockRun('adoption', second.promise);
+    await vi.advanceTimersByTimeAsync(5 * 60_000);
+
+    const adoptionRelease = Promise.withResolvers<void>();
+    let adopted = false;
+    const adoption = withCompanionAdoptionLock('adoption', async () => {
+      adopted = true;
+      await adoptionRelease.promise;
+    });
+    await expect(withSendToSessionLock('adoption', async () => 'new input'))
+      .rejects.toThrow('Session restart');
+    await expect(withSendToSessionLock('other-adoption', async () => 'other session'))
+      .resolves.toBe('other session');
+    await vi.advanceTimersByTimeAsync(0);
+    expect(adopted).toBe(false);
+
+    first.resolve();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(adopted).toBe(false);
+    second.resolve();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(adopted).toBe(true);
+
+    // The adoption itself cannot be unlocked by the ordinary five-minute bail.
+    await vi.advanceTimersByTimeAsync(5 * 60_000);
+    await expect(withSendToSessionLock('adoption', async () => 'new input'))
+      .rejects.toThrow('Session restart');
+    adoptionRelease.resolve();
+    await adoption;
+    await expect(withSendToSessionLock('adoption', async () => 'after adoption'))
+      .resolves.toBe('after adoption');
+  });
+
+  // Unit: nested adoption must fail rather than wait on its own real holder,
+  // even after bail; an exception must not leave the restart fence installed.
+  it('rejects reentrant adoption after bail and releases a throwing adoption', async () => {
+    const proceed = Promise.withResolvers<void>();
+    const outer = withSendToSessionLock('adoption-reentrant', async () => {
+      await proceed.promise;
+      await expect(withCompanionAdoptionLock('adoption-reentrant', async () => 'unsafe'))
+        .rejects.toThrow('cannot run inside a session send lock');
+    });
+    await vi.advanceTimersByTimeAsync(5 * 60_000);
+    proceed.resolve();
+    await outer;
+
+    await expect(withCompanionAdoptionLock('adoption-reentrant', async () => {
+      await expect(withCompanionAdoptionLock('adoption-reentrant', async () => 'nested'))
+        .rejects.toThrow('Session restart');
+      throw new Error('adoption failed');
+    })).rejects.toThrow('adoption failed');
+    await expect(withSendToSessionLock('adoption-reentrant', async () => 'available'))
+      .resolves.toBe('available');
+  });
+
+  // Unit: a foreign lock entry has no tracked real settlement; adopting over
+  // it could replace a runtime whose old holder is still running.
+  it('fails closed when the previous holder is not tracked', async () => {
+    const unknown = Promise.withResolvers<void>();
+    sendToSessionLocks.set('adoption-unknown', unknown.promise);
+    let adopted = false;
+    try {
+      await expect(withCompanionAdoptionLock('adoption-unknown', async () => {
+        adopted = true;
+      })).rejects.toThrow('Cannot prove the previous session lock holder has stopped');
+      expect(adopted).toBe(false);
+    } finally {
+      sendToSessionLocks.delete('adoption-unknown');
+      unknown.resolve();
+    }
+    await expect(withCompanionAdoptionLock('adoption-unknown', async () => 'unsafe'))
+      .rejects.toThrow('Cannot prove the previous session lock holder has stopped');
   });
 });

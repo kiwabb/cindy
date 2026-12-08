@@ -166,6 +166,33 @@ test('publisher is restricted to the exact fork/main/SHA/run identity', t => {
   }
 });
 
+// Production entry: a retried upload may publish the original verified Mac build, but never another
+// source/run or a forged attempt (trusted personal release recovery contract). Existing tests cover
+// only current-attempt publication. Minimal regression: run 123 attempt 2 reuses attempt 1.
+// Tier: unit; isolated temporary artifacts and an in-memory GitHub fake.
+test('Mac publication recovers only the trusted build attempt from the current run', t => {
+  const setup = fixture(t);
+  const recovery = { ...environment, GITHUB_RUN_ATTEMPT: '2', CINDY_PERSONAL_BUILD_ATTEMPT: '1' };
+  const fake = fakeGitHub();
+  assert.deepEqual(publishPersonalUpdate({ ...setup, env: recovery, runGh: fake.runGh }), setup.manifest);
+  assert.ok(fake.releases.has('personal-macos-arm64-r12301'));
+  assert.ok(fake.releases.has(policy.channel));
+
+  for (const changes of [
+    { GITHUB_ACTIONS: 'false' }, { GITHUB_REPOSITORY: 'other/cindy' },
+    { GITHUB_REF: 'refs/heads/feature' }, { GITHUB_SHA: 'c'.repeat(40) },
+    { GITHUB_RUN_ID: '124' }, { CINDY_PERSONAL_BUILD_ATTEMPT: '0' },
+    { CINDY_PERSONAL_BUILD_ATTEMPT: '' }, { CINDY_PERSONAL_BUILD_ATTEMPT: '01' },
+    { CINDY_PERSONAL_BUILD_ATTEMPT: '1.5' }, { CINDY_PERSONAL_BUILD_ATTEMPT: '3' },
+    { CINDY_PERSONAL_BUILD_ATTEMPT: '2' }, { GITHUB_RUN_ATTEMPT: '0' },
+    { GITHUB_RUN_ATTEMPT: '100' }, { CINDY_PERSONAL_BUILD_ATTEMPT: undefined },
+  ]) {
+    const rejected = fakeGitHub();
+    assert.throws(() => publishPersonalUpdate({ ...setup, env: { ...recovery, ...changes }, runGh: rejected.runGh }));
+    assert.equal(rejected.events.length, 0);
+  }
+});
+
 test('channel rejects downgrade and equal-revision replacement', t => {
   const { manifest } = fixture(t);
   assertChannelAdvance(manifest, manifest);
@@ -419,6 +446,12 @@ test('Windows channel builds its own identity, ZIP name and tag, and reads backs
   assert.equal(manifest.builtAt, '2026-11-11T00:53:59.613+00:00');
   assert.equal(JSON.parse(fs.readFileSync(path.join(artifactDir, 'personal-update.json'), 'utf8')).builtAt, manifest.builtAt);
   assert.match(fs.readFileSync(path.join(artifactDir, 'SHA256SUMS'), 'utf8'), /cindy-unversioned-Setup\.exe/);
+  // Windows must not opt into the Mac-only recovery path, even for its current attempt.
+  const rejected = fakeGitHub();
+  assert.throws(() => publishPersonalUpdate({ desktopRoot, artifactDir, env: {
+    ...environment, CINDY_PERSONAL_BUILD_ATTEMPT: '1',
+  }, runGh: rejected.runGh }), /build attempt/);
+  assert.equal(rejected.events.length, 0);
   fs.writeFileSync(path.join(artifactDir, 'build-info.json'), JSON.stringify({ ...info, files: [{ ...info.files[0], name: 'cindy-unversioned-arm64.zip' }] }));
   await assert.rejects(preparePersonalUpdate({ desktopRoot, artifactDir }), /Windows packaged ZIP/);
 });

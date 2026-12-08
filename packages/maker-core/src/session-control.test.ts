@@ -1375,3 +1375,32 @@ describe('Session current-generation terminal observation', () => {
     expect(session.getObservedCurrentTurnTerminal()).toEqual({ kind: 'done', generation: 2 });
   });
 });
+
+describe('Session Pi companion adoption', () => {
+  // Unit tier: a reserved user send must win over a concurrent native branch switch.
+  it('only switches an idle session while the host holds its exclusive turn lease', async () => {
+    const stub = createHandle();
+    const switchNative = vi.fn(async () => undefined);
+    stub.handle.switchCompanionNative = switchNative;
+    const session = createSession(stub, 'pi');
+    const input = { expectedPath: '/source', expectedLeafId: 'old', targetPath: '/fork', targetLeafId: 'new' };
+
+    await expect(session.switchCompanionNative(input)).rejects.toThrow();
+    expect(switchNative).not.toHaveBeenCalled();
+    const release = session.tryAcquireCompanionTurnLease();
+    expect(release).not.toBeNull();
+    expect(session.tryAcquireCompanionTurnLease()).toBeNull();
+    await session.switchCompanionNative(input);
+    expect(switchNative).toHaveBeenCalledOnce();
+    release!();
+
+    const entered = Promise.withResolvers<void>();
+    const gate = Promise.withResolvers<void>();
+    const sending = session.send('user input', { onAccepted: async () => { entered.resolve(); await gate.promise; } });
+    await entered.promise;
+    expect(session.tryAcquireCompanionTurnLease()).toBeNull();
+    gate.resolve();
+    await sending;
+    await session.abort();
+  });
+});

@@ -438,6 +438,13 @@ export interface UserActivitySnapshot {
   latestUserCreatedAt: number | null;
 }
 
+export interface PiSessionAdoption {
+  expectedSourcePath: string | null;
+  forkPath: string;
+  botId: string;
+  profileVersion: number;
+}
+
 export interface MessageInsertArgs {
   id: string;
   clientId: string;
@@ -457,6 +464,7 @@ export interface MessageInsertArgs {
   finalAdmission?: boolean;
   userActivitySnapshot?: UserActivitySnapshot;
   publicationDeadline?: number;
+  piSessionAdoption?: PiSessionAdoption;
   companionMedia?: CompanionPhotoPublication;
   sceneWindow?: ScenePublicationWindow;
 }

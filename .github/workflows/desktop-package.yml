@@ -32,6 +32,8 @@ jobs:
     # so fork pull requests must keep requiring approval before any workflow runs.
     runs-on: [self-hosted, macOS, ARM64, cindy-mac]
     timeout-minutes: 90
+    outputs:
+      build_attempt: ${{ steps.checkpoint.outputs.build_attempt }}
     env:
       # Installed apps fetch engines on demand. Packaging stages its own pinned ripgrep.
       XDT_SKIP_AGENT_BIN_INSTALL: '1'
@@ -74,7 +76,12 @@ jobs:
       - name: Install dependencies
         run: pnpm install --frozen-lockfile
 
+      - name: Restore completed build checkpoint
+        id: checkpoint
+        run: node apps/desktop/scripts/ci/personal-update-checkpoint.mjs restore
+
       - name: Package and smoke-test the app
+        if: steps.checkpoint.outputs.reused != 'true'
         env:
           # Authenticate public release metadata requests on shared GitHub runner IPs.
           GITHUB_TOKEN: ${{ github.token }}
@@ -83,6 +90,7 @@ jobs:
         run: pnpm release:package --platform darwin --arch arm64 --region global --no-sign
 
       - name: Create and verify installation DMG
+        if: steps.checkpoint.outputs.reused != 'true'
         working-directory: apps/desktop/release/artifacts/global/unversioned/darwin-arm64
         run: |
           dmg_root="$RUNNER_TEMP/cindy-dmg"
@@ -103,6 +111,10 @@ jobs:
           test -s personal-update.json
           shasum -a 256 -c SHA256SUMS
 
+      - name: Save completed build checkpoint
+        if: steps.checkpoint.outputs.reused != 'true'
+        run: node apps/desktop/scripts/ci/personal-update-checkpoint.mjs save
+
       - name: Upload downloadable app
         id: upload
         # This runner's connections to GitHub are occasionally reset. One reset while
@@ -117,6 +129,7 @@ jobs:
           compression-level: 0
 
       - name: Upload downloadable app again after a dropped connection
+        id: upload_retry
         if: steps.upload.outcome == 'failure'
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
@@ -126,6 +139,10 @@ jobs:
           retention-days: 14
           compression-level: 0
           overwrite: true
+
+      - name: Clean up uploaded build checkpoints
+        if: success() && (steps.upload.outcome == 'success' || steps.upload_retry.outcome == 'success')
+        run: node apps/desktop/scripts/ci/personal-update-checkpoint.mjs cleanup
 
   release:
     needs: package
@@ -156,6 +173,7 @@ jobs:
       - name: Publish immutable assets then advance the Mac channel
         env:
           GH_TOKEN: ${{ github.token }}
+          CINDY_PERSONAL_BUILD_ATTEMPT: ${{ needs.package.outputs.build_attempt }}
         run: |
           cd dist
           sha256sum --check SHA256SUMS

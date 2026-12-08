@@ -1,7 +1,7 @@
 import { COMPANION_MEDIA_CLIENT_PREFIX } from '../../shared/companionMediaReceipt.js';
 import { createId } from '@paralleldrive/cuid2';
 import { and, eq } from 'drizzle-orm';
-import type { CompanionPhotoPublication, UserActivitySnapshot } from './client/tx/types.js';
+import type { CompanionPhotoPublication, PiSessionAdoption, UserActivitySnapshot } from './client/tx/types.js';
 import type { ScenePublicationWindow } from '../companion-life-context/publicationWindow.js';
 import { isDbTransportOutcomeUnknown } from './client/DbTransport.js';
 import type { DbClient } from './client/DbClient.js';
@@ -27,6 +27,7 @@ export interface MessageWriteOptions {
   userActivitySnapshot?: UserActivitySnapshot;
   /** Exclusive publication deadline, checked in the insert transaction. */
   publicationDeadline?: number;
+  piSessionAdoption?: PiSessionAdoption;
   companionMedia?: CompanionPhotoPublication;
   sceneWindow?: ScenePublicationWindow;
   requireNoUserMessage?: boolean;
@@ -52,6 +53,16 @@ export async function writeMessageRow(
       !Number.isSafeInteger(opts.publicationDeadline) || opts.publicationDeadline < 0)) {
     throw new Error('Invalid publication deadline');
   }
+  if (opts?.piSessionAdoption) {
+    const { expectedSourcePath, forkPath, botId, profileVersion } = opts.piSessionAdoption;
+    if (opts.finalAdmission !== true || !opts.beforePublish || !opts.userActivitySnapshot ||
+        opts.publicationDeadline === undefined || body.role !== 'assistant' || body.agentKind !== 'pi' ||
+        (expectedSourcePath !== null && (typeof expectedSourcePath !== 'string' || !expectedSourcePath.trim())) ||
+        typeof forkPath !== 'string' || !forkPath.trim() || expectedSourcePath === forkPath ||
+        typeof botId !== 'string' || !botId.trim() || !Number.isSafeInteger(profileVersion) || profileVersion < 1) {
+      throw new Error('Invalid Pi session adoption');
+    }
+  }
   const guarded =
     opts !== undefined && Object.prototype.hasOwnProperty.call(opts, 'expectedClearBoundaryMs');
   const expected = guarded ? opts?.expectedClearBoundaryMs : undefined;
@@ -66,7 +77,7 @@ export async function writeMessageRow(
   // The unguarded API keeps its historical fast idempotency read. Guarded
   // optimistic sends must skip it: a pre-clear row can otherwise be returned
   // before the compare-and-set boundary is checked.
-  if (!guarded) {
+  if (!guarded && !opts?.piSessionAdoption) {
     const existing = await db
       .select()
       .from(messages)
@@ -101,6 +112,7 @@ export async function writeMessageRow(
     ...(finalAdmission ? { finalAdmission: true } : {}),
     ...(opts?.userActivitySnapshot ? { userActivitySnapshot: opts.userActivitySnapshot } : {}),
     ...(opts?.publicationDeadline !== undefined ? { publicationDeadline: opts.publicationDeadline } : {}),
+    ...(opts?.piSessionAdoption ? { piSessionAdoption: opts.piSessionAdoption } : {}),
     ...(opts?.companionMedia ? { companionMedia: opts.companionMedia } : {}),
     ...(opts?.sceneWindow ? { sceneWindow: opts.sceneWindow } : {}),
     ...(opts?.requireNoUserMessage ? { requireNoUserMessage: true } : {}),
@@ -126,21 +138,19 @@ export async function writeMessageRow(
       } catch (error) {
         // The worker can commit before its receipt is lost. Recover only this
         // exact publication, then run the same delivery/indexing hooks below.
-        const [committed] = await db
-          .select()
-          .from(messages)
-          .where(
-            and(
-              eq(messages.id, id),
-              eq(messages.sessionId, sessionId),
-              eq(messages.clientId, body.clientId),
-            ),
-          )
-          .limit(1)
-          .catch(readError => {
-            if (finalAdmission && isDbTransportOutcomeUnknown(error)) throw error;
-            throw readError;
-          });
+        const readCommitted = opts?.piSessionAdoption
+          ? db.select({ row: messages }).from(messages)
+            .innerJoin(sessions, eq(messages.sessionId, sessions.id))
+            .where(and(eq(messages.id, id), eq(messages.sessionId, sessionId),
+              eq(messages.clientId, body.clientId), eq(sessions.sdkSessionId, opts.piSessionAdoption.forkPath)))
+            .limit(1).then(rows => rows.map(result => result.row))
+          : db.select().from(messages)
+            .where(and(eq(messages.id, id), eq(messages.sessionId, sessionId), eq(messages.clientId, body.clientId)))
+            .limit(1);
+        const [committed] = await readCommitted.catch(readError => {
+          if (finalAdmission && isDbTransportOutcomeUnknown(error)) throw error;
+          throw readError;
+        });
         if (
           !committed ||
           committed.role !== insertArgs.role ||

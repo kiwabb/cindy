@@ -112,6 +112,8 @@ export interface PiStdioTransportOptions {
   logger: Logger;
   /** 本地进程生命周期观察器; 返回值在该 spawn 的 error/close 时幂等调用。 */
   onProcessSpawned?: (pid: number) => void | (() => void);
+  /** Host-critical registration is invoked synchronously as soon as a pid exists. */
+  onWriterSpawned?: (pid: number) => void;
 }
 
 /**
@@ -142,6 +144,7 @@ export function createPiStdioTransport(opts: PiStdioTransportOptions): PiTranspo
   let exitDrainTimer: ReturnType<typeof setTimeout> | undefined;
   let disposeProcessRegistration: (() => void) | undefined;
   if (child.pid != null && child.pid > 0) {
+    opts.onWriterSpawned?.(child.pid);
     try {
       const dispose = opts.onProcessSpawned?.(child.pid);
       if (typeof dispose === 'function') disposeProcessRegistration = dispose;

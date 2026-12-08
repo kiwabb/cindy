@@ -14,11 +14,14 @@ import { createHash } from 'node:crypto';
 import { createServer, type IncomingHttpHeaders, type Server } from 'node:http';
 import {
   chmodSync,
+  copyFileSync,
   existsSync,
+  linkSync,
   mkdirSync,
   mkdtempSync,
   readdirSync,
   readFileSync,
+  realpathSync,
   rmSync,
   symlinkSync,
   writeFileSync,
@@ -30,7 +33,7 @@ import { zstdDecompressSync } from 'node:zlib';
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 
 import { HOST_TURN_CONTEXT } from '../../shared/host-turn-context.js';
-import { PiAgent } from '../index.js';
+import { PI_COMPANION_OFFLINE_SOURCE, PiAgent, type PiCompanionOfflineStartOptions } from '../index.js';
 import { ANSWER_DELIVERY_PROMPT, PI_ANSWER_DELIVERY_PROMPT } from '@cindy/maker-shared/rich-answer-guide';
 import { PiRpcProcess } from '../rpc-client.js';
 import * as sessionJsonlScan from '../session-jsonl-scan.js';
@@ -356,6 +359,7 @@ describe.skipIf(!piAvailable)('PiAgent integration (real pi binary + fake gatewa
   }> = [];
   // 权限测试用的脚本化响应队列:非空时按序出队,空了回落默认 pong 文本。
   const scriptedResponses: Array<string | { status: number }> = [];
+  let stageResponseGate: { marker: string; entered(): void; released: Promise<void> } | undefined;
 
   beforeAll(async () => {
     agentHome = mkdtempSync(path.join(tmpdir(), 'pi-agent-int-'));
@@ -392,7 +396,13 @@ describe.skipIf(!piAvailable)('PiAgent integration (real pi binary + fake gatewa
               ? 'data: ' + JSON.stringify({ candidates: [{ content: { role: 'model', parts: [{ text: 'synthetic Google response' }] }, finishReason: 'STOP' }],
                 usageMetadata: { promptTokenCount: 1, candidatesTokenCount: 1, totalTokenCount: 2 } }) + '\n\n'
               : anthropicStreamBody('pong from fake gateway');
-        res.end(scripted ?? fallback);
+        const gate = stageResponseGate;
+        if (gate && body.includes(gate.marker)) {
+          gate.entered();
+          void gate.released.then(() => res.end(scripted ?? fallback));
+        } else {
+          res.end(scripted ?? fallback);
+        }
       });
     });
     await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
@@ -452,6 +462,517 @@ describe.skipIf(!piAvailable)('PiAgent integration (real pi binary + fake gatewa
       resolvePiGatewayModelApi: () => 'anthropic-messages',
     };
   }
+
+  function createStageTempRoot(workingDir: string): string {
+    const root = path.join(workingDir, 'pi-companion-private');
+    mkdirSync(root, { mode: 0o700 });
+    return realpathSync(root);
+  }
+  // Integration: real Pi clone, text-only generation, persisted context edit and
+  // in-place adoption. Unit RPC fakes cannot prove Pi's branch/projection behavior.
+  it('stages and adopts a native text-only companion response without changing the source', { timeout: 20_000 }, async () => {
+    const workingDir = mkdtempSync(path.join(tmpdir(), 'pi-companion-stage-'));
+    const tempRoot = createStageTempRoot(workingDir);
+    const home = path.join(workingDir, 'home');
+    mkdirSync(home);
+    vi.stubEnv('HOME', home);
+    vi.stubEnv('USERPROFILE', home);
+    vi.stubEnv('XDG_CONFIG_HOME', home);
+    writeFileSync(path.join(workingDir, 'AGENTS.md'), 'PROJECT_STAGE_CONTEXT');
+    const skillDir = path.join(workingDir, '.pi', 'skills', 'stage-project-skill');
+    mkdirSync(skillDir, { recursive: true });
+    writeFileSync(path.join(skillDir, 'SKILL.md'),
+      '---\nname: stage-project-skill\ndescription: "STAGE_PROJECT_SKILL_CONTEXT & related"\n---\nUse when appropriate.\n');
+    const hiddenSkillDir = path.join(workingDir, '.pi', 'skills', 'hidden-project-skill');
+    mkdirSync(hiddenSkillDir, { recursive: true });
+    writeFileSync(path.join(hiddenSkillDir, 'SKILL.md'),
+      '---\nname: hidden-project-skill\ndescription: STAGE_HIDDEN_SKILL_CONTEXT\ndisable-model-invocation: true\n---\nHidden.\n');
+    const disabledSkillDir = path.join(workingDir, '.pi', 'skills', 'disabled-project-skill');
+    mkdirSync(disabledSkillDir, { recursive: true });
+    writeFileSync(path.join(disabledSkillDir, 'SKILL.md'),
+      '---\nname: disabled-project-skill\ndescription: STAGE_DISABLED_SKILL_CONTEXT\n---\nDisabled.\n');
+    const extensionDir = path.join(workingDir, '.pi', 'extensions');
+    mkdirSync(extensionDir, { recursive: true });
+    const markerFile = path.join(workingDir, 'extension-starts');
+    writeFileSync(path.join(extensionDir, 'fixture.ts'),
+      `import { appendFileSync } from 'node:fs'; export default (pi) => pi.on('session_start', () => appendFileSync(${JSON.stringify(markerFile)}, 'x'));`);
+    const deps = buildDeps();
+    deps.getDisabledSkillPaths = () => [disabledSkillDir];
+    const prepareMcp = vi.fn(async () => null);
+    const registerWriter = vi.fn((_pid: number) => undefined);
+    deps.preparePiExtraSpawnConfig = prepareMcp;
+    const agent = new PiAgent(deps);
+    let handle: AgentSessionHandle | undefined;
+    try {
+      handle = await agent.startSession({
+        sessionId: 'companion-native-stage', workingDir, model: 'pi-test-model',
+        onPiCompanionWriterSpawned: registerWriter,
+        permissionMode: 'bypassPermissions', botProfilePrompt: 'You are a companion.',
+        readPiCompanionLifeSlot: async () => ({
+          date: '2026-11-20', timezone: 'UTC', start: '10:00', end: '11:00', activity: 'STAGE_SCHEDULE',
+          activities: Array.from({ length: 24 }, (_, hour) => ({
+            start: `${String(hour).padStart(2, '0')}:00`,
+            end: `${String(hour + 1).padStart(2, '0')}:00`, activity: `STAGE_DAY_${hour}`,
+          })),
+        }),
+        botRuntimeProfile: {
+          botId: 'stage-fixture', profileVersion: 1, projectContext: true, piOwnerPrivateChat: true,
+          skillPolicy: { mode: 'inherit', configured: [], catalog: [] },
+          mcpPolicy: { mode: 'inherit', configured: [], catalog: [] },
+          toolsetPolicy: { mode: 'inherit', configured: [], catalog: [] },
+        },
+      });
+      const active = handle;
+      const firstDone = (async () => {
+        for await (const event of active.events()) if (event.type === 'done') return event;
+        throw new Error('Missing source terminal');
+      })();
+      const sourceRequestIndex = seenRequests.length;
+      await handle.send({ type: 'user', content: 'Earlier conversation for this companion' });
+      await firstDone;
+      const sourceSystem = JSON.stringify(JSON.parse(seenRequests[sourceRequestIndex]!.body).system);
+      expect(sourceSystem).toContain('STAGE_PROJECT_SKILL_CONTEXT &amp; related');
+      expect(sourceSystem).not.toContain('STAGE_HIDDEN_SKILL_CONTEXT');
+      expect(sourceSystem).not.toContain('STAGE_DISABLED_SKILL_CONTEXT');
+      const before = await handle.observeCompanionNative!();
+      expect(before.settled).toBe(true);
+      const sourceBytes = readFileSync(before.path);
+      const start = seenRequests.length;
+      const extensionStarts = readFileSync(markerFile, 'utf8');
+      expect(extensionStarts.length).toBeGreaterThan(0);
+      expect(prepareMcp).toHaveBeenCalledTimes(1);
+      expect(registerWriter).toHaveBeenCalledTimes(1);
+      const revoked = vi.fn(async () => { throw new Error('Companion permission revoked'); });
+      await expect(handle.stageCompanionProactive!({
+        prompt: 'REVOKED_ACTIVE_TRIGGER', signal: new AbortController().signal, beforeDispatch: revoked, tempRoot,
+      })).rejects.toThrow('Companion permission revoked');
+      expect(revoked).toHaveBeenCalledOnce();
+      expect(seenRequests).toHaveLength(start);
+      expect(readFileSync(before.path)).toEqual(sourceBytes);
+      const sourceNamesBeforeClone = readdirSync(path.dirname(before.path)).sort();
+      const checkPrivateClone = vi.fn(async () => {
+        const stageDirs = readdirSync(tempRoot).filter(name => name.startsWith('cindy-companion-stage-'));
+        const privateSessions = stageDirs.map(name => path.join(tempRoot, name, 'sessions'))
+          .find(directory => existsSync(path.join(directory, 'source.jsonl')));
+        expect(privateSessions).toBeDefined();
+        expect(readFileSync(before.path)).toEqual(sourceBytes);
+        expect(readdirSync(privateSessions!).filter(name => name.endsWith('.jsonl')).length).toBeGreaterThan(1);
+        expect(readdirSync(path.dirname(before.path)).sort()).toEqual(sourceNamesBeforeClone);
+      });
+      const stage = await handle.stageCompanionProactive!({
+        prompt: 'INTERNAL_COMPANION_TRIGGER_9471', signal: new AbortController().signal, tempRoot,
+        hostTurnContext: { requestId: 'stage-fixture', text: 'AUTHORIZED_STAGE_MEMORY' },
+        beforeDispatch: checkPrivateClone,
+      });
+      expect(checkPrivateClone).toHaveBeenCalledOnce();
+      expect((stage as typeof stage & { sourcePid: number }).sourcePid).toBeGreaterThan(0);
+      expect(stage.sourcePid).toBe(registerWriter.mock.calls[0]![0]);
+      expect(stage.sourcePath).toBe(before.path);
+      expect(stage.sourceLeafId).toBe(before.leafId);
+      expect(stage.text).toBe('pong from fake gateway');
+      expect(readFileSync(before.path)).toEqual(sourceBytes);
+      expect(seenRequests).toHaveLength(start + 1);
+      expect(readFileSync(markerFile, 'utf8')).toBe(extensionStarts);
+      expect(prepareMcp).toHaveBeenCalledTimes(1);
+      expect(registerWriter).toHaveBeenCalledTimes(1);
+      const request = JSON.parse(seenRequests[start]!.body);
+      expect(request.tools ?? []).toHaveLength(0);
+      expect(JSON.stringify(request.system)).toContain('You are a companion.');
+      expect(JSON.stringify(request.system)).toContain('PROJECT_STAGE_CONTEXT');
+      expect(JSON.stringify(request.system)).toContain('STAGE_PROJECT_SKILL_CONTEXT');
+      expect(JSON.stringify(request.system)).toContain('STAGE_PROJECT_SKILL_CONTEXT &amp; related');
+      expect(JSON.stringify(request.system)).not.toContain('STAGE_HIDDEN_SKILL_CONTEXT');
+      expect(JSON.stringify(request.system)).not.toContain('STAGE_DISABLED_SKILL_CONTEXT');
+      expect(JSON.stringify(request.system)).toContain('STAGE_SCHEDULE');
+      expect(JSON.stringify(request.system)).toContain('STAGE_DAY_23');
+      expect(JSON.stringify(request.system)).toContain('AUTHORIZED_STAGE_MEMORY');
+      expect(JSON.stringify(request.messages)).not.toContain('AUTHORIZED_STAGE_MEMORY');
+      expect(JSON.stringify(request.messages)).toContain('Earlier conversation for this companion');
+      expect(path.dirname(stage.forkPath)).toBe(path.dirname(stage.sourcePath));
+      expect(path.basename(stage.forkPath)).toMatch(/^cindy-companion-[0-9a-f]{32}\.jsonl$/);
+      const transcript = readFileSync(stage.forkPath, 'utf8').trimEnd().split('\n').map(line => JSON.parse(line));
+      expect(transcript[0].parentSession).toBe(before.path);
+      expect(transcript.find(entry => entry.id === stage.triggerEntryId)?.message.role).toBe('user');
+      expect(transcript.find(entry => entry.id === stage.assistantEntryId)?.message.role).toBe('assistant');
+      expect(transcript.find(entry => entry.id === stage.forkLeafId)).toMatchObject({
+        type: 'context_edit', targetId: stage.triggerEntryId, replacement: null,
+      });
+      await handle.switchCompanionNative!({
+        expectedPath: stage.sourcePath, expectedLeafId: stage.sourceLeafId,
+        targetPath: stage.forkPath, targetLeafId: stage.forkLeafId,
+      });
+      expect(handle.id).toBe(stage.sourcePath);
+      expect(await handle.observeCompanionNative!()).toEqual({
+        path: stage.forkPath, leafId: stage.forkLeafId, settled: true,
+      });
+      await expect(stage.discard()).rejects.toThrow();
+      await expect(handle.restoreCompanionNative!({
+        expectedPath: stage.forkPath, expectedLeafId: stage.forkLeafId,
+        targetPath: stage.forkPath, targetLeafId: stage.sourceLeafId,
+      })).rejects.toThrow();
+      await handle.restoreCompanionNative!({
+        expectedPath: stage.forkPath, expectedLeafId: stage.forkLeafId,
+        targetPath: stage.sourcePath, targetLeafId: stage.sourceLeafId,
+      });
+      expect(handle.id).toBe(stage.sourcePath);
+      expect(await handle.observeCompanionNative!()).toEqual(before);
+      expect(readFileSync(stage.sourcePath)).toEqual(sourceBytes);
+      await stage.discard();
+      expect(existsSync(stage.forkPath)).toBe(false);
+      expect(readFileSync(stage.sourcePath)).toEqual(sourceBytes);
+      const adopted = await handle.stageCompanionProactive!({
+        prompt: 'INTERNAL_COMPANION_TRIGGER_9471', signal: new AbortController().signal, tempRoot,
+      });
+      await handle.switchCompanionNative!({
+        expectedPath: adopted.sourcePath, expectedLeafId: adopted.sourceLeafId,
+        targetPath: adopted.forkPath, targetLeafId: adopted.forkLeafId,
+      });
+      expect(handle.id).toBe(adopted.sourcePath);
+      await handle.confirmCompanionNative!({ targetPath: adopted.forkPath, targetLeafId: adopted.forkLeafId });
+      expect(handle.id).toBe(adopted.forkPath);
+      await expect(adopted.discard()).rejects.toThrow();
+      const nextDone = (async () => {
+        for await (const event of active.events()) if (event.type === 'done') return event;
+        throw new Error('Missing follow-up terminal');
+      })();
+      const nextRequest = seenRequests.length;
+      await handle.send({ type: 'user', content: 'A real user follow-up' });
+      await nextDone;
+      const messages = JSON.stringify(JSON.parse(seenRequests[nextRequest]!.body).messages);
+      expect(messages).toContain('Earlier conversation for this companion');
+      expect(messages).not.toContain('INTERNAL_COMPANION_TRIGGER_9471');
+    } finally {
+      try { await handle?.close(); }
+      finally {
+        vi.unstubAllEnvs();
+        rmSync(workingDir, { recursive: true, force: true });
+      }
+    }
+  });
+
+  it('creates a real native first companion turn and hides its trigger from the next user turn', { timeout: 20_000 }, async () => {
+    const workingDir = mkdtempSync(path.join(tmpdir(), 'pi-companion-empty-'));
+    const tempRoot = createStageTempRoot(workingDir);
+    vi.stubEnv('HOME', workingDir);
+    vi.stubEnv('USERPROFILE', workingDir);
+    vi.stubEnv('XDG_CONFIG_HOME', workingDir);
+    const extensionDir = path.join(workingDir, '.pi', 'extensions');
+    mkdirSync(extensionDir, { recursive: true });
+    const marker = path.join(workingDir, 'extension-starts');
+    writeFileSync(path.join(extensionDir, 'fixture.ts'),
+      `import { appendFileSync } from 'node:fs'; export default (pi) => pi.on('session_start', () => appendFileSync(${JSON.stringify(marker)}, 'x'));`);
+    writeFileSync(path.join(workingDir, 'AGENTS.md'), 'EMPTY_PROJECT_CONTEXT');
+    const deps = buildDeps();
+    deps.resolvePiAgentHome = () => path.join(workingDir, 'pi-agent');
+    const prepareMcp = vi.fn(async () => null);
+    deps.preparePiExtraSpawnConfig = prepareMcp;
+    const agent = new PiAgent(deps);
+    let resumed: AgentSessionHandle | undefined;
+    try {
+      const options = {
+        sessionId: 'companion-empty-native', workingDir, model: 'pi-test-model', permissionMode: 'ask' as const,
+        botProfilePrompt: 'You are the empty-session companion.',
+        readPiCompanionLifeSlot: async () => ({
+          date: '2026-11-20', timezone: 'UTC', start: '10:00', end: '11:00', activity: 'EMPTY_DAY_ACTIVITY',
+        }),
+        botRuntimeProfile: {
+          botId: 'empty-fixture', profileVersion: 1, projectContext: true, piOwnerPrivateChat: true as const,
+          skillPolicy: { mode: 'inherit' as const, configured: [], catalog: [] },
+          mcpPolicy: { mode: 'inherit' as const, configured: [], catalog: [] },
+          toolsetPolicy: { mode: 'inherit' as const, configured: [], catalog: [] },
+        },
+      };
+      const cancelled = new AbortController();
+      cancelled.abort();
+      const start = seenRequests.length;
+      await expect(agent.stageCompanionProactiveEmpty(options, {
+        prompt: 'EMPTY_CANCELLED_TRIGGER', signal: cancelled.signal, tempRoot,
+      })).rejects.toThrow();
+      expect(seenRequests).toHaveLength(start);
+      for (const reason of ['revocation', 'cancellation'] as const) {
+        const entered = Promise.withResolvers<void>();
+        const release = Promise.withResolvers<void>();
+        const controller = new AbortController();
+        let allowed = true;
+        const denied = agent.stageCompanionProactiveEmpty(options, {
+          prompt: 'EMPTY_REVOKED_TRIGGER', signal: controller.signal, tempRoot,
+          beforeDispatch: async () => {
+            entered.resolve();
+            await release.promise;
+            if (!allowed) throw new Error('Companion permission revoked');
+          },
+        }).then(value => ({ value }), error => ({ error }));
+        const reached = await Promise.race([entered.promise.then(() => true), denied.then(() => false)]);
+        if (!reached) throw new Error('Companion stage ended before its authorization boundary');
+        if (reason === 'revocation') allowed = false;
+        else controller.abort();
+        release.resolve();
+        expect(await denied).toHaveProperty('error');
+        expect(seenRequests).toHaveLength(start);
+      }
+      const firstMessagePreflight = vi.fn(async () => {
+        const stages = readdirSync(tempRoot).filter(name => name.startsWith('cindy-companion-stage-'));
+        expect(stages).toHaveLength(1);
+        const stageDir = path.join(tempRoot, stages[0]!);
+        const owner = JSON.parse(readFileSync(path.join(stageDir, '.cindy-companion-owner.json'), 'utf8'));
+        expect(owner).toMatchObject({ state: 'active', hostPid: process.pid, producerPid: expect.any(Number) });
+        expect(existsSync(path.join(stageDir, 'run-tmp'))).toBe(true);
+        const nativeSessions = path.join(tempRoot, stages[0]!, 'sessions');
+        const files = existsSync(nativeSessions) ? readdirSync(nativeSessions) : [];
+        expect(files.filter(name => name.endsWith('.jsonl'))).toEqual([]);
+      });
+      const stage = await agent.stageCompanionProactiveEmpty(options, {
+        prompt: 'EMPTY_INTERNAL_TRIGGER', signal: new AbortController().signal, tempRoot,
+        hostTurnContext: { requestId: 'empty-fixture', text: 'EMPTY_AUTHORIZED_MEMORY' },
+        beforeDispatch: firstMessagePreflight,
+      });
+      expect(readdirSync(tempRoot)).toEqual([]);
+      expect(firstMessagePreflight).toHaveBeenCalledOnce();
+      expect(stage.sourcePath).toBeNull();
+      expect(stage.sourceLeafId).toBeNull();
+      expect(stage.producerPid).toBeGreaterThan(0);
+      expect(path.basename(stage.forkPath)).toMatch(/^cindy-companion-[0-9a-f]{32}\.jsonl$/);
+      expect(stage.text).toBe('pong from fake gateway');
+      expect(existsSync(marker)).toBe(false);
+      expect(prepareMcp).not.toHaveBeenCalled();
+      const request = JSON.parse(seenRequests[start]!.body);
+      expect(request.tools ?? []).toHaveLength(0);
+      expect(JSON.stringify(request.system)).toContain('You are the empty-session companion.');
+      expect(JSON.stringify(request.system)).toContain('EMPTY_PROJECT_CONTEXT');
+      expect(JSON.stringify(request.system)).toContain('EMPTY_DAY_ACTIVITY');
+      expect(JSON.stringify(request.system)).toContain('EMPTY_AUTHORIZED_MEMORY');
+      const rows = readFileSync(stage.forkPath, 'utf8').trimEnd().split('\n').map(line => JSON.parse(line));
+      expect(rows[0]).toMatchObject({ type: 'session', version: 3 });
+      expect(rows[0]).not.toHaveProperty('parentSession');
+      expect(rows.filter(entry => entry.type === 'message' && entry.message.role === 'user')).toHaveLength(1);
+      expect(rows.find(entry => entry.id === stage.triggerEntryId)?.message.role).toBe('user');
+      expect(rows.find(entry => entry.id === stage.assistantEntryId)?.message.role).toBe('assistant');
+      expect(rows.find(entry => entry.id === stage.forkLeafId)).toMatchObject({
+        type: 'context_edit', targetId: stage.triggerEntryId, replacement: null,
+      });
+      resumed = await agent.startSession({ ...options, resumeSessionId: stage.forkPath });
+      const active = resumed;
+      const done = (async () => {
+        for await (const event of active.events()) if (event.type === 'done') return;
+        throw new Error('Missing next terminal');
+      })();
+      const next = seenRequests.length;
+      await resumed.send({ type: 'user', content: 'Real first user message' });
+      await done;
+      const messages = JSON.stringify(JSON.parse(seenRequests[next]!.body).messages);
+      expect(messages).toContain('Real first user message');
+      expect(messages).not.toContain('EMPTY_INTERNAL_TRIGGER');
+      await expect(stage.discard()).rejects.toThrow();
+      expect(existsSync(stage.forkPath)).toBe(true);
+    } finally {
+      try { await resumed?.close(); }
+      finally {
+        vi.unstubAllEnvs();
+        rmSync(workingDir, { recursive: true, force: true });
+      }
+    }
+  });
+
+  it('stages from an offline snapshot without executing source project extensions or changing the original', { timeout: 20_000 }, async () => {
+    const workingDir = mkdtempSync(path.join(tmpdir(), 'pi-companion-offline-'));
+    const tempRoot = createStageTempRoot(workingDir);
+    vi.stubEnv('HOME', workingDir);
+    vi.stubEnv('USERPROFILE', workingDir);
+    vi.stubEnv('XDG_CONFIG_HOME', workingDir);
+    const marker = path.join(workingDir, 'extension-starts');
+    const extensions = path.join(workingDir, '.pi', 'extensions');
+    mkdirSync(extensions, { recursive: true });
+    writeFileSync(path.join(extensions, 'fixture.ts'),
+      `import { appendFileSync } from 'node:fs'; export default (pi) => pi.on('session_start', () => appendFileSync(${JSON.stringify(marker)}, 'x'));`);
+    writeFileSync(path.join(workingDir, 'AGENTS.md'), 'OFFLINE_PROJECT_CONTEXT');
+    const deps = buildDeps();
+    const prepareMcp = vi.fn(async () => null);
+    deps.preparePiExtraSpawnConfig = prepareMcp;
+    const agent = new PiAgent(deps);
+    let source: AgentSessionHandle | undefined;
+    let offline: AgentSessionHandle | undefined;
+    try {
+      const options = { sessionId: 'companion-offline', workingDir, model: 'pi-test-model', permissionMode: 'ask' as const };
+      source = await agent.startSession(options);
+      const active = source;
+      const done = (async () => {
+        for await (const event of active.events()) if (event.type === 'done') return;
+        throw new Error('Missing source terminal');
+      })();
+      await source.send({ type: 'user', content: 'Offline source history' });
+      await done;
+      const original = await source.observeCompanionNative!();
+      await source.close();
+      source = undefined;
+      const sourceBytes = readFileSync(original.path);
+      const snapshotDir = path.join(tempRoot, 'pi-companion-snapshot-fixture');
+      mkdirSync(snapshotDir, { mode: 0o700 });
+      const snapshot = path.join(snapshotDir, 'source.jsonl');
+      const linkedSnapshot = path.join(snapshotDir, 'linked-source.jsonl');
+      linkSync(original.path, linkedSnapshot);
+      const linkedOptions: PiCompanionOfflineStartOptions = {
+        ...options, resumeSessionId: linkedSnapshot, onPiCompanionWriterSpawned: () => {},
+        [PI_COMPANION_OFFLINE_SOURCE]: { sourcePath: original.path, tempRoot },
+      };
+      await expect(agent.startSession(linkedOptions)).rejects.toThrow();
+      copyFileSync(original.path, snapshot);
+      const starts = readFileSync(marker, 'utf8');
+      const offlineOptions: PiCompanionOfflineStartOptions = {
+        ...options, resumeSessionId: snapshot, onPiCompanionWriterSpawned: () => {},
+        [PI_COMPANION_OFFLINE_SOURCE]: { sourcePath: original.path, tempRoot },
+      };
+      offline = await agent.startSession(offlineOptions);
+      const sourceDirs = readdirSync(tempRoot).filter(name => name.startsWith('cindy-companion-stage-'));
+      expect(sourceDirs).toHaveLength(1);
+      expect(existsSync(path.join(tempRoot, sourceDirs[0]!, 'run-tmp'))).toBe(true);
+      expect(prepareMcp).toHaveBeenCalledTimes(1);
+      expect(readFileSync(marker, 'utf8')).toBe(starts);
+      expect(readFileSync(original.path)).toEqual(sourceBytes);
+      expect(await offline.observeCompanionNative!()).toEqual({ ...original, path: snapshot });
+      const requestIndex = seenRequests.length;
+      const stage = await offline.stageCompanionProactive!({
+        prompt: 'OFFLINE_INTERNAL_TRIGGER', signal: new AbortController().signal, tempRoot,
+      });
+      expect(stage.sourcePath).toBe(original.path);
+      expect(stage.sourceLeafId).toBe(original.leafId);
+      expect(path.dirname(stage.forkPath)).toBe(path.dirname(original.path));
+      expect(readFileSync(original.path)).toEqual(sourceBytes);
+      expect(readFileSync(marker, 'utf8')).toBe(starts);
+      expect(prepareMcp).toHaveBeenCalledTimes(1);
+      const request = JSON.parse(seenRequests[requestIndex]!.body);
+      expect(request.tools ?? []).toHaveLength(0);
+      expect(JSON.stringify(request.system)).toContain('OFFLINE_PROJECT_CONTEXT');
+      expect(JSON.stringify(request.messages)).toContain('Offline source history');
+      const header = JSON.parse(readFileSync(stage.forkPath, 'utf8').split('\n')[0]!);
+      expect(header.parentSession).toBe(original.path);
+      await offline.switchCompanionNative!({
+        expectedPath: snapshot, expectedLeafId: original.leafId,
+        targetPath: stage.forkPath, targetLeafId: stage.forkLeafId,
+      });
+      await offline.restoreCompanionNative!({
+        expectedPath: stage.forkPath, expectedLeafId: stage.forkLeafId,
+        targetPath: snapshot, targetLeafId: original.leafId,
+      });
+      await stage.discard();
+      expect(readFileSync(original.path)).toEqual(sourceBytes);
+      expect(existsSync(stage.forkPath)).toBe(false);
+      await offline.close();
+      offline = undefined;
+      expect(readdirSync(tempRoot).filter(name => name.startsWith('cindy-companion-stage-'))).toEqual([]);
+      expect(readFileSync(snapshot)).toEqual(sourceBytes);
+    } finally {
+      try {
+        await offline?.close();
+        await source?.close();
+      } finally {
+        vi.unstubAllEnvs();
+        rmSync(workingDir, { recursive: true, force: true });
+      }
+    }
+  });
+
+  it('does not send or alter source history for an already cancelled companion stage', { timeout: 20_000 }, async () => {
+    const workingDir = mkdtempSync(path.join(tmpdir(), 'pi-companion-cancel-'));
+    const tempRoot = createStageTempRoot(workingDir);
+    vi.stubEnv('HOME', workingDir);
+    vi.stubEnv('USERPROFILE', workingDir);
+    vi.stubEnv('XDG_CONFIG_HOME', workingDir);
+    let handle: AgentSessionHandle | undefined;
+    try {
+      handle = await new PiAgent(buildDeps()).startSession({
+        sessionId: 'companion-native-cancel', workingDir, model: 'pi-test-model', permissionMode: 'ask',
+      });
+      const active = handle;
+      const done = (async () => {
+        for await (const event of active.events()) if (event.type === 'done') return;
+        throw new Error('Missing source terminal');
+      })();
+      await handle.send({ type: 'user', content: 'Keep this source' });
+      await done;
+      const before = await handle.observeCompanionNative!();
+      const bytes = readFileSync(before.path);
+      const requestCount = seenRequests.length;
+      const controller = new AbortController();
+      controller.abort();
+      await expect(handle.stageCompanionProactive!({ prompt: 'do not send', signal: controller.signal, tempRoot })).rejects.toThrow();
+      expect(seenRequests).toHaveLength(requestCount);
+      expect(readFileSync(before.path)).toEqual(bytes);
+      expect(await handle.observeCompanionNative!()).toEqual(before);
+    } finally {
+      try { await handle?.close(); }
+      finally {
+        vi.unstubAllEnvs();
+        rmSync(workingDir, { recursive: true, force: true });
+      }
+    }
+  });
+
+  // Stop or a new user turn after provider dispatch must not publish the old
+  // isolated branch or overwrite the owner's transcript.
+  it.each(['cancel', 'interjection'] as const)('discards an in-flight companion generation after %s', { timeout: 20_000 }, async mode => {
+    const workingDir = mkdtempSync(path.join(tmpdir(), 'pi-companion-inflight-'));
+    const tempRoot = createStageTempRoot(workingDir);
+    vi.stubEnv('HOME', workingDir);
+    vi.stubEnv('USERPROFILE', workingDir);
+    vi.stubEnv('XDG_CONFIG_HOME', workingDir);
+    let handle: AgentSessionHandle | undefined;
+    const released = Promise.withResolvers<void>();
+    const entered = Promise.withResolvers<void>();
+    try {
+      handle = await new PiAgent(buildDeps()).startSession({
+        sessionId: 'companion-native-inflight', workingDir, model: 'pi-test-model', permissionMode: 'ask',
+      });
+      const active = handle;
+      const done = (async () => {
+        for await (const event of active.events()) if (event.type === 'done') return;
+        throw new Error('Missing source terminal');
+      })();
+      await handle.send({ type: 'user', content: 'Source remains authoritative' });
+      await done;
+      const before = await handle.observeCompanionNative!();
+      const bytes = readFileSync(before.path);
+      const names = readdirSync(path.dirname(before.path)).sort();
+      stageResponseGate = { marker: 'CANCEL_AFTER_DISPATCH_7149', entered: entered.resolve, released: released.promise };
+      const controller = new AbortController();
+      const result = handle.stageCompanionProactive!({
+        prompt: 'CANCEL_AFTER_DISPATCH_7149', signal: controller.signal, tempRoot,
+      }).then(value => ({ value }), error => ({ error }));
+      const dispatched = await Promise.race([
+        entered.promise.then(() => true),
+        result.then(() => false),
+      ]);
+      if (!dispatched) throw new Error('Companion stage ended before provider dispatch');
+      if (mode === 'cancel') {
+        controller.abort();
+      } else {
+        const next = (async () => {
+          for await (const event of active.events()) if (event.type === 'done') return;
+          throw new Error('Missing interjection terminal');
+        })();
+        await active.send({ type: 'user', content: 'NEW_USER_INTERJECTION' });
+        await next;
+      }
+      released.resolve();
+      expect(await result).toHaveProperty('error');
+      const afterBytes = readFileSync(before.path);
+      if (mode === 'cancel') {
+        expect(afterBytes).toEqual(bytes);
+        expect(await handle.observeCompanionNative!()).toEqual(before);
+      } else {
+        expect(afterBytes.toString()).toContain('NEW_USER_INTERJECTION');
+        expect((await handle.observeCompanionNative!()).leafId).not.toBe(before.leafId);
+      }
+      expect(readdirSync(path.dirname(before.path)).sort()).toEqual(names);
+    } finally {
+      stageResponseGate = undefined;
+      released.resolve();
+      try { await handle?.close(); }
+      finally {
+        vi.unstubAllEnvs();
+        rmSync(workingDir, { recursive: true, force: true });
+      }
+    }
+  });
 
   // Native Pi integration: the private payload must reach the provider system
   // field, stay out of user history, and clear on the next input. A handle mock

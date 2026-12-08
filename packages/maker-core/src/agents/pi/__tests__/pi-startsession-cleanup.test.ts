@@ -70,11 +70,13 @@ vi.mock('../transport.js', () => ({
     args: string[];
     env: Record<string, string | undefined>;
     onProcessSpawned?: (pid: number) => void | (() => void);
+    onWriterSpawned?: (pid: number) => void;
   }) => {
     // spawn 参数/隔离 configHome 断言移到 transport 工厂(spawn 行为在 stdio transport)。
     knobs.spawnedEnvs.push({ ...(opts.env ?? {}) });
     knobs.spawnedArgs.push([...(opts.args ?? [])]);
     if (knobs.ctorThrows) throw new Error('spawn failed (mock)');
+    opts.onWriterSpawned?.(1234);
     opts.onProcessSpawned?.(1234);
     if (knobs.transportThrowsAfterSpawn) throw new Error('transport failed after spawn (mock)');
     return {
@@ -603,6 +605,53 @@ describe('PiAgent.startSession failure cleanup (mocked pi process)', () => {
     knobs.rpcCtorThrows = false;
     const handle = await agent.startSession(opts());
     await handle.close();
+  });
+
+  it('waits for companion writer registration before issuing any native RPC', async () => {
+    const registered = Promise.withResolvers<void>();
+    const release = Promise.withResolvers<void>();
+    const agent = new PiAgent(buildDeps());
+    const startup = agent.startSession({
+      ...opts(), onPiCompanionWriterSpawned: async (pid) => {
+        expect(pid).toBe(1234);
+        registered.resolve();
+        await release.promise;
+      },
+    });
+    await registered.promise;
+    expect(knobs.requests).toEqual([]);
+    release.resolve();
+    const handle = await startup;
+    expect(knobs.requests).toContain('get_state');
+    await handle.close();
+  });
+
+  it('stops the spawned writer when companion registration fails', async () => {
+    const agent = new PiAgent(buildDeps());
+    const failure = await agent.startSession({
+      ...opts(), onPiCompanionWriterSpawned: () => { throw new Error('writer claim unavailable'); },
+    }).catch((error: unknown) => error);
+    expect(failure).toBeInstanceOf(AgentStartupStoppedError);
+    expect((failure as Error).message).toContain('writer claim unavailable');
+    expect(knobs.transportCloseCount).toBe(1);
+    expect(knobs.requests).toEqual([]);
+  });
+
+  it('quarantines a writer when registration and confirmed termination both fail', async () => {
+    knobs.transportCloseRejects = true;
+    const agent = new PiAgent(buildDeps());
+    const failure = await agent.startSession({
+      ...opts(), onPiCompanionWriterSpawned: async () => { throw new Error('writer claim unavailable'); },
+    }).catch((error: unknown) => error);
+    expect(failure).toBeInstanceOf(AgentStartupCleanupPendingError);
+    if (!(failure instanceof AgentStartupCleanupPendingError) || !failure.retryCleanup) {
+      throw new Error('Missing retriable writer cleanup');
+    }
+    expect(knobs.requests).toEqual([]);
+    knobs.transportCloseRejects = false;
+    await failure.retryCleanup();
+    await failure.whenStopped;
+    expect(knobs.transportCloseCount).toBe(2);
   });
 
   it('retains protection when remote transport creation loses the startup reply', async () => {

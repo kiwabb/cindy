@@ -1,4 +1,4 @@
-import { HOST_TURN_CONTEXT } from './agents/shared/host-turn-context.js';
+import { HOST_TURN_CONTEXT, type HostTurnContext } from './agents/shared/host-turn-context.js';
 import { parseOutputLimitDetails, type OutputLimitDetails } from '@cindy/maker-shared';
 /**
  * Session — 单次 agent 会话的上层包装。
@@ -69,6 +69,8 @@ import type { PiRuntimeCapabilityManifest } from './types/pi-runtime-capabilitie
 import type {
   AgentMcpServerToolsReport,
   AgentSessionHandle,
+  CompanionProactiveNativeState,
+  CompanionProactiveStage,
   PiModelSwitchPreview,
   AgentSessionTeardownOptions,
   BackgroundTaskSnapshot,
@@ -1992,6 +1994,76 @@ export class Session {
     return result;
   }
 
+  /** A host-owned Pi branch; generation does not publish or replace this session. */
+  async stageCompanionProactive(input: {
+    prompt: string; signal: AbortSignal; tempRoot: string; hostTurnContext?: HostTurnContext; beforeDispatch?: () => Promise<void>;
+  }): Promise<CompanionProactiveStage> {
+    this.ensureActive();
+    const handle = this.handle;
+    if (!handle.stageCompanionProactive) throw new Error('COMPANION_NATIVE_UNAVAILABLE');
+    const staged = await handle.stageCompanionProactive(input);
+    this.ensureActive();
+    if (this.handle !== handle) throw new Error('COMPANION_NATIVE_SESSION_CHANGED');
+    return staged;
+  }
+
+  /** Includes native switch uncertainty; callers must fail closed until settled. */
+  async observeCompanionNative(): Promise<CompanionProactiveNativeState> {
+    this.ensureActive();
+    const handle = this.handle;
+    if (!handle.observeCompanionNative) throw new Error('COMPANION_NATIVE_UNAVAILABLE');
+    const state = await handle.observeCompanionNative();
+    this.ensureActive();
+    if (this.handle !== handle) throw new Error('COMPANION_NATIVE_SESSION_CHANGED');
+    return state;
+  }
+
+  /** Caller must hold a turn lease and the host's admission/publication fence. */
+  async switchCompanionNative(input: {
+    expectedPath: string; expectedLeafId: string | null; targetPath: string; targetLeafId: string;
+  }): Promise<void> {
+    this.ensureActive();
+    const handle = this.handle;
+    if (!handle.switchCompanionNative) throw new Error('COMPANION_NATIVE_UNAVAILABLE');
+    if (this.hostTurnLeases.size !== 1 || this.sendReservation !== null || this.eventStreamHoldFence ||
+        this.permissionModeChangesInFlight > 0 || this.isHandleTurnRunning() || this.hasUnsettledTurn()) {
+      throw this.createSessionRunningError();
+    }
+    await handle.switchCompanionNative(input);
+    this.ensureActive();
+    if (this.handle !== handle) throw new Error('COMPANION_NATIVE_SESSION_CHANGED');
+  }
+
+  /** Undo an uncommitted Pi adoption while the host retains its turn lease. */
+  async restoreCompanionNative(input: {
+    expectedPath: string; expectedLeafId: string; targetPath: string; targetLeafId: string | null;
+  }): Promise<void> {
+    this.ensureActive();
+    const handle = this.handle;
+    if (!handle.restoreCompanionNative) throw new Error('COMPANION_NATIVE_UNAVAILABLE');
+    if (this.hostTurnLeases.size !== 1 || this.sendReservation !== null || this.eventStreamHoldFence ||
+        this.permissionModeChangesInFlight > 0 || this.isHandleTurnRunning() || this.hasUnsettledTurn()) {
+      throw this.createSessionRunningError();
+    }
+    await handle.restoreCompanionNative(input);
+    this.ensureActive();
+    if (this.handle !== handle) throw new Error('COMPANION_NATIVE_SESSION_CHANGED');
+  }
+
+  /** Expose the committed Pi identity only after the host's durable transaction. */
+  async confirmCompanionNative(input: { targetPath: string; targetLeafId: string }): Promise<void> {
+    this.ensureActive();
+    const handle = this.handle;
+    if (!handle.confirmCompanionNative) throw new Error('COMPANION_NATIVE_UNAVAILABLE');
+    if (this.hostTurnLeases.size !== 1 || this.sendReservation !== null || this.eventStreamHoldFence ||
+        this.permissionModeChangesInFlight > 0 || this.isHandleTurnRunning() || this.hasUnsettledTurn()) {
+      throw this.createSessionRunningError();
+    }
+    await handle.confirmCompanionNative(input);
+    this.ensureActive();
+    if (this.handle !== handle) throw new Error('COMPANION_NATIVE_SESSION_CHANGED');
+  }
+
   async readMcpServerTools(serverName: string): Promise<AgentMcpServerToolsReport | null> {
     this.ensureActive();
     return await this.handle.readMcpServerTools?.(serverName) ?? null;
@@ -2156,6 +2228,13 @@ export class Session {
       resolveGate();
       this.finishRetirementIfSettled();
     };
+  }
+
+  /** Reserve an idle live session synchronously for a host-owned Pi adoption. */
+  tryAcquireCompanionTurnLease(): (() => void) | null {
+    if (this.status !== 'active' || this.closePromise || this.terminationStarted ||
+        this.isTurnRunning() || this.hasUnsettledTurn()) return null;
+    return this.acquireTurnLease();
   }
 
   // ── 运行时切换 ─────────────────────────────────────────────────────────────
