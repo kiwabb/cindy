@@ -30,7 +30,7 @@ import { createCompanionLifeScheduleReader } from '../maker-ipc/companionLifeSch
 import {
   AUTONOMOUS_ATTEMPT_MS, AUTONOMOUS_IDLE_MS, autonomousTickStart,
 } from './companionAutonomousPolicy.js';
-import { takeAutonomousDue } from './companionAutonomousSchedule.js';
+import { readAutonomousSchedule, takeAutonomousDue } from './companionAutonomousSchedule.js';
 import { listAutonomousSettings, readAutonomousSettings, writeAutonomousSettings } from './companionAutonomousSettings.js';
 import { createCompanionOutreachDiagnostics, type CompanionOutreachDiagnosticReason } from './companionOutreachDiagnostics.js';
 import { withBotProfileLocks } from '../maker-ipc/botProfileLock.js';
@@ -66,6 +66,13 @@ const generating = new Map<string, {
   controller?: AbortController;
   done: Promise<void>;
 }>();
+
+type AutonomousDecision = { at: number; reason: CompanionOutreachDiagnosticReason | 'waiting' };
+let autonomousMonitor: {
+  root: string;
+  current: () => boolean;
+  decisions: Map<string, AutonomousDecision>;
+} | undefined;
 
 function supportsFollowUpRoute(route: UtilityTextDispatchRoute) {
   return buildTextOneshotPinOptions(
@@ -888,7 +895,24 @@ export async function companionAutonomousSettings(
     };
     if (!isDataOwnerBroadcastScopeCurrent(scope)) throw new Error('Companion is unavailable');
     const canEdit = hasLocalAutonomousHome(botId);
-    if (!update) return { ...current, homeChanged: !canEdit, canEdit };
+    const monitor = async () => {
+      let nextAt: number | null = null;
+      let readError = false;
+      try {
+        nextAt = await readAutonomousSchedule(root, botId);
+      } catch {
+        readError = true;
+      }
+      if (!isDataOwnerBroadcastScopeCurrent(scope)) throw new Error('Companion is unavailable');
+      const service = autonomousMonitor;
+      if (service && !service.current()) {
+        service.decisions.clear();
+        if (autonomousMonitor === service) autonomousMonitor = undefined;
+      }
+      const active = !!service && service.root === root && service.current();
+      return { active, nextAt, readError, lastDecision: active ? service.decisions.get(botId) ?? null : null };
+    };
+    if (!update) return { ...current, homeChanged: !canEdit, canEdit, monitor: await monitor() };
     if (!canEdit) throw new Error('Autonomous messages require a local companion home');
     const settings = {
       greeting: update.greeting ?? current.greeting,
@@ -899,7 +923,7 @@ export async function companionAutonomousSettings(
     await writeAutonomousSettings(root, botId, settings);
     const inFlight = generating.get(JSON.stringify([root, botId]));
     if (inFlight?.kind && (settings.paused || !settings[inFlight.kind])) inFlight.controller?.abort();
-    return { ...settings, homeChanged: false, canEdit };
+    return { ...settings, homeChanged: false, canEdit, monitor: await monitor() };
   };
   return withBotProfileLocks([botId], () => {
     if (!update) return change();
@@ -917,6 +941,16 @@ export function startCompanionAutonomous(takeDue = takeAutonomousDue) {
   });
   let running = false;
   const current = () => !controller.signal.aborted && isDataOwnerBroadcastScopeCurrent(scope);
+  const monitor = { root, current, decisions: new Map<string, AutonomousDecision>() };
+  autonomousMonitor = monitor;
+  const record = (botId: string, reason: CompanionOutreachDiagnosticReason | 'waiting') => {
+    if (reason !== 'waiting') diagnostics.record(botId, reason);
+    if (!current() || autonomousMonitor !== monitor) return;
+    if (reason === 'waiting' && monitor.decisions.has(botId)) return;
+    monitor.decisions.delete(botId);
+    if (monitor.decisions.size >= 1024) monitor.decisions.delete(monitor.decisions.keys().next().value!);
+    monitor.decisions.set(botId, { at: Date.now(), reason });
+  };
   let lastTick: number | undefined;
   const tick = async () => {
     const startsAt = autonomousTickStart(Date.now());
@@ -930,10 +964,10 @@ export function startCompanionAutonomous(takeDue = takeAutonomousDue) {
         try {
           await runTick(botId, startsAt, reason => {
             failureReported = true;
-            diagnostics.record(botId, reason);
+            record(botId, reason);
           });
         } catch {
-          if (!failureReported) diagnostics.record(botId, 'unknown-failure');
+          if (!failureReported) record(botId, 'unknown-failure');
           log.warn('An autonomous companion tick could not be processed');
         }
       }
@@ -946,19 +980,19 @@ export function startCompanionAutonomous(takeDue = takeAutonomousDue) {
     let reportedFailure = false;
     const initial = await readAutonomousSettings(root, botId);
     if (!initial || (!initial.greeting && !initial.sharing && !initial.contextual)) {
-      diagnostics.record(botId, 'no-enabled-mode');
+      record(botId, 'no-enabled-mode');
       return;
     }
     if (initial.paused) {
-      diagnostics.record(botId, 'paused');
+      record(botId, 'paused');
       return;
     }
     if (!hasLocalAutonomousHome(botId)) {
-      diagnostics.record(botId, 'not-home');
+      record(botId, 'not-home');
       return;
     }
     if (new Date(startsAt + 8 * HOUR).getUTCHours() < 8) {
-      diagnostics.record(botId, 'quiet-hours');
+      record(botId, 'quiet-hours');
       return;
     }
     let homeChanged = false;
@@ -977,12 +1011,12 @@ export function startCompanionAutonomous(takeDue = takeAutonomousDue) {
       // Match the canonical chat runtime, which uses the accepted profile snapshot.
       const activeProfile = await readTarget(botId);
       if (!activeProfile || activeProfile.profileVersion !== activeProfile.version) {
-        diagnostics.record(botId, 'profile-unavailable');
+        record(botId, 'profile-unavailable');
         return;
       }
       const identity = activeProfile.activeIdentity?.trim();
       if (!identity) {
-        diagnostics.record(botId, 'profile-unavailable');
+        record(botId, 'profile-unavailable');
         return;
       }
       const lastAction = getSessionLastUserActionAt(activeProfile.id);
@@ -993,15 +1027,19 @@ export function startCompanionAutonomous(takeDue = takeAutonomousDue) {
         .orderBy(desc(messages.createdAt)).limit(1);
       const latestUserAt = Math.max(activeProfile.userSendAt ?? 0, activity?.latestUserCreatedAt ?? 0, latestChat?.createdAt ?? 0, lastAction ?? 0);
       if (latestUserAt && Date.now() - latestUserAt < AUTONOMOUS_IDLE_MS) {
-        diagnostics.record(botId, 'busy');
+        record(botId, 'busy');
         return;
       }
-      if (!await eligible() || !await takeDue(root, botId, Date.now())) return;
+      if (!await eligible()) return;
+      if (!await takeDue(root, botId, Date.now())) {
+        record(botId, 'waiting');
+        return;
+      }
       const contextual = initial.contextual;
       let share = !contextual && initial.sharing ? await planReader(identity) : undefined;
       if (share?.timezone !== 'Asia/Shanghai') share = undefined;
       if (!contextual && !share && !initial.greeting) {
-        diagnostics.record(botId, 'no-sharing-plan');
+        record(botId, 'no-sharing-plan');
         return;
       }
       const kind = contextual ? 'contextual' : share ? 'sharing' : 'greeting';
@@ -1040,8 +1078,8 @@ export function startCompanionAutonomous(takeDue = takeAutonomousDue) {
           });
         }
       }
-      if (!('skipped' in result && result.skipped)) diagnostics.record(botId, 'delivered');
-      else if (!reportedFailure) diagnostics.record(botId, result.diagnostic);
+      if (!('skipped' in result && result.skipped)) record(botId, 'delivered');
+      else if (!reportedFailure) record(botId, result.diagnostic);
     } finally {
       unsubscribe();
     }
@@ -1053,6 +1091,8 @@ export function startCompanionAutonomous(takeDue = takeAutonomousDue) {
     stop() {
       clearInterval(timer);
       controller.abort();
+      if (autonomousMonitor === monitor) autonomousMonitor = undefined;
+      monitor.decisions.clear();
       diagnostics.stop();
     },
   };

@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import { ChevronRight, Plus } from 'lucide-react';
 import { useTranslation } from 'react-i18next';
 import { useNavigate } from 'react-router-dom';
@@ -11,6 +11,7 @@ import { FormField } from '@/components/ui/form-field';
 import { Spinner } from '@/components/ui/spinner';
 import { Switch } from '@/components/ui/switch';
 import { toast } from '@/components/ui/toast';
+import { useAuth } from '@/contexts/AuthContext';
 import { useSchedules } from '../scheduler/hooks/useSchedules';
 import { cronToHuman } from '../../../shared/scheduleCronLabel';
 import { formatLastRun, formatNextRun } from '../scheduler/lib/formatters';
@@ -18,36 +19,128 @@ import { useBotTranslation } from './botPronounContext';
 
 type AutonomousApi = Window['electronAPI']['maker']['schedule']['companionAutonomous'];
 
+type Monitor = { active: boolean; nextAt: number | null; lastDecision: { at: number; reason: string } | null; readError?: boolean };
+type AutonomousResult = Awaited<ReturnType<AutonomousApi>> & { monitor?: Monitor };
+const reasonKeys: Record<string, string> = {
+  waiting: 'waiting', delivered: 'delivered', paused: 'paused', disabled: 'disabled',
+  'no-enabled-mode': 'disabled', 'not-home': 'notHome', 'quiet-hours': 'quietHours',
+  'already-running': 'busy', busy: 'busy', 'pi-writer-busy': 'busy',
+  'stale-scope': 'stateChanged', 'state-changed': 'stateChanged', cancelled: 'stateChanged',
+  'profile-unavailable': 'profile', 'route-unavailable': 'route', 'temporary-route': 'route',
+  'no-local-chat': 'route', 'no-model-route': 'model', 'not-selected': 'notSelected',
+  'context-unavailable': 'context', 'context-no-candidate': 'context', 'no-fresh-event': 'context',
+  'context-source-attempted': 'context', 'pi-source-unavailable': 'context',
+  'pi-transcript-unverified': 'context', 'pi-recovery-pending': 'context',
+  'no-sharing-plan': 'plan', duplicate: 'duplicate', quota: 'quota',
+  expired: 'expired', 'generation-failed': 'generation', 'empty-response': 'generation',
+  'publication-failed': 'publication', 'unknown-failure': 'unknown',
+  'daily-limit': 'limit', 'minimum-spacing': 'spacing',
+};
+
 function CompanionAutonomousSettings({ botId }: { botId: string }) {
-  const { t } = useTranslation();
-  const [settings, setSettings] = useState<Awaited<ReturnType<AutonomousApi>> | null>(null);
+  const { t, i18n } = useTranslation();
+  const [settings, setSettings] = useState<AutonomousResult | null>(null);
+  const [monitor, setMonitor] = useState<Monitor | null>(null);
+  const [monitorState, setMonitorState] = useState<'loading' | 'ready' | 'error'>('loading');
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState(false);
+  const saving = useRef(false);
+  const revision = useRef(0);
+  const mounted = useRef(false);
   const api = window.electronAPI.maker.schedule.companionAutonomous;
   useEffect(() => {
-    if (!api) return;
-    let active = true;
-    void api({ botId }).then(result => { if (active) setSettings(result); })
-      .catch(() => { if (active) setError(true); });
-    return () => { active = false; };
+    mounted.current = true;
+    let disposed = false;
+    let inFlight = false;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const refresh = async () => {
+      if (disposed || document.visibilityState === 'hidden' || inFlight) return;
+      if (saving.current) {
+        timer = setTimeout(refresh, 30_000);
+        return;
+      }
+      if (!api) { setMonitorState('error'); return; }
+      inFlight = true;
+      const current = revision.current;
+      try {
+        const result: AutonomousResult = await api({ botId });
+        if (!disposed && current === revision.current && document.visibilityState !== 'hidden') {
+          setSettings(result);
+          setMonitor(result.monitor ?? null);
+          setMonitorState(result.monitor ? 'ready' : 'error');
+          setError(false);
+        }
+      } catch {
+        if (!disposed && current === revision.current && document.visibilityState !== 'hidden') {
+          setMonitor(null);
+          setMonitorState('error');
+        }
+      } finally {
+        inFlight = false;
+        if (!disposed && document.visibilityState !== 'hidden') {
+          clearTimeout(timer);
+          timer = setTimeout(refresh, 30_000);
+        }
+      }
+    };
+    const visibility = () => {
+      clearTimeout(timer);
+      if (document.visibilityState === 'hidden') revision.current++;
+      else void refresh();
+    };
+    document.addEventListener('visibilitychange', visibility);
+    void refresh();
+    return () => {
+      disposed = true;
+      mounted.current = false;
+      clearTimeout(timer);
+      document.removeEventListener('visibilitychange', visibility);
+    };
   }, [api, botId]);
   const save = async (update: NonNullable<Parameters<AutonomousApi>[0]['update']>) => {
+    if (!api || saving.current) return;
+    saving.current = true;
+    revision.current++;
     setBusy(true);
     setError(false);
     try {
-      setSettings(await api({ botId, update }));
+      const result: AutonomousResult = await api({ botId, update });
+      if (mounted.current) {
+        setSettings(result);
+        setMonitor(result.monitor ?? null);
+        setMonitorState(result.monitor ? 'ready' : 'error');
+      }
     } catch {
-      setError(true);
+      if (mounted.current) setError(true);
     } finally {
-      setBusy(false);
+      saving.current = false;
+      if (mounted.current) setBusy(false);
     }
   };
-  if (!api) return null;
   const editable = !!settings?.canEdit && !busy;
   const prefix = 'bots.automations.autonomous';
   return <section className="space-y-3 rounded-xl border border-[var(--border-default)] p-4">
     <h3 className="text-14 font-medium">{t(prefix + '.title')}</h3>
     <p className="text-13 text-[var(--text-secondary)]">{t(prefix + '.description')}</p>
+    <div className="space-y-1 border-t border-[var(--border-default)] pt-3 text-13" aria-live="polite">
+      <h4 className="font-medium">{t(prefix + '.monitor.title')}</h4>
+      {monitorState === 'loading' && <p>{t(prefix + '.monitor.loading')}</p>}
+      {monitorState === 'error' && <p>{t(prefix + '.monitor.error')}</p>}
+      {monitorState === 'ready' && monitor && <>
+        <p>{t(prefix + (monitor.active ? '.monitor.running' : '.monitor.stopped'))}</p>
+        <p>{t(prefix + '.monitor.next')}: {monitor.readError
+          ? t(prefix + '.monitor.readError')
+          : settings?.paused ? t(prefix + '.monitor.paused')
+            : !monitor.active ? t(prefix + '.monitor.stopped')
+              : monitor.nextAt == null ? t(prefix + '.monitor.none')
+                : new Date(monitor.nextAt).toLocaleString(i18n.language.replace(/-x-lzh$/, ''))}</p>
+        <p>{t(prefix + '.monitor.last')}: {monitor.lastDecision
+          ? <>{new Date(monitor.lastDecision.at).toLocaleString(i18n.language.replace(/-x-lzh$/, ''))} · {monitor.lastDecision.reason === 'paused'
+            ? t(prefix + '.monitor.paused')
+            : t(prefix + '.monitor.reason.' + (Object.prototype.hasOwnProperty.call(reasonKeys, monitor.lastDecision.reason) ? reasonKeys[monitor.lastDecision.reason] : 'unknown'))}</>
+          : t(prefix + '.monitor.none')}</p>
+      </>}
+    </div>
     {error && <p role="alert" className="text-13 text-[var(--text-danger)]">{t(prefix + '.error')}</p>}
     {settings && <>
       <label className="flex items-center justify-between gap-2 text-13">
@@ -98,6 +191,7 @@ export function BotAutomationsSettings({ bot, beforeLeave }: {
   /** Saves pending profile edits before leaving for the Automations page. */
   beforeLeave?: () => Promise<boolean>;
 }) {
+  const { dataOwnerId, dataOwnerGeneration } = useAuth();
   const { t } = useBotTranslation();
   const { t: tr, i18n } = useTranslation();
   const navigate = useNavigate();
@@ -174,7 +268,7 @@ export function BotAutomationsSettings({ bot, beforeLeave }: {
   };
 
   return <div className="space-y-4 py-3">
-    <CompanionAutonomousSettings key={bot.id} botId={bot.id} />
+    <CompanionAutonomousSettings key={JSON.stringify([dataOwnerId, dataOwnerGeneration, bot.id])} botId={bot.id} />
     <p className="text-13 leading-6 text-[var(--text-secondary)]">{t('bots.automations.description', { name: bot.name })}</p>
     <section className="space-y-3 rounded-xl border border-[var(--border-default)] p-4">
       <Button type="button" variant="secondary" aria-expanded={showFollowUp}
