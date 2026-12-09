@@ -782,7 +782,17 @@ async function fireCompanionOutreach(botId: string, request: OutreachRequest, ct
         return messageToCamel(row);
       } catch (error) {
         if (error instanceof PiTranscriptProofError) {
-          log.info('Pi companion transcript proof failed', { code: error.code, stage: error.stage });
+          const safe = (value: unknown, allowed: readonly string[]) =>
+            typeof value === 'string' && allowed.includes(value) ? value : null;
+          log.info(`Pi companion transcript proof failed ${JSON.stringify({
+            companion: createHash('sha256').update(botId).digest('hex').slice(0, 16),
+            code: safe(error.code, ['INVALID_PATH', 'UNAVAILABLE', 'CHANGED', 'LINE_TOO_LARGE', 'INVALID_TRANSCRIPT', 'UNVERIFIED']),
+            stage: safe(error.stage, ['unspecified', 'arguments', 'branch', 'parent', 'source-prefix', 'empty-header',
+              'unexpected-entry', 'trigger', 'assistant', 'edit', 'trigger-edit', 'missing-edit']),
+            entryType: safe(error.detail?.entryType, ['message', 'compaction', 'branch_summary', 'custom_message', 'label', 'session_info', 'other']),
+            role: safe(error.detail?.role, ['user', 'assistant', 'toolResult', 'tool', 'system', 'developer', 'custom', 'other']),
+            position: safe(error.detail?.position, ['before-trigger', 'after-trigger', 'after-assistant', 'after-edit']),
+          })}`);
         }
         request.reportFailure?.(signal.aborted ? 'cancelled' : error instanceof PiTranscriptProofError ? 'pi-transcript-unverified'
           : error instanceof Error && (error as NodeJS.ErrnoException).code === 'PI_ADOPTION_RECOVERY_PENDING' ? 'pi-recovery-pending' : 'publication-failed');
