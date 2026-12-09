@@ -97,6 +97,43 @@ it('proves a native empty session without relying on a fabricated source file', 
     fork: { path: f.input.forkPath, leaf: 'edit', version: sha(line(f.forkRows)) }, forkContentVerified: true,
   });
 });
+// Unit: real fork proof rejects an unexpected active entry while exposing only
+// fixed diagnostic categories; the earlier rejection tests did not inspect them.
+it.each([
+  ['before-trigger', 'message', 'user', 'message', 'user'],
+  ['after-trigger', 'message', 'toolResult', 'message', 'toolResult'],
+  ['after-assistant', 'compaction', undefined, 'compaction', null],
+  ['after-edit', 'branch_summary', 'developer', 'branch_summary', 'developer'],
+  ['after-trigger', 'custom_message', 'custom', 'custom_message', 'custom'],
+  ['after-trigger', 'label', 'tool', 'label', 'tool'],
+  ['after-trigger', 'session_info', 'system', 'session_info', 'system'],
+  ['after-trigger', 'message', 'assistant', 'message', 'assistant'],
+  ['after-trigger', 'private type\nsecret', 'private role\nsecret', 'other', 'other'],
+] as const)('categorizes an unexpected entry at %s', async (position, type, role, expectedType, expectedRole) => {
+  const f = await fixture();
+  const nextIndex = position === 'before-trigger' ? 5 : position === 'after-trigger' ? 6 : position === 'after-assistant' ? 7 : 8;
+  const parentId = nextIndex === 5 ? 'source-leaf' : String(f.forkRows[nextIndex - 1]!.id);
+  f.forkRows.splice(nextIndex, 0, { type, id: 'extra', parentId, message: { role, content: 'private content' } });
+  if (f.forkRows[nextIndex + 1]) f.forkRows[nextIndex + 1]!.parentId = 'extra';
+  else f.input.forkLeafId = 'extra';
+  await f.save();
+  const error = await readPiCompanionTranscriptProof(f.input).catch(value => value);
+  expect(error).toMatchObject({ code: 'UNVERIFIED', stage: 'unexpected-entry',
+    detail: { entryType: expectedType, role: expectedRole, position } });
+  expect(JSON.stringify(error)).not.toContain('private');
+});
+
+it('categorizes unexpected entries in an empty fork without exposing their content', async () => {
+  const f = await fixture();
+  delete f.forkRows[0]!.parentSession;
+  f.forkRows.splice(1, 4);
+  f.forkRows[1]!.parentId = 'extra';
+  f.forkRows.splice(1, 0, { type: 'message', id: 'extra', parentId: null, message: { role: 'user', content: 'private content' } });
+  await f.save();
+  await expect(readPiCompanionEmptyTranscriptProof(f.input)).rejects.toMatchObject({
+    code: 'UNVERIFIED', stage: 'unexpected-entry', detail: { entryType: 'message', role: 'user', position: 'before-trigger' },
+  });
+});
 
 it.each(['parent session', 'prior user', 'prior assistant', 'tool result', 'tool call', 'missing edit', 'wrong response', 'hidden trigger reverted', 'assistant off branch'])(
   'rejects %s in an alleged empty session', async scenario => {

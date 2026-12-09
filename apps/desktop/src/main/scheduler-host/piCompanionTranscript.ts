@@ -8,22 +8,49 @@ import type { PiCompanionNativeVersion } from './piCompanionAdoption.js';
 export type PiTranscriptProofErrorCode = 'INVALID_PATH' | 'UNAVAILABLE' | 'CHANGED' | 'LINE_TOO_LARGE' | 'INVALID_TRANSCRIPT' | 'UNVERIFIED';
 type PiTranscriptProofStage = 'unspecified' | 'arguments' | 'branch' | 'parent' | 'source-prefix' |
   'empty-header' | 'unexpected-entry' | 'trigger' | 'assistant' | 'edit' | 'trigger-edit' | 'missing-edit';
+type EntryType = 'message' | 'compaction' | 'branch_summary' | 'custom_message' | 'label' | 'session_info' | 'other';
+type EntryRole = 'user' | 'assistant' | 'toolResult' | 'tool' | 'system' | 'developer' | 'custom' | 'other';
+type EntryPosition = 'before-trigger' | 'after-trigger' | 'after-assistant' | 'after-edit';
+type EntryDetail = { entryType: EntryType; role: EntryRole | null; position: EntryPosition };
+
+function entryType(value: unknown): EntryType {
+  switch (value) {
+    case 'message': case 'compaction': case 'branch_summary': case 'custom_message': case 'label': case 'session_info': return value;
+    default: return 'other';
+  }
+}
+function entryRole(value: unknown): EntryRole | null {
+  switch (value) {
+    case null: case undefined: return null;
+    case 'user': case 'assistant': case 'toolResult': case 'tool': case 'system': case 'developer': case 'custom': return value;
+    default: return 'other';
+  }
+}
+function entryPosition(state: 'before' | 'trigger' | 'assistant' | 'edited'): EntryPosition {
+  switch (state) {
+    case 'before': return 'before-trigger';
+    case 'trigger': return 'after-trigger';
+    case 'assistant': return 'after-assistant';
+    case 'edited': return 'after-edit';
+  }
+}
 
 /** The message and code are deliberately independent of file names and transcript contents. */
 export class PiTranscriptProofError extends Error {
-  constructor(readonly code: PiTranscriptProofErrorCode, readonly stage: PiTranscriptProofStage = 'unspecified') {
+  constructor(readonly code: PiTranscriptProofErrorCode, readonly stage: PiTranscriptProofStage = 'unspecified',
+    readonly detail: EntryDetail | null = null) {
     super(`Pi transcript proof: ${code}`);
     this.name = 'PiTranscriptProofError';
   }
 }
 
 type Row = Record<string, unknown>;
-type Entry = { parent: string | null; digest: string; kind: 'other' | 'trigger' | 'assistant' | 'edit' | 'forbidden'; valid?: boolean; target?: string; replacement?: unknown };
+type Entry = { parent: string | null; digest: string; kind: 'other' | 'trigger' | 'assistant' | 'edit' | 'forbidden'; valid?: boolean; target?: string; replacement?: unknown; entryType?: EntryType; role?: EntryRole | null };
 type Scan = { entries: Map<string, Entry>; parentSession: unknown; emptyHeaderValid: boolean; version: string };
 const MAX_LINE_BYTES = 8 * 1024 * 1024;
 const CHUNK_BYTES = 64 * 1024;
 
-function fail(code: PiTranscriptProofErrorCode, stage?: PiTranscriptProofStage): never { throw new PiTranscriptProofError(code, stage); }
+function fail(code: PiTranscriptProofErrorCode, stage?: PiTranscriptProofStage, detail?: EntryDetail): never { throw new PiTranscriptProofError(code, stage, detail); }
 function object(value: unknown): Row | null {
   return value !== null && typeof value === 'object' && !Array.isArray(value) ? value as Row : null;
 }
@@ -116,6 +143,8 @@ async function scan(file: OpenTranscript, expected?: { trigger: string; assistan
       entry.valid = validId(row.targetId) && Object.hasOwn(row, 'replacement');
     } else if (expected && row.type !== 'model_change' && row.type !== 'thinking_level_change' && row.type !== 'custom') {
       entry.kind = 'forbidden';
+      entry.entryType = entryType(row.type);
+      entry.role = entryRole(object(row.message)?.role);
     }
     entries.set(row.id, entry);
   };
@@ -200,7 +229,9 @@ export async function readPiCompanionTranscriptProof(input: {
         sourceBranch.some(([id, entry], i) => forkBranch[i]?.[0] !== id || forkBranch[i]?.[1].digest !== entry.digest)) fail('UNVERIFIED', 'source-prefix');
     let state: 'before' | 'trigger' | 'assistant' | 'edited' = 'before';
     for (const [, entry] of forkBranch.slice(sourceBranch.length)) {
-      if (entry.kind === 'forbidden') fail('UNVERIFIED', 'unexpected-entry');
+      if (entry.kind === 'forbidden') fail('UNVERIFIED', 'unexpected-entry', {
+        entryType: entry.entryType!, role: entry.role ?? null, position: entryPosition(state),
+      });
       if (entry.kind === 'trigger') {
         if (state !== 'before' || !entry.valid) fail('UNVERIFIED', 'trigger');
         state = 'trigger';
@@ -244,7 +275,9 @@ export async function readPiCompanionEmptyTranscriptProof(input: {
     if (!data.emptyHeaderValid) fail('UNVERIFIED', 'empty-header');
     let state: 'before' | 'trigger' | 'assistant' | 'edited' = 'before';
     for (const [, entry] of branch(data.entries, input.forkLeafId)) {
-      if (entry.kind === 'forbidden') fail('UNVERIFIED', 'unexpected-entry');
+      if (entry.kind === 'forbidden') fail('UNVERIFIED', 'unexpected-entry', {
+        entryType: entry.entryType!, role: entry.role ?? null, position: entryPosition(state),
+      });
       if (entry.kind === 'trigger') {
         if (state !== 'before' || !entry.valid) fail('UNVERIFIED', 'trigger');
         state = 'trigger';

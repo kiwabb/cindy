@@ -729,7 +729,7 @@ it.skipIf(process.platform !== 'darwin' && process.platform !== 'win32')('uses t
 it.skipIf(process.platform !== 'darwin' && process.platform !== 'win32').each([
   ['cold', 'success'], ['live', 'success'], ['empty', 'success'],
   ['cold', 'input'], ['cold', 'revoke'], ['cold', 'cancel'], ['cold', 'profile-cas'], ['cold', 'lost-reply'], ['cold', 'lost-wish-reply'], ['cold', 'memory-revoked'],
-  ['cold', 'writer-busy'], ['cold', 'source-unavailable'], ['cold', 'unverified'], ['cold', 'recovery-pending'], ['cold', 'silent'],
+  ['cold', 'writer-busy'], ['cold', 'source-unavailable'], ['cold', 'unverified'], ['cold', 'unexpected'], ['cold', 'recovery-pending'], ['cold', 'silent'],
 ] as const)('adopts Pi %s source safely with %s', async (kind, scenario) => {
   const sqlite = new Database(':memory:');
   const root = await realpath(await mkdtemp(join(tmpdir(), 'cindy-pi-outreach-')));
@@ -788,7 +788,9 @@ it.skipIf(process.platform !== 'darwin' && process.platform !== 'win32').each([
         { type: 'session', version: 3, id: 'fork', timestamp: new Date(now).toISOString(), cwd: root, ...(source ? { parentSession: source } : {}) },
         ...(source ? base : []),
         { type: 'message', id: 'trigger', parentId: source ? 'base' : null, message: { role: 'user', content: 'internal prompt' } },
-        { type: 'message', id: 'assistant', parentId: 'trigger', message: { role: 'assistant', stopReason: 'stop', content: [{ type: 'text', text: scenario === 'unverified' ? 'tampered private reply' : text }] } },
+        ...(scenario === 'unexpected' ? [{ type: 'message', id: 'extra', parentId: 'trigger',
+          message: { role: 'toolResult', content: 'private tool result' } }] : []),
+        { type: 'message', id: 'assistant', parentId: scenario === 'unexpected' ? 'extra' : 'trigger', message: { role: 'assistant', stopReason: 'stop', content: [{ type: 'text', text: scenario === 'unverified' ? 'tampered private reply' : text }] } },
         { type: 'context_edit', id: 'edit', parentId: 'assistant', targetId: 'trigger', replacement: null },
       ]));
       if (scenario === 'input') {
@@ -892,12 +894,18 @@ it.skipIf(process.platform !== 'darwin' && process.platform !== 'win32').each([
     expect(h.generate).not.toHaveBeenCalled();
     const expectedReason = scenario === 'writer-busy' ? 'pi-writer-busy'
       : scenario === 'source-unavailable' ? 'pi-source-unavailable'
-      : scenario === 'unverified' ? 'pi-transcript-unverified'
+      : scenario === 'unverified' || scenario === 'unexpected' ? 'pi-transcript-unverified'
       : scenario === 'recovery-pending' ? 'pi-recovery-pending' : null;
     if (expectedReason) {
       expect(h.log).toHaveBeenCalledWith('Autonomous companion decision', expect.objectContaining({ reason: expectedReason }));
-      if (scenario === 'unverified') {
-        expect(h.log).toHaveBeenCalledWith('Pi companion transcript proof failed', { code: 'UNVERIFIED', stage: 'assistant' });
+      if (scenario === 'unverified' || scenario === 'unexpected') {
+        const companion = createHash('sha256').update(botId).digest('hex').slice(0, 16);
+        expect(h.log).toHaveBeenCalledWith(`Pi companion transcript proof failed ${JSON.stringify({
+          companion, code: 'UNVERIFIED', stage: scenario === 'unexpected' ? 'unexpected-entry' : 'assistant',
+          entryType: scenario === 'unexpected' ? 'message' : null, role: scenario === 'unexpected' ? 'toolResult' : null,
+          position: scenario === 'unexpected' ? 'after-trigger' : null,
+        })}`);
+        expect(h.log).toHaveBeenCalledWith('Autonomous companion decision', { companion, reason: 'pi-transcript-unverified' });
       }
       expect(h.log).not.toHaveBeenCalledWith('Autonomous companion decision', expect.objectContaining({ reason: 'unknown-failure' }));
       const diagnostics = JSON.stringify(h.log.mock.calls);
@@ -905,6 +913,7 @@ it.skipIf(process.platform !== 'darwin' && process.platform !== 'win32').each([
       expect(diagnostics).not.toContain(text);
       expect(diagnostics).not.toContain('Earlier conversation');
       expect(diagnostics).not.toContain('tampered private reply');
+      expect(diagnostics).not.toContain('private tool result');
     }
     const rows = db.select().from(messages).all();
     const assistant = rows.filter(row => row.role === 'assistant');
