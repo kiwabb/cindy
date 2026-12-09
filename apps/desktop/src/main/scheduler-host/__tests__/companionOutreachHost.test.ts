@@ -36,6 +36,7 @@ const h = vi.hoisted(() => ({
   writerBusy: false, recovery: null as { retire?(): Promise<void> } | null,
   oldTestDone: undefined as Promise<void> | undefined,
   fastHostPorts: false,
+  lastUserActionAt: null as number | null,
   memory: vi.fn(),
   lockTails: new Map<string, Promise<void>>(),
   claims: new Set<string>(),
@@ -148,7 +149,7 @@ vi.mock('../../maker-ipc/companionLifeSchedule.js', () => ({
 }));
 vi.mock('../../maker-ipc/register.js', () => ({
   ensureSchedulerQueueRestored: async () => true,
-  getSessionLastUserActionAt: () => null,
+  getSessionLastUserActionAt: () => h.lastUserActionAt,
   isSchedulerTargetSessionBusy: () => false,
   hasPendingSchedulerTargetInput: () => h.pendingInput,
   captureCompanionRouteGuard: () => () => true,
@@ -177,6 +178,7 @@ afterEach(async () => {
   h.ownerScope = 'local:fixture:1';
   h.ownerId = 'owner-fixture';
   h.maker = undefined;
+  h.lastUserActionAt = null;
   h.sourcePath = null;
   h.revision = 0;
   h.pendingInput = false;
@@ -271,11 +273,11 @@ it.skipIf(process.platform !== 'darwin' && process.platform !== 'win32')('uses t
     });
     h.publish.mockImplementation(async (id, body, options) => {
       await options.beforePublish();
+      await options.beforePublish();
       db.insert(messages).values({
         id: body.clientId, sessionId: id, role: body.role, clientId: body.clientId,
         content: body.content, agentMeta: JSON.stringify(body.agentMeta), createdAt: body.createdAt,
       }).run();
-      await options.beforePublish();
       return { id: body.clientId, sessionId: id, clientId: body.clientId, role: body.role,
         agentMeta: body.agentMeta, createdAt: new Date(body.createdAt).toISOString() };
     });
@@ -291,40 +293,42 @@ it.skipIf(process.platform !== 'darwin' && process.platform !== 'win32')('uses t
     expect(h.publish).toHaveBeenCalledOnce();
     expect(fallbackRunner.fire).not.toHaveBeenCalled();
 
-    const evening = Date.parse('2026-11-23T19:00:00+08:00');
+    const evening = Date.parse('2026-11-23T15:00:00+08:00');
     vi.setSystemTime(evening);
-    const fiveMinutes = 300_000;
-    let engine = startCompanionAutonomous(() => true);
+    const idleInterval = 40 * 60_000;
+    const takeEveryTick = async () => true;
+    let engine = startCompanionAutonomous(takeEveryTick);
     try {
       await engine.tick();
       await companionAutonomousSettings(botId, { sharing: true });
       engine.stop();
-      engine = startCompanionAutonomous(() => false);
-      vi.setSystemTime(evening + fiveMinutes);
+      engine = startCompanionAutonomous(async () => false);
+      vi.setSystemTime(evening + idleInterval);
       await engine.tick();
-      expect(h.log).toHaveBeenCalledWith('Autonomous companion decision', expect.objectContaining({ reason: 'not-selected' }));
+      expect(h.generate).toHaveBeenCalledOnce();
+      expect(h.publish).toHaveBeenCalledOnce();
       engine.stop();
-      engine = startCompanionAutonomous(() => true);
-      vi.setSystemTime(evening + fiveMinutes);
+      engine = startCompanionAutonomous(takeEveryTick);
+      vi.setSystemTime(evening + idleInterval);
       await engine.tick();
       expect(h.log).toHaveBeenCalledWith('Autonomous companion decision', expect.objectContaining({ reason: 'no-sharing-plan' }));
       expect(h.publish).toHaveBeenCalledOnce();
       await companionAutonomousSettings(botId, { greeting: true });
-      vi.setSystemTime(evening + 2 * fiveMinutes);
+      vi.setSystemTime(evening + 2 * idleInterval);
       await engine.tick();
       await engine.tick();
       expect(h.publish).toHaveBeenCalledTimes(2);
       expect(h.log).toHaveBeenCalledWith('Autonomous companion decision', expect.objectContaining({ reason: 'delivered' }));
       engine.stop();
-      engine = startCompanionAutonomous(() => true);
+      engine = startCompanionAutonomous(takeEveryTick);
       await engine.tick();
       expect(h.publish).toHaveBeenCalledTimes(2);
-      vi.setSystemTime(evening + 3 * fiveMinutes);
+      vi.setSystemTime(evening + 3 * idleInterval);
       await engine.tick();
       expect(h.publish).toHaveBeenCalledTimes(3);
       expect(await companionAutonomousSettings(botId)).toMatchObject({ paused: false });
 
-      vi.setSystemTime(evening + 4 * fiveMinutes);
+      vi.setSystemTime(evening + 4 * idleInterval);
       h.generate.mockImplementationOnce(async (_prompt, request) => {
         await companionAutonomousSettings(botId, { greeting: false });
         expect(request.signal.aborted).toBe(true);
@@ -334,14 +338,14 @@ it.skipIf(process.platform !== 'darwin' && process.platform !== 'win32')('uses t
       expect(h.publish).toHaveBeenCalledTimes(3);
 
       await companionAutonomousSettings(botId, { greeting: true });
-      vi.setSystemTime(evening + 5 * fiveMinutes);
+      vi.setSystemTime(evening + 5 * idleInterval);
       await companionHomes.update({ ...EMPTY_COMPANION_CLOUD_SNAPSHOT, enabled: true });
       await engine.tick();
       expect(await companionAutonomousSettings(botId)).toMatchObject({ canEdit: false });
       expect(h.publish).toHaveBeenCalledTimes(3);
       await companionHomes.reset();
       engine.stop();
-      engine = startCompanionAutonomous(() => true);
+      engine = startCompanionAutonomous(takeEveryTick);
 
       h.plan.mockResolvedValue({
         date: '2026-11-23', timezone: 'Asia/Shanghai', start: '19:00', end: '20:00', activity: '整理还没画完的插画草图',
@@ -352,7 +356,7 @@ it.skipIf(process.platform !== 'darwin' && process.platform !== 'win32')('uses t
       expect(h.plan).not.toHaveBeenCalled();
       expect(h.publish).toHaveBeenCalledTimes(3);
       db.update(botProfiles).set({ currentVersion: 1 }).run();
-      vi.setSystemTime(evening + 6 * fiveMinutes);
+      vi.setSystemTime(evening + 6 * idleInterval);
       h.generate.mockImplementationOnce(async (prompt, request) => {
         expect(h.plan).toHaveBeenLastCalledWith('Active companion snapshot');
         expect(request.systemPrompt).toContain('Active companion snapshot');
@@ -365,24 +369,24 @@ it.skipIf(process.platform !== 'darwin' && process.platform !== 'win32')('uses t
       expect(await readCompanionOutreachNote(sessionId)).toContain('我待会儿打算整理一下插画草图。');
 
       const previousSlot = {
-        date: '2026-11-23', timezone: 'Asia/Shanghai', start: '19:00', end: '19:36',
+        date: '2026-11-23', timezone: 'Asia/Shanghai', start: '19:00', end: '19:41',
         activity: '整理插画草图',
       };
-      vi.setSystemTime(evening + 7 * fiveMinutes);
+      vi.setSystemTime(evening + 7 * idleInterval);
       h.plan.mockResolvedValue(previousSlot);
       const generatedBeforeGuards = h.generate.mock.calls.length;
       h.generate.mockImplementationOnce(async () => {
-        vi.setSystemTime(evening + 36 * 60_000);
-        h.plan.mockResolvedValue({ ...previousSlot, start: '19:36', end: '20:00', activity: '准备晚饭' });
+        vi.setSystemTime(evening + 7 * idleInterval + 60_000);
+        h.plan.mockResolvedValue({ ...previousSlot, start: '19:41', end: '20:00', activity: '准备晚饭' });
         return { ok: true, providerId: 'fixture-provider', model: 'fixture-model', text: '我打算整理插画草图。' };
       });
       await engine.tick();
       expect(h.generate).toHaveBeenCalledTimes(generatedBeforeGuards + 1);
       expect(h.publish).toHaveBeenCalledTimes(4);
 
-      vi.setSystemTime(evening + 8 * fiveMinutes);
+      vi.setSystemTime(evening + 7 * idleInterval + 5 * 60_000);
       h.generate.mockImplementationOnce(async () => {
-        vi.setSystemTime(evening + 9 * fiveMinutes);
+        vi.setSystemTime(evening + 7 * idleInterval + 10 * 60_000);
         return { ok: true, providerId: 'fixture-provider', model: 'fixture-model', text: '我打算准备晚饭。' };
       });
       await engine.tick();
@@ -414,7 +418,7 @@ it.skipIf(process.platform !== 'darwin' && process.platform !== 'win32')('uses t
       const nextWish = await planning.commitOwner('owner-another-wish', 2, {
         action: 'put', item: { kind: 'wish', text: 'Another private wish', urgency: 'high' },
       });
-      vi.setSystemTime(evening + 24 * 3_600_000 + fiveMinutes);
+      vi.setSystemTime(evening + 24 * 3_600_000 + idleInterval);
       h.generate.mockImplementationOnce(async () => ({
         ok: true, providerId: 'fixture-provider', model: 'fixture-model', text: 'How is that wish going?',
       }));
@@ -450,14 +454,14 @@ it.skipIf(process.platform !== 'darwin' && process.platform !== 'win32')('uses t
       }));
       await engine.tick();
       expect(h.publish).toHaveBeenCalledTimes(6);
-      vi.setSystemTime(evening + 72 * 3_600_000 + fiveMinutes);
+      vi.setSystemTime(evening + 72 * 3_600_000 + idleInterval);
       await engine.tick();
       expect(h.publish).toHaveBeenCalledTimes(6);
       const priorDates = await planning.read();
       await planning.commitOwner('owner-third-date', priorDates.revision, {
         action: 'put', item: { kind: 'date', label: 'A third date', date: '2026-11-26', yearly: false },
       });
-      vi.setSystemTime(evening + 72 * 3_600_000 + 2 * fiveMinutes);
+      vi.setSystemTime(evening + 72 * 3_600_000 + 2 * idleInterval);
       h.generate.mockImplementationOnce(async prompt => {
         expect(prompt).toContain('A third date');
         expect(prompt).not.toContain('A private date');
@@ -481,7 +485,7 @@ it.skipIf(process.platform !== 'darwin' && process.platform !== 'win32')('uses t
       expect(h.log).toHaveBeenCalledWith('Autonomous companion decision', expect.objectContaining({ reason: 'publication-failed' }));
       expect(h.log).not.toHaveBeenCalledWith('Autonomous companion decision', expect.objectContaining({ reason: 'unknown-failure' }));
       expect(h.publish).toHaveBeenCalledTimes(8);
-      vi.setSystemTime(evening + 96 * 3_600_000 + fiveMinutes);
+      vi.setSystemTime(evening + 96 * 3_600_000 + idleInterval);
       await engine.tick();
       expect(h.publish).toHaveBeenCalledTimes(8);
 
@@ -495,7 +499,7 @@ it.skipIf(process.platform !== 'darwin' && process.platform !== 'win32')('uses t
         actors: [{ id: 'actor', externalId: botId, name: 'Fixture', avatar: null, homeDeviceId: 'this-device' }],
       };
       engine.stop();
-      engine = startCompanionAutonomous(() => true);
+      engine = startCompanionAutonomous(takeEveryTick);
       h.generate.mockClear();
       h.publish.mockClear();
       vi.setSystemTime(evening + 7 * 24 * 3_600_000);
@@ -506,12 +510,12 @@ it.skipIf(process.platform !== 'darwin' && process.platform !== 'win32')('uses t
       expect(h.generate).not.toHaveBeenCalled();
       await companionHomes.update({ ...home, actors: [{ ...home.actors[0], homeDeviceId: 'other-device' }] });
       expect(await companionAutonomousSettings(botId)).toMatchObject({ canEdit: false });
-      vi.setSystemTime(evening + 7 * 24 * 3_600_000 + fiveMinutes);
+      vi.setSystemTime(evening + 7 * 24 * 3_600_000 + idleInterval);
       await engine.tick();
       expect(h.generate).not.toHaveBeenCalled();
       await companionHomes.update({ ...home, demotedBotIds: [botId] });
       expect(await companionAutonomousSettings(botId)).toMatchObject({ canEdit: false });
-      vi.setSystemTime(evening + 7 * 24 * 3_600_000 + 2 * fiveMinutes);
+      vi.setSystemTime(evening + 7 * 24 * 3_600_000 + 2 * idleInterval);
       await engine.tick();
       expect(h.generate).not.toHaveBeenCalled();
       await companionHomes.update(home);
@@ -521,13 +525,13 @@ it.skipIf(process.platform !== 'darwin' && process.platform !== 'win32')('uses t
       h.publish.mockClear();
       h.generate.mockClear();
       engine.stop();
-      engine = startCompanionAutonomous(() => true);
+      engine = startCompanionAutonomous(takeEveryTick);
       const cloudStart = evening + 8 * 24 * 3_600_000;
       vi.setSystemTime(cloudStart);
       await engine.tick();
       expect(h.publish).toHaveBeenCalledTimes(1);
 
-      vi.setSystemTime(cloudStart + fiveMinutes);
+      vi.setSystemTime(cloudStart + idleInterval);
       h.generate.mockImplementationOnce(async (_prompt, request) => {
         await companionAutonomousSettings(botId, { greeting: false });
         expect(request.signal.aborted).toBe(true);
@@ -538,7 +542,7 @@ it.skipIf(process.platform !== 'darwin' && process.platform !== 'win32')('uses t
       expect(h.generate).toHaveBeenCalledTimes(2);
       await companionAutonomousSettings(botId, { greeting: true });
 
-      vi.setSystemTime(cloudStart + 2 * fiveMinutes);
+      vi.setSystemTime(cloudStart + 2 * idleInterval);
       h.generate.mockImplementationOnce(async () => {
         await companionHomes.update({ ...home, actors: [{ ...home.actors[0], homeDeviceId: 'other-device' }] });
         await companionHomes.update(home);
@@ -559,7 +563,7 @@ it.skipIf(process.platform !== 'darwin' && process.platform !== 'win32')('uses t
       const cloudWish = await cloudPlanning.commitOwner('cloud-wish', cloudRevision, {
         action: 'put', item: { kind: 'wish', text: 'A cloud private wish', urgency: 'high' },
       });
-      vi.setSystemTime(cloudStart + 3 * fiveMinutes);
+      vi.setSystemTime(cloudStart + 3 * idleInterval);
       h.generate.mockImplementationOnce(async (prompt, request) => {
         expect(prompt).toContain('A cloud private wish');
         expect(await request.beforeDispatch({ agentKind: 'codex', providerId: 'fixture-provider', model: 'fixture-model' })).toBe(true);
@@ -572,7 +576,7 @@ it.skipIf(process.platform !== 'darwin' && process.platform !== 'win32')('uses t
       await cloudPlanning.commitOwner('cloud-new-wish', cloudRevision + 2, {
         action: 'put', item: { kind: 'wish', text: 'A current cloud wish', urgency: 'high' },
       });
-      vi.setSystemTime(cloudStart + 4 * fiveMinutes);
+      vi.setSystemTime(cloudStart + 4 * idleInterval);
       h.generate.mockImplementationOnce(async (prompt, request) => {
         expect(prompt).toContain('A current cloud wish');
         expect(await request.beforeDispatch({ agentKind: 'codex', providerId: 'fixture-provider', model: 'fixture-model' })).toBe(true);
@@ -583,7 +587,7 @@ it.skipIf(process.platform !== 'darwin' && process.platform !== 'win32')('uses t
       expect(h.publish).toHaveBeenCalledTimes(2);
       await companionAutonomousSettings(botId, { greeting: true, contextual: false });
 
-      vi.setSystemTime(cloudStart + 5 * fiveMinutes);
+      vi.setSystemTime(cloudStart + 5 * idleInterval);
       h.generate.mockImplementationOnce(async () => {
         h.ownerScope = 'cloud:another-owner:3';
         h.ownerId = 'another-owner';
@@ -599,10 +603,47 @@ it.skipIf(process.platform !== 'darwin' && process.platform !== 'win32')('uses t
       await companionHomes.reset();
       expect(await companionAutonomousSettings(botId, { greeting: true })).toMatchObject({ canEdit: true });
       engine.stop();
-      engine = startCompanionAutonomous(() => true);
+      engine = startCompanionAutonomous(takeEveryTick);
       vi.setSystemTime(cloudStart + 24 * 3_600_000);
       await engine.tick();
       expect(h.publish).toHaveBeenCalledTimes(3);
+
+      // Production tick -> visible message (DB tier). The former per-tick
+      // lottery could generate before the durable deadline or during recent
+      // conversation; exercise both gaps with a one-hour in-memory schedule.
+      engine.stop();
+      const scheduledStart = cloudStart + 48 * 3_600_000;
+      let nextDue = scheduledStart + 3_600_000;
+      const takeDue = async (_root: string, _botId: string, now: number) => {
+        if (now < nextDue) return false;
+        nextDue = now + 3_600_000;
+        return true;
+      };
+      engine = startCompanionAutonomous(takeDue);
+      h.generate.mockClear();
+      h.publish.mockClear();
+      vi.setSystemTime(scheduledStart);
+      await engine.tick();
+      vi.setSystemTime(nextDue - 60_000);
+      await engine.tick();
+      expect(h.generate).not.toHaveBeenCalled();
+      expect(h.publish).not.toHaveBeenCalled();
+      vi.setSystemTime(nextDue + 60_000);
+      await engine.tick();
+      expect(h.generate).toHaveBeenCalledTimes(1);
+      expect(h.publish).toHaveBeenCalledTimes(1);
+
+      const activityAt = nextDue - 20 * 60_000;
+      h.lastUserActionAt = activityAt;
+      db.update(sessions).set({ userSendAt: activityAt }).run();
+      vi.setSystemTime(nextDue);
+      await engine.tick();
+      expect(h.generate).toHaveBeenCalledTimes(1);
+      expect(h.publish).toHaveBeenCalledTimes(1);
+      vi.setSystemTime(activityAt + 40 * 60_000);
+      await engine.tick();
+      expect(h.generate).toHaveBeenCalledTimes(2);
+      expect(h.publish).toHaveBeenCalledTimes(2);
     } finally {
       engine.stop();
     }
@@ -624,7 +665,7 @@ it.skipIf(process.platform !== 'darwin' && process.platform !== 'win32')('uses t
 it.skipIf(process.platform !== 'darwin' && process.platform !== 'win32').each([
   ['cold', 'success'], ['live', 'success'], ['empty', 'success'],
   ['cold', 'input'], ['cold', 'revoke'], ['cold', 'cancel'], ['cold', 'profile-cas'], ['cold', 'lost-reply'], ['cold', 'lost-wish-reply'], ['cold', 'memory-revoked'],
-  ['cold', 'writer-busy'], ['cold', 'source-unavailable'], ['cold', 'unverified'], ['cold', 'recovery-pending'],
+  ['cold', 'writer-busy'], ['cold', 'source-unavailable'], ['cold', 'unverified'], ['cold', 'recovery-pending'], ['cold', 'silent'],
 ] as const)('adopts Pi %s source safely with %s', async (kind, scenario) => {
   const sqlite = new Database(':memory:');
   const root = await realpath(await mkdtemp(join(tmpdir(), 'cindy-pi-outreach-')));
@@ -633,7 +674,7 @@ it.skipIf(process.platform !== 'darwin' && process.platform !== 'win32').each([
   const botId = 'bot_pi_fixture';
   const sessionId = 'pi-business-session';
   const now = Date.parse('2026-11-23T11:00:00Z');
-  const text = 'Hello from the native Pi fork.';
+  const text = scenario === 'silent' ? '[沉默]' : 'Hello from the native Pi fork.';
   const base = [{ type: 'message', id: 'base', parentId: null, message: { role: 'user', content: 'Earlier conversation' } }];
   const lines = (rows: object[]) => rows.map(row => JSON.stringify(row)).join('\n') + '\n';
   h.memory.mockResolvedValue('Fixture private memory');
@@ -781,7 +822,7 @@ it.skipIf(process.platform !== 'darwin' && process.platform !== 'win32').each([
     });
     await companionAutonomousSettings(botId, { greeting: !planning, sharing: false, contextual: !!planning });
     h.log.mockClear();
-    engine = startCompanionAutonomous(() => true);
+    engine = startCompanionAutonomous(async () => true);
     await engine.tick();
     await engine.tick();
     expect(h.generate).not.toHaveBeenCalled();

@@ -12796,7 +12796,7 @@
     "automations": {
       "autonomous": {
         "title": "Proaktiver Chat",
-        "description": "Der proaktive Chat läuft auf diesem Computer. Schalte ihn auf dem alten Computer aus, bevor du ihn auf einem anderen aktivierst. Alle fünf Minuten wird außerhalb der Ruhezeit von 00:00 bis 08:00 Uhr (Shanghai) geprüft, ob eine Nachricht gesendet wird. Bis zu sechs Nachrichten pro Tag. Begrüßungen und fiktive Pläne lassen sich getrennt aktivieren.",
+        "description": "Der proaktive Chat läuft auf diesem Computer. Schalte ihn auf dem alten Computer aus, bevor du ihn auf einem anderen aktivierst. Von 00:00 bis 08:00 Uhr (Shanghai) ist Ruhezeit; die nächste Prüfung wird jeweils für ungefähr 1–3 Stunden später geplant, und seit dem letzten Chat müssen mindestens 40 Minuten vergangen sein. Begrüßungen und das Teilen von Alltagsplänen lassen sich getrennt aktivieren.",
         "greeting": "Gelegentlich grüßen",
         "sharing": "Fiktive Pläne teilen",
         "contextual": "Persönliche Themen aufgreifen",

@@ -12892,7 +12892,7 @@
     "automations": {
       "autonomous": {
         "title": "Chat proactivo",
-        "description": "El chat proactivo se ejecuta en este ordenador. Antes de activarlo en otro, desactívalo en el anterior. Se evalúa cada cinco minutos fuera del horario de silencio de 00:00 a 08:00 de Shanghái, con hasta seis mensajes al día. Los saludos y los planes ficticios se pueden activar por separado.",
+        "description": "El chat proactivo se ejecuta en este ordenador. Antes de activarlo en otro, desactívalo en el anterior. El horario de silencio es de 00:00 a 08:00, hora de Shanghái; cada nueva evaluación se programa para aproximadamente 1–3 horas después y deben transcurrir al menos 40 minutos desde el último chat. Los saludos y los planes de la vida diaria se pueden activar por separado.",
         "greeting": "Saludos ocasionales",
         "sharing": "Compartir planes ficticios",
         "contextual": "Retomar temas personales",

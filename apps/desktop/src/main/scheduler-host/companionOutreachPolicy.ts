@@ -1,5 +1,3 @@
-import { AUTONOMOUS_DAILY_LIMIT } from './companionAutonomousPolicy.js';
-
 // Apply before generation and again before publication. The caller supplies
 // host-owned facts read under the appropriate account and conversation guards.
 const HOUR_MS = 3_600_000;
@@ -63,7 +61,7 @@ export function decideCompanionOutreach(input: {
   if (current.hour < 8 || (!event.autonomous && current.hour >= 22)) return 'quiet-hours';
 
   const published = input.publishedAt.filter(at => Number.isFinite(at));
-  if (published.filter(at => localClock(at).day === current.day).length >= (event.autonomous ? AUTONOMOUS_DAILY_LIMIT : DAY_LIMIT)) {
+  if (!event.autonomous && published.filter(at => localClock(at).day === current.day).length >= DAY_LIMIT) {
     return 'daily-limit';
   }
   if (!event.autonomous && published.some(at => now - at < MIN_SPACING_MS)) return 'minimum-spacing';

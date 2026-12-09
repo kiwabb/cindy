@@ -12796,7 +12796,7 @@
     "automations": {
       "autonomous": {
         "title": "Proactive chat",
-        "description": "Proactive chat runs on this computer. Before enabling it on another computer, turn it off on the old one. Eligible every five minutes outside 00:00–08:00 Shanghai time, with up to six messages a day. Greetings and fictional plan sharing can be enabled separately.",
+        "description": "Proactive chat runs on this computer. Before enabling it on another computer, turn it off on the old one. Quiet hours are 00:00–08:00 Shanghai time; each consideration is scheduled approximately 1–3 hours later, and at least 40 minutes must pass since the last chat. Greetings and sharing daily plans can be enabled separately.",
         "greeting": "Occasional greetings",
         "sharing": "Share fictional plans",
         "contextual": "Follow up on personal context",
