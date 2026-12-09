@@ -1,4 +1,4 @@
-import { mkdtemp, readFile, realpath, rm, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, readFile, realpath, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
@@ -28,6 +28,7 @@ import {
   companionAutonomousSettings, startCompanionAutonomous, createCompanionFollowUp, readCompanionOutreachNote, withCompanionFollowUps,
 } from '../companionOutreachHost.js';
 import { currentPersonalFollowUpBinding, withPersonalFollowUpBinding } from '../personalFollowUpBinding.js';
+import { readOrCreateAutonomousSchedule } from '../companionAutonomousSchedule.js';
 
 const h = vi.hoisted(() => ({
   db: {} as unknown, client: {} as unknown, ownerDir: '', generate: vi.fn(), publish: vi.fn(), plan: vi.fn(), log: vi.fn(),
@@ -198,6 +199,51 @@ it('expires a creation binding in detached asynchronous work', async () => {
   expect(await detached).toBeUndefined();
 });
 
+// Unit: the settings IPC view must not create a schedule or leak a previous
+// owner's decisions. A corrupt schedule must not make a successful save fail.
+it('reports actual local monitor state without changing schedules or leaking owners', async () => {
+  const root = await realpath(await mkdtemp(join(tmpdir(), 'companion-monitor-')));
+  h.ownerDir = root;
+  h.fastHostPorts = true;
+  companionHomes.bindOwner(() => h.ownerScope, () => []);
+  vi.useFakeTimers({ toFake: ['Date'] });
+  const start = Date.parse('2026-11-23T15:00:00+08:00');
+  vi.setSystemTime(start);
+  const botId = 'monitor_bot';
+  const engine = startCompanionAutonomous();
+  try {
+    expect((await companionAutonomousSettings(botId)).monitor).toEqual({
+      active: true, nextAt: null, readError: false, lastDecision: null,
+    });
+    expect((await companionAutonomousSettings(botId, { greeting: true, paused: true })).monitor.nextAt).toBeNull();
+    await engine.tick();
+    expect((await companionAutonomousSettings(botId)).monitor.lastDecision).toEqual({ at: start, reason: 'paused' });
+    vi.setSystemTime(start + 60_000);
+    await engine.tick();
+    expect((await companionAutonomousSettings(botId)).monitor.lastDecision).toEqual({ at: start + 60_000, reason: 'paused' });
+    expect(h.log.mock.calls.filter(call => call[1]?.reason === 'paused')).toHaveLength(1);
+
+    const scheduleDir = join(root, 'companion-autonomous-schedules');
+    const schedule = join(scheduleDir, `${createHash('sha256').update(botId).digest('hex')}.json`);
+    await mkdir(scheduleDir, { recursive: true });
+    await writeFile(schedule, '{');
+    expect(await companionAutonomousSettings(botId, { greeting: false })).toMatchObject({
+      greeting: false, monitor: { active: true, nextAt: null, readError: true },
+    });
+    expect(await readFile(schedule, 'utf8')).toBe('{');
+
+    h.ownerScope = 'local:other:2';
+    expect((await companionAutonomousSettings(botId)).monitor).toMatchObject({ active: false, lastDecision: null });
+    h.ownerScope = 'local:fixture:1';
+    expect((await companionAutonomousSettings(botId)).monitor).toMatchObject({ active: false, lastDecision: null });
+    engine.stop();
+    expect((await companionAutonomousSettings(botId)).monitor.active).toBe(false);
+  } finally {
+    engine.stop();
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
 it.skipIf(process.platform !== 'darwin' && process.platform !== 'win32')('uses the current canonical route and stores only one assistant row across repeated host dispatch', async () => {
   const sqlite = new Database(':memory:');
   const root = await realpath(await mkdtemp(join(tmpdir(), 'cindy-follow-up-host-')));
@@ -296,15 +342,23 @@ it.skipIf(process.platform !== 'darwin' && process.platform !== 'win32')('uses t
     const evening = Date.parse('2026-11-23T15:00:00+08:00');
     vi.setSystemTime(evening);
     const idleInterval = 40 * 60_000;
-    const takeEveryTick = async () => true;
+    let due = true;
+    const takeEveryTick = async () => due;
     let engine = startCompanionAutonomous(takeEveryTick);
+    expect((await companionAutonomousSettings(botId)).monitor).toEqual({
+      active: true, nextAt: null, readError: false, lastDecision: null,
+    });
     try {
       await engine.tick();
       await companionAutonomousSettings(botId, { sharing: true });
+      const nextAt = await readOrCreateAutonomousSchedule(root, botId, evening);
       engine.stop();
       engine = startCompanionAutonomous(async () => false);
       vi.setSystemTime(evening + idleInterval);
       await engine.tick();
+      expect((await companionAutonomousSettings(botId)).monitor).toEqual({
+        active: true, nextAt, readError: false, lastDecision: { at: evening + idleInterval, reason: 'waiting' },
+      });
       expect(h.generate).toHaveBeenCalledOnce();
       expect(h.publish).toHaveBeenCalledOnce();
       engine.stop();
@@ -312,6 +366,14 @@ it.skipIf(process.platform !== 'darwin' && process.platform !== 'win32')('uses t
       vi.setSystemTime(evening + idleInterval);
       await engine.tick();
       expect(h.log).toHaveBeenCalledWith('Autonomous companion decision', expect.objectContaining({ reason: 'no-sharing-plan' }));
+      expect((await companionAutonomousSettings(botId)).monitor.lastDecision)
+        .toEqual({ at: evening + idleInterval, reason: 'no-sharing-plan' });
+      due = false;
+      vi.setSystemTime(evening + idleInterval + 60_000);
+      await engine.tick();
+      expect((await companionAutonomousSettings(botId)).monitor.lastDecision)
+        .toEqual({ at: evening + idleInterval, reason: 'no-sharing-plan' });
+      due = true;
       expect(h.publish).toHaveBeenCalledOnce();
       await companionAutonomousSettings(botId, { greeting: true });
       vi.setSystemTime(evening + 2 * idleInterval);
@@ -319,6 +381,8 @@ it.skipIf(process.platform !== 'darwin' && process.platform !== 'win32')('uses t
       await engine.tick();
       expect(h.publish).toHaveBeenCalledTimes(2);
       expect(h.log).toHaveBeenCalledWith('Autonomous companion decision', expect.objectContaining({ reason: 'delivered' }));
+      expect((await companionAutonomousSettings(botId)).monitor.lastDecision)
+        .toEqual({ at: evening + 2 * idleInterval, reason: 'delivered' });
       engine.stop();
       engine = startCompanionAutonomous(takeEveryTick);
       await engine.tick();

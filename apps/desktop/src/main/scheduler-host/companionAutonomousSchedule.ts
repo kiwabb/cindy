@@ -47,6 +47,11 @@ async function readSchedule(file: string): Promise<number | null> {
   return nextAt as number;
 }
 
+/** Read only the saved schedule; observing it must never initialize or advance it. */
+export async function readAutonomousSchedule(root: string, botId: string): Promise<number | null> {
+  return readSchedule(statePath(root, botId));
+}
+
 async function writeSchedule(file: string, nextAt: number): Promise<void> {
   const temporary = `${file}.${randomUUID()}.tmp`;
   const handle = await fs.open(temporary, 'wx', 0o600);
