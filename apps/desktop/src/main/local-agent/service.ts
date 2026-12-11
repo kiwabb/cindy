@@ -10,6 +10,8 @@ import {
   ownerScopedUserDataPath,
 } from '../appSessionState.js';
 import { getDesktopProviderService } from '../maker-host/createDesktopProviderService.js';
+import { companionAutonomousSettings, debugCompanionOutreachOnce } from '../scheduler-host/companionOutreachHost.js';
+import { readBotSettingsProfile } from '../localDb/ipc/bots.js';
 import { createLogger } from '../logger.js';
 import { t } from '../i18n.desktop.js';
 import { throwIpcError } from '../utils/ipcValidate.js';
@@ -143,6 +145,28 @@ export function installLocalAgentHost(maker: Maker): void {
         if (scopeNow() !== scope) throw new LocalAgentError('UNAUTHORIZED', 'Cindy 当前账号已更改，请重新连接。');
         return [...localModels, ...remoteModels]
           .map((model, index) => ({ ...model, isDefault: index === 0 }));
+      },
+      async debugCompanion(botId, owner, client, signal) {
+        if (scopeNow() !== scope || path.basename(ownerScopedUserDataPath()) !== owner)
+          throw new LocalAgentError('UNAUTHORIZED', 'Cindy 当前账号与监控选中的账号不一致。');
+        const [settings, profile] = await Promise.all([companionAutonomousSettings(botId), readBotSettingsProfile(botId)]);
+        if (scopeNow() !== scope || !settings.canEdit || !profile.enabled)
+          throw new LocalAgentError('UNAUTHORIZED', '此伙伴不在当前账号的本机运行。');
+        const confirmed = await confirmLocalAgent({
+          title: t('localAgent.companionDebugTitle'),
+          message: t('localAgent.companionDebugMessage')
+            .replaceAll('{{app}}', () => client.name)
+            .replaceAll('{{bot}}', () => profile.name),
+          detail: t('localAgent.companionDebugDetail'),
+          confirmText: t('localAgent.companionDebugConfirm'),
+          cancelText: t('localAgent.cancel'),
+        }, signal);
+        if (signal?.aborted)
+          throw new LocalAgentError('UNAUTHORIZED', '连接授权已撤销或账号已更改。');
+        if (!confirmed) return { status: 'skipped', reason: 'cancelled' };
+        if (scopeNow() !== scope || path.basename(ownerScopedUserDataPath()) !== owner)
+          throw new LocalAgentError('UNAUTHORIZED', 'Cindy 当前账号与监控选中的账号不一致。');
+        return debugCompanionOutreachOnce(botId, signal);
       },
       async approve(signal, client) {
         const approved = await confirmLocalAgent(

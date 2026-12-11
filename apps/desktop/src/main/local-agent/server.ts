@@ -107,6 +107,9 @@ export interface LocalAgentServerDeps {
   scope(): string;
   models(): Promise<LocalAgentModel[]>;
   approve(signal: AbortSignal, client: LocalAgentClientIdentity): Promise<boolean>;
+  /** An explicit, separately confirmed local-only companion debug action. Never a session tool.
+   * The server-owned signal retires this request when its exact grant is revoked. */
+  debugCompanion?(botId: string, owner: string, client: LocalAgentClientIdentity, signal: AbortSignal): Promise<{ status: 'published' | 'skipped'; reason: string }>;
   open(
     input: LocalAgentOpen,
     bridge: { url: string; token: string; emit(event: unknown): void },
@@ -267,6 +270,11 @@ export async function createLocalAgentServer(deps: LocalAgentServerDeps) {
   const pairs = new Map<string, Pair>();
   const runs = new Map<string, Run>();
   const dedup = new Map<string, { fingerprint: string; result: Promise<unknown> }>();
+  const debugRequests = new Map<Grant, Set<AbortController>>();
+  const cancelDebugRequests = (grant?: Grant) => {
+    for (const [owner, requests] of debugRequests)
+      if (!grant || owner === grant) for (const request of requests) request.abort();
+  };
   const clients = new Map<string, { high: number; seen: number }>();
   // Reclaimed process nonces are refused rather than forgotten: a late retry under one
   // of them must not re-run a side effect whose dedup record was dropped.
@@ -403,8 +411,10 @@ export async function createLocalAgentServer(deps: LocalAgentServerDeps) {
   const revoke = async (id: string) => {
     const found = grants.some((grant) => grant.id === id && grant.scope === deps.scope());
     if (!found) return false;
-    // Remove authority before awaiting disk or runtime cleanup. Other grants stay live.
+    // Remove authority and retire outstanding prompts/actions before any await.
+    const revoked = grants.filter((grant) => grant.id === id);
     grants = grants.filter((grant) => grant.id !== id);
+    for (const grant of revoked) cancelDebugRequests(grant);
     bindings = Object.fromEntries(
       Object.entries(bindings).filter(([, binding]) => binding.owner !== id),
     );
@@ -432,6 +442,33 @@ export async function createLocalAgentServer(deps: LocalAgentServerDeps) {
     grant: Grant,
   ): Promise<unknown> => {
     assertGrant(grant);
+    if (method === 'companion/debug-once') {
+      if (!deps.debugCompanion) throw new LocalAgentError('METHOD_UNSUPPORTED', '当前 Cindy 不支持主动私聊调试。');
+      const botId = text(p.botId, 128);
+      const owner = text(p.owner, 255);
+      if (!/^[a-z0-9][a-z0-9_-]{0,127}$/i.test(botId) ||
+          !/^[a-zA-Z0-9._-]{1,255}$/.test(owner) || owner === '.' || owner === '..' ||
+          Object.keys(p).some(key => key !== 'botId' && key !== 'owner'))
+        throw new LocalAgentError('INVALID_REQUEST', '伙伴或账号编号无效。');
+      const controller = new AbortController();
+      let requests = debugRequests.get(grant);
+      if (!requests) {
+        requests = new Set();
+        debugRequests.set(grant, requests);
+      }
+      requests.add(controller);
+      try {
+        assertGrant(grant);
+        const result = await deps.debugCompanion(botId, owner, grant.client, controller.signal);
+        // Once the scheduler has started, revocation cannot establish whether it sent.
+        if (closing || !grants.includes(grant) || grant.scope !== deps.scope())
+          throw new LocalAgentError('OUTCOME_UNKNOWN', '连接授权已撤销；主动私聊可能已发送，请在 Cindy 中检查聊天。');
+        return result;
+      } finally {
+        requests.delete(controller);
+        if (!requests.size) debugRequests.delete(grant);
+      }
+    }
     if (method === 'models') {
       const models = await deps.models();
       assertGrant(grant);
@@ -815,6 +852,7 @@ export async function createLocalAgentServer(deps: LocalAgentServerDeps) {
             },
             methods: [
               'models',
+              ...(deps.debugCompanion ? ['companion/debug-once'] : []),
               'session/open',
               'send',
               'steer',
@@ -994,6 +1032,7 @@ export async function createLocalAgentServer(deps: LocalAgentServerDeps) {
     revoke,
     async revokeAll() {
       grants = [];
+      cancelDebugRequests();
       bindings = {};
       for (const pair of pairs.values()) pair.consent?.abort();
       pairs.clear();
@@ -1008,6 +1047,7 @@ export async function createLocalAgentServer(deps: LocalAgentServerDeps) {
     },
     async close() {
       closing = true;
+      cancelDebugRequests();
       clearInterval(sweep);
       for (const pair of pairs.values()) pair.consent?.abort();
       pairs.clear();

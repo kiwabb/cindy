@@ -596,6 +596,10 @@ describe.skipIf(!piAvailable)('PiAgent integration (real pi binary + fake gatewa
       expect(path.basename(stage.forkPath)).toMatch(/^cindy-companion-[0-9a-f]{32}\.jsonl$/);
       const transcript = readFileSync(stage.forkPath, 'utf8').trimEnd().split('\n').map(line => JSON.parse(line));
       expect(transcript[0].parentSession).toBe(before.path);
+      const nativePatch = transcript.find(entry => entry.type === 'message' && entry.message?.role === 'system' &&
+        entry.id === transcript.find(row => row.id === stage.triggerEntryId)?.parentId);
+      expect(stage.systemPatchHash).toBe(nativePatch
+        ? createHash('sha256').update(JSON.stringify(nativePatch.message)).digest('hex') : null);
       expect(transcript.find(entry => entry.id === stage.triggerEntryId)?.message.role).toBe('user');
       expect(transcript.find(entry => entry.id === stage.assistantEntryId)?.message.role).toBe('assistant');
       expect(transcript.find(entry => entry.id === stage.forkLeafId)).toMatchObject({
@@ -754,6 +758,10 @@ describe.skipIf(!piAvailable)('PiAgent integration (real pi binary + fake gatewa
       expect(rows[0]).not.toHaveProperty('parentSession');
       expect(rows.filter(entry => entry.type === 'message' && entry.message.role === 'user')).toHaveLength(1);
       expect(rows.find(entry => entry.id === stage.triggerEntryId)?.message.role).toBe('user');
+      const nativePatch = rows.find(entry => entry.type === 'message' && entry.message?.role === 'system' &&
+        entry.id === rows.find(row => row.id === stage.triggerEntryId)?.parentId);
+      expect(stage.systemPatchHash).toBe(nativePatch
+        ? createHash('sha256').update(JSON.stringify(nativePatch.message)).digest('hex') : null);
       expect(rows.find(entry => entry.id === stage.assistantEntryId)?.message.role).toBe('assistant');
       expect(rows.find(entry => entry.id === stage.forkLeafId)).toMatchObject({
         type: 'context_edit', targetId: stage.triggerEntryId, replacement: null,

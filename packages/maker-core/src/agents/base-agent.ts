@@ -2585,6 +2585,8 @@ export interface CompanionProactiveStage {
   forkLeafId: string;
   triggerEntryId: string;
   assistantEntryId: string;
+  /** SHA-256 of the native Pi system patch message, or null when Pi emitted none. */
+  systemPatchHash: string | null;
   text: string;
   /** Host calls only after proving this branch was not adopted. */
   discard(): Promise<void>;

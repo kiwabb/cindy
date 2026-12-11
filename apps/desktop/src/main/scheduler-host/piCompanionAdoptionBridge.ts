@@ -121,7 +121,7 @@ function createColdDependencies(options: PiCompanionColdBridgeOptions) {
       const args = {
         forkPath: candidate.fork.path, forkLeafId: candidate.fork.leaf,
         triggerEntryId: candidate.triggerEntryId, assistantEntryId: candidate.assistantEntryId,
-        responseHash: candidate.responseHash,
+        responseHash: candidate.responseHash, systemPatchHash: candidate.systemPatchHash,
       };
       const proof = candidate.source
         ? await readPiCompanionTranscriptProof({ ...args, sourcePath: candidate.source.path, sourceLeafId: candidate.source.leaf })
@@ -206,7 +206,7 @@ export function createPiCompanionAdoptionBridge(options: PiCompanionBridgeOption
             sourcePath: candidate.source.path, forkPath: candidate.fork.path,
             sourceLeafId: candidate.source.leaf, forkLeafId: candidate.fork.leaf,
             triggerEntryId: candidate.triggerEntryId, assistantEntryId: candidate.assistantEntryId,
-            responseHash: candidate.responseHash,
+            responseHash: candidate.responseHash, systemPatchHash: candidate.systemPatchHash,
           });
           ({ source, fork, forkContentVerified } = proof);
         } catch (error) {

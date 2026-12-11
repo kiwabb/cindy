@@ -7,7 +7,7 @@ import type { PiCompanionNativeVersion } from './piCompanionAdoption.js';
 
 export type PiTranscriptProofErrorCode = 'INVALID_PATH' | 'UNAVAILABLE' | 'CHANGED' | 'LINE_TOO_LARGE' | 'INVALID_TRANSCRIPT' | 'UNVERIFIED';
 type PiTranscriptProofStage = 'unspecified' | 'arguments' | 'branch' | 'parent' | 'source-prefix' |
-  'empty-header' | 'unexpected-entry' | 'trigger' | 'assistant' | 'edit' | 'trigger-edit' | 'missing-edit';
+  'empty-header' | 'unexpected-entry' | 'system-patch' | 'trigger' | 'assistant' | 'edit' | 'trigger-edit' | 'missing-edit';
 type EntryType = 'message' | 'compaction' | 'branch_summary' | 'custom_message' | 'label' | 'session_info' | 'other';
 type EntryRole = 'user' | 'assistant' | 'toolResult' | 'tool' | 'system' | 'developer' | 'custom' | 'other';
 type EntryPosition = 'before-trigger' | 'after-trigger' | 'after-assistant' | 'after-edit';
@@ -45,7 +45,7 @@ export class PiTranscriptProofError extends Error {
 }
 
 type Row = Record<string, unknown>;
-type Entry = { parent: string | null; digest: string; kind: 'other' | 'trigger' | 'assistant' | 'edit' | 'forbidden'; valid?: boolean; target?: string; replacement?: unknown; entryType?: EntryType; role?: EntryRole | null };
+type Entry = { parent: string | null; digest: string; kind: 'other' | 'trigger' | 'assistant' | 'edit' | 'system-patch' | 'forbidden'; patchHash?: string; valid?: boolean; target?: string; replacement?: unknown; entryType?: EntryType; role?: EntryRole | null };
 type Scan = { entries: Map<string, Entry>; parentSession: unknown; emptyHeaderValid: boolean; version: string };
 const MAX_LINE_BYTES = 8 * 1024 * 1024;
 const CHUNK_BYTES = 64 * 1024;
@@ -55,6 +55,22 @@ function object(value: unknown): Row | null {
   return value !== null && typeof value === 'object' && !Array.isArray(value) ? value as Row : null;
 }
 function validId(value: unknown): value is string { return typeof value === 'string' && value.length > 0 && value.length <= 512; }
+/** Pi v1.5.2 persists its section diff before the user trigger; not a free-form system turn. */
+function isNativeSystemPatch(message: Row | null): boolean {
+  if (!message || message.role !== 'system' || message.content !== '' ||
+      !Number.isFinite(message.timestamp) ||
+      Object.keys(message).some(key => !['role', 'content', 'sections', 'timestamp', 'toolsRemoved'].includes(key))) return false;
+  const sections = object(message.sections);
+  if (!sections || !Object.keys(sections).length ||
+      Object.entries(sections).some(([key, value]) => !/^[a-z][a-z0-9_-]*$/.test(key) ||
+        (value !== null && typeof value !== 'string'))) return false;
+  return message.toolsRemoved === undefined || (Array.isArray(message.toolsRemoved) &&
+    message.toolsRemoved.every(tool => {
+      const removed = object(tool);
+      return removed && Object.keys(removed).length === 1 &&
+        typeof removed.name === 'string' && removed.name.length > 0;
+    }));
+}
 function sameState(a: BigIntStats, b: BigIntStats): boolean {
   return a.isFile() && b.isFile() && a.nlink === 1n && b.nlink === 1n &&
     a.dev !== 0n && a.ino !== 0n && a.dev === b.dev && a.ino === b.ino &&
@@ -136,6 +152,11 @@ async function scan(file: OpenTranscript, expected?: { trigger: string; assistan
       entry.kind = 'assistant';
       entry.valid = row.type === 'message' && message?.role === 'assistant' && message.stopReason === 'stop' &&
         valid && text.trim().length > 0 && createHash('sha256').update(text, 'utf8').digest('hex') === expected.responseHash;
+    } else if (expected && row.type === 'message' && isNativeSystemPatch(object(row.message))) {
+      entry.kind = 'system-patch';
+      entry.patchHash = createHash('sha256').update(JSON.stringify(row.message)).digest('hex');
+      entry.entryType = 'message';
+      entry.role = 'system';
     } else if (row.type === 'context_edit') {
       entry.kind = 'edit';
       if (validId(row.targetId)) entry.target = row.targetId;
@@ -208,10 +229,12 @@ export async function readPiCompanionNativeVersion({ path: filePath, leaf }: { p
 export async function readPiCompanionTranscriptProof(input: {
   sourcePath: string; forkPath: string; sourceLeafId: string | null; forkLeafId: string;
   triggerEntryId: string; assistantEntryId: string; responseHash: string;
+  systemPatchHash?: string | null;
 }): Promise<{ source: PiCompanionNativeVersion; fork: PiCompanionNativeVersion; forkContentVerified: true }> {
   if ((input.sourceLeafId !== null && !validId(input.sourceLeafId)) || !validId(input.forkLeafId) ||
       !validId(input.triggerEntryId) || !validId(input.assistantEntryId) || input.triggerEntryId === input.assistantEntryId ||
-      typeof input.responseHash !== 'string' || !/^[a-f0-9]{64}$/.test(input.responseHash)) fail('UNVERIFIED', 'arguments');
+      typeof input.responseHash !== 'string' || !/^[a-f0-9]{64}$/.test(input.responseHash) ||
+      (input.systemPatchHash != null && !/^[a-f0-9]{64}$/.test(input.systemPatchHash))) fail('UNVERIFIED', 'arguments');
   if (path.dirname(input.sourcePath) !== path.dirname(input.forkPath) || input.sourcePath === input.forkPath) fail('INVALID_PATH');
   // The fork is the DB-authorized file during recovery. Do not touch the
   // journal's source path until its parent relationship has been established.
@@ -228,18 +251,29 @@ export async function readPiCompanionTranscriptProof(input: {
     if (forkBranch.length <= sourceBranch.length ||
         sourceBranch.some(([id, entry], i) => forkBranch[i]?.[0] !== id || forkBranch[i]?.[1].digest !== entry.digest)) fail('UNVERIFIED', 'source-prefix');
     let state: 'before' | 'trigger' | 'assistant' | 'edited' = 'before';
-    for (const [, entry] of forkBranch.slice(sourceBranch.length)) {
+    let systemPatched = false;
+    let patchId: string | null = null;
+    for (const [id, entry] of forkBranch.slice(sourceBranch.length)) {
       if (entry.kind === 'forbidden') fail('UNVERIFIED', 'unexpected-entry', {
         entryType: entry.entryType!, role: entry.role ?? null, position: entryPosition(state),
       });
-      if (entry.kind === 'trigger') {
+      if (entry.kind === 'system-patch') {
+        if (state !== 'before' || systemPatched) fail('UNVERIFIED', 'unexpected-entry', {
+          entryType: 'message', role: 'system', position: entryPosition(state),
+        });
+        if (!input.systemPatchHash || entry.patchHash !== input.systemPatchHash) fail('UNVERIFIED', 'system-patch');
+        systemPatched = true;
+        patchId = id;
+      } else if (entry.kind === 'trigger') {
         if (state !== 'before' || !entry.valid) fail('UNVERIFIED', 'trigger');
+        if (patchId && entry.parent !== patchId) fail('UNVERIFIED', 'system-patch');
         state = 'trigger';
       } else if (entry.kind === 'assistant') {
         if (state !== 'trigger' || !entry.valid) fail('UNVERIFIED', 'assistant');
         state = 'assistant';
       } else if (entry.kind === 'edit') {
         if (!entry.valid) fail('UNVERIFIED', 'edit');
+        if (patchId && entry.target === patchId) fail('UNVERIFIED', 'system-patch');
         if (entry.target === input.assistantEntryId) fail('UNVERIFIED', 'edit');
         if (entry.target === input.triggerEntryId) {
           if (entry.replacement !== null || (state !== 'assistant' && state !== 'edited')) fail('UNVERIFIED', 'trigger-edit');
@@ -247,6 +281,7 @@ export async function readPiCompanionTranscriptProof(input: {
         }
       }
     }
+    if (systemPatched !== !!input.systemPatchHash) fail('UNVERIFIED', 'system-patch');
     if (state !== 'edited') fail('UNVERIFIED', 'missing-edit');
     await Promise.all([checkUnchanged(source), checkUnchanged(fork)]);
     return {
@@ -265,21 +300,33 @@ export async function readPiCompanionTranscriptProof(input: {
 /** Proves a native new-session fork without manufacturing an empty source file. */
 export async function readPiCompanionEmptyTranscriptProof(input: {
   forkPath: string; forkLeafId: string; triggerEntryId: string; assistantEntryId: string; responseHash: string;
+  systemPatchHash?: string | null;
 }): Promise<{ fork: PiCompanionNativeVersion; forkContentVerified: true }> {
   if (!validId(input.forkLeafId) || !validId(input.triggerEntryId) || !validId(input.assistantEntryId) ||
       input.triggerEntryId === input.assistantEntryId || typeof input.responseHash !== 'string' ||
-      !/^[a-f0-9]{64}$/.test(input.responseHash)) fail('UNVERIFIED', 'arguments');
+      !/^[a-f0-9]{64}$/.test(input.responseHash) ||
+      (input.systemPatchHash != null && !/^[a-f0-9]{64}$/.test(input.systemPatchHash))) fail('UNVERIFIED', 'arguments');
   const fork = await openTranscript(input.forkPath);
   try {
     const data = await scan(fork, { trigger: input.triggerEntryId, assistant: input.assistantEntryId, responseHash: input.responseHash });
     if (!data.emptyHeaderValid) fail('UNVERIFIED', 'empty-header');
     let state: 'before' | 'trigger' | 'assistant' | 'edited' = 'before';
-    for (const [, entry] of branch(data.entries, input.forkLeafId)) {
+    let systemPatched = false;
+    let patchId: string | null = null;
+    for (const [id, entry] of branch(data.entries, input.forkLeafId)) {
       if (entry.kind === 'forbidden') fail('UNVERIFIED', 'unexpected-entry', {
         entryType: entry.entryType!, role: entry.role ?? null, position: entryPosition(state),
       });
-      if (entry.kind === 'trigger') {
+      if (entry.kind === 'system-patch') {
+        if (state !== 'before' || systemPatched) fail('UNVERIFIED', 'unexpected-entry', {
+          entryType: 'message', role: 'system', position: entryPosition(state),
+        });
+        if (!input.systemPatchHash || entry.patchHash !== input.systemPatchHash) fail('UNVERIFIED', 'system-patch');
+        systemPatched = true;
+        patchId = id;
+      } else if (entry.kind === 'trigger') {
         if (state !== 'before' || !entry.valid) fail('UNVERIFIED', 'trigger');
+        if (patchId && entry.parent !== patchId) fail('UNVERIFIED', 'system-patch');
         state = 'trigger';
       } else if (entry.kind === 'assistant') {
         if (state !== 'trigger' || !entry.valid) fail('UNVERIFIED', 'assistant');
@@ -290,6 +337,7 @@ export async function readPiCompanionEmptyTranscriptProof(input: {
         state = 'edited';
       }
     }
+    if (systemPatched !== !!input.systemPatchHash) fail('UNVERIFIED', 'system-patch');
     if (state !== 'edited') fail('UNVERIFIED', 'missing-edit');
     await checkUnchanged(fork);
     return { fork: { path: fork.path, leaf: input.forkLeafId, version: data.version }, forkContentVerified: true };

@@ -288,6 +288,40 @@ it('cold-recovers an already committed receipt without replaying the commit', as
   expect(h.state.restoreCount).toBe(0);
 });
 
+// A live Pi witness must survive the journal and remain binding during cold recovery.
+// Tier: unit; real fork JSONL and the production cold bridge.
+it.each([false, true])('cold recovery %s a native section patch whose content changes after staging', async tampered => {
+  const h = await fixture();
+  const rows = (await fs.readFile(h.forkPath, 'utf8')).trimEnd().split('\n').map(line => JSON.parse(line));
+  const patch = { type: 'message', id: 'system-patch', parentId: 'base', message: {
+    role: 'system', content: '', sections: { preamble: 'Pi identity' }, timestamp: 1740000000000,
+  } };
+  rows.splice(2, 0, patch);
+  rows[3].parentId = patch.id;
+  const fork = lines(rows);
+  await fs.writeFile(h.forkPath, fork);
+  h.candidate.systemPatchHash = sha(JSON.stringify(patch.message));
+  h.candidate.fork.version = sha(fork);
+  h.options.commit = async (_candidate, _runtime, response) => {
+    h.state.commitCount++;
+    h.state.row = { sdkSessionId: h.candidate.fork.path, sessionAgentKind: 'pi', messageId: 'message',
+      role: 'assistant', agentKind: 'pi', content: response };
+    h.state.ownerCurrent = false;
+    throw Error('lost reply');
+  };
+  expect(await h.bridge().attempt(h.candidate)).toEqual({ status: 'blocked' });
+  h.state.ownerCurrent = true;
+  h.state.live = null;
+  h.options.observe = async () => { throw Error('cold recovery must not observe a runtime'); };
+  vi.spyOn(process, 'kill').mockImplementation(() => { throw Object.assign(new Error('gone'), { code: 'ESRCH' }); });
+  if (tampered) {
+    patch.message.sections.preamble = 'Forged recovery instruction';
+    await fs.writeFile(h.forkPath, lines(rows));
+  }
+  expect(await h.bridge().recoverCold('session', 'attempt')).toEqual({ status: tampered ? 'blocked' : 'committed' });
+  expect(h.state.commitCount).toBe(1);
+});
+
 it('cold recovery retains the journal if transcript content or owner changes', async () => {
   const h = await fixture();
   h.state.loseSwitchReply = true;

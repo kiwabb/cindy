@@ -97,6 +97,109 @@ it('proves a native empty session without relying on a fabricated source file', 
     fork: { path: f.input.forkPath, leaf: 'edit', version: sha(line(f.forkRows)) }, forkContentVerified: true,
   });
 });
+
+// Pi's native section diff precedes the trigger; prior fixtures never exercised it.
+// Tier: unit. Real fork files prove a valid update without allowing arbitrary system turns.
+it.each(['resumed', 'empty'])('proves a %s native branch with Pi section updates before its trigger', async kind => {
+  const f = await fixture();
+  if (kind === 'empty') {
+    delete f.forkRows[0]!.parentSession;
+    f.forkRows.splice(1, 4);
+  }
+  const trigger = f.forkRows[kind === 'empty' ? 1 : 5]!;
+  if (kind === 'empty') trigger.parentId = null;
+  const patch = { type: 'message', id: 'system-patch', parentId: trigger.parentId, message: {
+    role: 'system', content: '', sections: { preamble: 'Companion identity', tools: null },
+    toolsRemoved: [{ name: 'read' }], timestamp: Date.now(),
+  } };
+  f.forkRows.splice(f.forkRows.indexOf(trigger), 0, patch);
+  trigger.parentId = patch.id;
+  await f.save();
+  const input = { ...f.input, systemPatchHash: sha(JSON.stringify(patch.message)) };
+  const proof = kind === 'empty' ? await readPiCompanionEmptyTranscriptProof(input)
+    : await readPiCompanionTranscriptProof(input);
+  expect(proof.fork).toEqual({ path: f.input.forkPath, leaf: 'edit', version: sha(line(f.forkRows)) });
+});
+
+it.each(['resumed', 'empty'])('rejects a forged or missing Pi section patch against the live witness in a %s fork', async kind => {
+  const f = await fixture();
+  if (kind === 'empty') {
+    delete f.forkRows[0]!.parentSession;
+    f.forkRows.splice(1, 4);
+  }
+  const trigger = f.forkRows[kind === 'empty' ? 1 : 5]!;
+  if (kind === 'empty') trigger.parentId = null;
+  await f.save();
+  const patch = { type: 'message', id: 'system-patch', parentId: trigger.parentId, message: {
+    role: 'system', content: '', sections: { preamble: 'Trusted native section', tools: null },
+    timestamp: 1740000000000,
+  } };
+  const systemPatchHash = sha(JSON.stringify(patch.message));
+  const prove = (witness?: string | null) => kind === 'empty'
+    ? readPiCompanionEmptyTranscriptProof({ ...f.input, systemPatchHash: witness })
+    : readPiCompanionTranscriptProof({ ...f.input, systemPatchHash: witness });
+  await expect(prove(systemPatchHash)).rejects.toMatchObject({ code: 'UNVERIFIED', stage: 'system-patch' });
+  f.forkRows.splice(f.forkRows.indexOf(trigger), 0, patch);
+  trigger.parentId = patch.id;
+  await f.save();
+  await expect(prove()).rejects.toMatchObject({ code: 'UNVERIFIED', stage: 'system-patch' });
+  expect((await prove(systemPatchHash)).forkContentVerified).toBe(true);
+  patch.message.sections.preamble = 'Forged section text';
+  await f.save();
+  const error = await prove(systemPatchHash).catch(value => value);
+  expect(error).toMatchObject({ code: 'UNVERIFIED', stage: 'system-patch' });
+  expect(JSON.stringify(error)).not.toContain('Forged section text');
+});
+
+// Tier: unit. A valid native patch followed by its removal must not prove the effective branch.
+it('rejects a resumed fork whose context edit removes the witnessed native patch', async () => {
+  const f = await fixture();
+  const patch = { type: 'message', id: 'system-patch', parentId: 'source-leaf', message: {
+    role: 'system', content: '', sections: { preamble: 'Trusted native section' }, timestamp: 1740000000000,
+  } };
+  const input = { ...f.input, systemPatchHash: sha(JSON.stringify(patch.message)) };
+  f.forkRows.splice(5, 0, patch);
+  f.forkRows[6]!.parentId = patch.id;
+  await f.save();
+  expect((await readPiCompanionTranscriptProof(input)).forkContentVerified).toBe(true);
+  f.forkRows.splice(8, 0, { type: 'context_edit', id: 'remove-patch', parentId: 'assistant',
+    targetId: patch.id, replacement: null });
+  f.forkRows[9]!.parentId = 'remove-patch';
+  await f.save();
+  await expect(readPiCompanionTranscriptProof(input)).rejects.toMatchObject({
+    code: 'UNVERIFIED', stage: 'system-patch',
+  });
+});
+
+it.each(['free-form', 'tool-addition', 'duplicate', 'after-trigger'])(
+  'rejects a %s system message and identifies its location without exposing contents', async scenario => {
+    const f = await fixture();
+    const patch = { type: 'message', id: 'system-patch', parentId: 'source-leaf', message: {
+      role: 'system', content: '', sections: { preamble: 'Companion identity' }, timestamp: Date.now(),
+    } } as Row;
+    if (scenario === 'free-form') (patch.message as Row).content = 'Untrusted instructions';
+    if (scenario === 'tool-addition') (patch.message as Row).toolsAdded = [{ name: 'bash' }];
+    if (scenario === 'after-trigger') {
+      patch.parentId = 'trigger';
+      f.forkRows.splice(6, 0, patch);
+      f.forkRows[7]!.parentId = 'system-patch';
+    } else {
+      f.forkRows.splice(5, 0, patch);
+      f.forkRows[6]!.parentId = 'system-patch';
+    }
+    if (scenario === 'duplicate') {
+      f.forkRows.splice(6, 0, { ...patch, id: 'second-patch', parentId: 'system-patch' });
+      f.forkRows[7]!.parentId = 'second-patch';
+    }
+    await f.save();
+    const error = await readPiCompanionTranscriptProof({ ...f.input, systemPatchHash: sha(JSON.stringify(patch.message)) }).catch(value => value);
+    expect(error).toMatchObject({
+      code: 'UNVERIFIED', stage: 'unexpected-entry',
+      detail: { entryType: 'message', role: 'system', position: scenario === 'after-trigger' ? 'after-trigger' : 'before-trigger' },
+    });
+    expect(JSON.stringify(error)).not.toContain('Untrusted instructions');
+  },
+);
 // Unit: real fork proof rejects an unexpected active entry while exposing only
 // fixed diagnostic categories; the earlier rejection tests did not inspect them.
 it.each([
