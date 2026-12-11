@@ -743,6 +743,7 @@ import type {
 } from '@cindy/maker-shared/device-link-contract';
 import {
   REMOTE_MEDIA_NEVER_EXPIRES,
+  isCompanionRemoteMediaUrl,
   localCopyResolvedMedia,
   resolveMobileRemoteMedia,
   type MobileRemoteMediaPresignResult,
@@ -2098,6 +2099,7 @@ function SessionScreenContent({ beforeSessionSwitchRef, newSessionActionRef }: S
         hooks?: RemoteMediaResolveHooks,
       ) => {
         const deps = remoteMediaDepsRef.current;
+        const companionRemote = isCompanionRemoteMediaUrl(media.url);
         const diskCache = remoteMediaDiskCacheRef.current;
         // 命名空间键与 deps 同一时刻捕获(首个 await 之前):切设备/账号时在飞的
         // 取件按旧 deps 取到的字节必须落进旧命名空间,await 之后再算键会把上一
@@ -2107,7 +2109,7 @@ function SessionScreenContent({ beforeSessionSwitchRef, newSessionActionRef }: S
         // 查找带裸键兜底——原图字节既已在盘上,缩略图直接用它,不再二次下载。
         const bareDiskSource = diskCacheSourceOf(media.url);
         const diskSource = (media.thumbnail ? 'thumb\u0000' : '') + bareDiskSource;
-        if (media.kind === 'image' && !opts?.skipCache && diskCache) {
+        if (media.kind === 'image' && !companionRemote && !opts?.skipCache && diskCache) {
           const hit =
                 (await diskCache.lookup(diskSource).catch(() => null))
             ?? (media.thumbnail ? await diskCache.lookup(bareDiskSource).catch(() => null) : null);
@@ -2127,7 +2129,7 @@ function SessionScreenContent({ beforeSessionSwitchRef, newSessionActionRef }: S
         let retainedImage = false;
         const resolved = await resolveMobileRemoteMedia(media, {
           fetchRemoteMedia: deps.maker.fetchRemoteMedia,
-          ...(diskCache ? { retainLocalImage: async (image: MobileResolvedRemoteMedia) => {
+          ...(!companionRemote && diskCache ? { retainLocalImage: async (image: MobileResolvedRemoteMedia) => {
             const stored = await diskCache.store(bareDiskSource, image.url, image.mimeType, image.size);
             const copy = stored ? await diskCache.lookup(bareDiskSource) : null;
             if (!copy) throw new Error('IMAGE_CACHE_FAILED');
@@ -2145,11 +2147,11 @@ function SessionScreenContent({ beforeSessionSwitchRef, newSessionActionRef }: S
             '/api/device-link/media/presign-get',
             { baseUrl: deviceLinkMediaApiBaseUrl(ossKey), method: 'POST', body: { key: ossKey } },
           ),
-        }, { ...opts, ...(media.thumbnail ? { thumbnail: true } : {}) });
+        }, { ...opts, ...(companionRemote ? { skipCache: true } : {}), ...(media.thumbnail ? { thumbnail: true } : {}) });
         // inline 缩略图:字节已随回包到手(data URI 可直接渲染),落盘后换 file://
         // 引用(data URI 常驻队列缓存吃内存,且 RN Image 对超长 uri 不友好)。
         // 无在世 OSS 对象,不进 pendingDiskStores 的 DELETE 编排。
-        if (resolved.inlineBase64 && diskCache) {
+        if (resolved.inlineBase64 && diskCache && !companionRemote) {
           await diskCache.storeBytes(diskSource, resolved.inlineBase64, resolved.mimeType).catch(() => undefined);
           const hit = await diskCache.lookup(diskSource).catch(() => null);
           return {
@@ -2163,7 +2165,7 @@ function SessionScreenContent({ beforeSessionSwitchRef, newSessionActionRef }: S
             previewable: resolved.previewable,
           };
         }
-        if (media.kind === 'image' && resolved.previewable && diskCache && !retainedImage) {
+        if (media.kind === 'image' && resolved.previewable && diskCache && !retainedImage && !companionRemote) {
           // 登记落盘 promise(按 ossKey):退屏 DELETE 会先等它结束再删对象。
           // 传 size:超出缓存预算的对象直接跳过落盘,不白下载整个对象。
           // 走到这里的都是完整原图字节(inline 缩略图已在上面 return):即便请求方
@@ -11314,6 +11316,8 @@ function SessionScreenContent({ beforeSessionSwitchRef, newSessionActionRef }: S
                     onReadTextFilePreview={maker.fs.readTextFilePreview}
                     onReleaseRemoteMedia={releaseRemoteMedia}
                     onResolveRemoteMedia={resolveRemoteMedia}
+                    companionMediaAvailable={status === 'online' && targetAvailableForDispatch === true
+                      && !isDeviceAccessRevoked && !isSharedTaskPeer(deviceId)}
                     onShareImage={shareLightboxImage}
                     imageAnnotation={composerAnnotations.chatAnnotation}
                     queueFooter={

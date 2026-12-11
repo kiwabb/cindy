@@ -4,10 +4,12 @@ import { createHash, randomUUID } from 'node:crypto';
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import { app } from 'electron';
-import { and, desc, eq, gte, inArray, isNull, lt, lte, ne, or, sql } from 'drizzle-orm';
+import { and, desc, eq, gte, inArray, isNull, lt, ne, or, sql } from 'drizzle-orm';
 import type { DeviceLinkDeviceView } from '../../shared/deviceLinkIpc.js';
 import { activeOwnerScopeKey, ownerScopedUserDataPath } from '../appSessionState.js';
 import { isPersonalSharedSchema155 } from '../cindy-make/personalSharedSchema.js';
+import { readCompanionVoiceProjection } from '../companion-media/voice.desktop.js';
+import { readCompanionPhotoProjection } from '../companion-media/photoProjection.desktop.js';
 import { executePersonalLegacyBotMemory } from '../companion-state/personalLegacyMemoryStore.desktop.js';
 import { requestBotRuntimeEpochRefresh } from '../maker-ipc/botRuntimeEpochRefreshSignal.js';
 import { atomicWriteFileSync, readAtomicFileSync } from '../utils/atomicWriteFile.js';
@@ -44,8 +46,8 @@ import { companionHomes, inactiveCompanionCopyIds } from './homes.js';
 import { createMcpServerNamesReader } from './mcpServerNames.js';
 import { companionHasLocalData } from './localData.js';
 import { companionCapabilitiesPatch, portableCompanionCapabilities, type CompanionArrivalNotice } from './capabilities.js';
-import { MIRROR_ATTACHMENT_MAX_BYTES, type CompanionMirrorCursor, type CompanionMirrorRow } from './mirror.js';
-import { replyArtifactAttachments, replyTextWithFiles } from './replyArtifacts.js';
+import { MIRROR_ATTACHMENT_MAX_BYTES, type CompanionMirrorAttachment, type CompanionMirrorCursor, type CompanionMirrorRow } from './mirror.js';
+import { REPLY_ARTIFACTS_MAX, replyArtifactAttachments, replyTextWithFiles } from './replyArtifacts.js';
 import { mirrorColumns, readTurnImageUrls, visibleRows } from './turnImages.js';
 import type { CompanionCloudHost } from './runtime.js';
 import { createCompanionCloudState } from './state.js';
@@ -564,13 +566,40 @@ export function createCompanionCloudHost(input: {
     },
     rowsAfter: (sessionId, cursor, limit) => samplingRows(sessionId, () => readMirrorRowsAfter(sessionId, cursor, limit)),
     latestRows: (sessionId, limit, options) => samplingRows(sessionId, () => readLatestMirrorRows(sessionId, limit, options)),
-    replyAttachments: (_botId, sessionId, row, text) => replyArtifactAttachments(row, text, sessionId, {
-      roots: readTaskFileRoots,
-      blob: readReplyBlob,
-      turnImages: (sessionId, row) => readTurnImageUrls(getDbClient().drizzle, sessionId, row),
-      maxBytes: MIRROR_ATTACHMENT_MAX_BYTES,
-      ...(input.log ? { log: input.log } : {}),
-    }),
+    replyAttachments: async (_botId, sessionId, row, text) => {
+      const owner = activeOwnerScopeKey();
+      const client = getDbClient();
+      const current = () => activeOwnerScopeKey() === owner && getDbClient() === client;
+      const files = await replyArtifactAttachments(row, text, sessionId, {
+        roots: readTaskFileRoots,
+        blob: readReplyBlob,
+        turnImages: (sessionId, row) => readTurnImageUrls(client.drizzle, sessionId, row),
+        maxBytes: MIRROR_ATTACHMENT_MAX_BYTES,
+        ...(input.log ? { log: input.log } : {}),
+      });
+      if (!current()) return [];
+      const projection = { sessionId, clientId: row.clientId, isCurrent: current, authorizeAttachment: current };
+      const [photo, voice] = await Promise.all([
+        readCompanionPhotoProjection(projection), readCompanionVoiceProjection(projection),
+      ]);
+      if (!current() || (photo && photo.messageId !== row.id) || (voice && voice.messageId !== row.id)) return [];
+      const media: CompanionMirrorAttachment[] = [];
+      if (photo) media.push({ id: `${row.id}:photo`, name: 'fictional-scene.' + photo.url.split('.').pop(),
+        category: 'image', mimeType: photo.mimeType, size: photo.size, url: photo.url, path: null,
+        assertCurrent: async () => {
+          if (!current() || (await readCompanionPhotoProjection(projection))?.receipt !== photo.receipt || !current()) {
+            throw new Error('COMPANION_PHOTO_REVOKED');
+          }
+        } });
+      if (voice) media.push({ id: `${row.id}:voice`, name: 'spoken-message.' + voice.url.split('.').pop(),
+        category: 'file', mimeType: voice.mimeType, size: voice.size, url: voice.url, path: null,
+        assertCurrent: async () => {
+          if (!current() || (await readCompanionVoiceProjection(projection))?.receipt !== voice.receipt || !current()) {
+            throw new Error('COMPANION_VOICE_REVOKED');
+          }
+        } });
+      return [...media, ...files].slice(0, REPLY_ARTIFACTS_MAX);
+    },
     deliverToCanonical: input.deliverToCanonical,
     onLocalChange: onBotRemoteResourceChanged,
     materializer: createMaterializer(input),

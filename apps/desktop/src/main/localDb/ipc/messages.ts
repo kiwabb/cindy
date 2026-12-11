@@ -1,4 +1,4 @@
-import { preserveCompanionVoiceMeta } from '../companionVoiceMeta.js';
+import { preserveCompanionMediaMeta } from '../companionVoiceMeta.js';
 import type { ScenePublicationWindow } from '../../companion-life-context/publicationWindow.js';
 import { COMPANION_MEDIA_CLIENT_PREFIX } from '../../../shared/companionMediaReceipt.js';
 import { projectHandoffPreview, type HandoffCoverage } from '../../maker-ipc/agentHandoff.js';
@@ -300,6 +300,9 @@ function stripHostMetadataFromIpc(meta: unknown): Record<string, unknown> | null
   delete value.companionPlanningReceipt;
   delete value.companionMedia;
   delete value.companionVoice;
+  delete value.companionPhoto;
+  delete value.companionPhotoAttempt;
+  delete value.companionMediaPending;
   delete value.autoReviewUserText;
   return value;
 }
@@ -691,7 +694,7 @@ export function registerMessageIpc(
         THEN json_set(${serialized ?? '{}'}, '$.autoReviewUserText', json_extract(${messages.agentMeta}, '$.autoReviewUserText'))
         ELSE ${serialized} END`;
       await db.update(messages).set({
-        agentMeta: preserveCompanionVoiceMeta(ownerEvidence),
+        agentMeta: preserveCompanionMediaMeta(ownerEvidence),
       }).where(and(eq(messages.sessionId, sid), eq(messages.clientId, cid)));
       owner.assertCurrent();
     },
@@ -1543,7 +1546,7 @@ export async function updateAgentMeta(
   const db = getDbClient().drizzle;
   await db
     .update(messages)
-    .set({ agentMeta: preserveCompanionVoiceMeta(sql`${agentMetaJson}`) })
+    .set({ agentMeta: preserveCompanionMediaMeta(sql`${agentMetaJson}`) })
     .where(and(eq(messages.sessionId, sessionId), eq(messages.clientId, clientId)));
 }
 

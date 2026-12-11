@@ -10,7 +10,7 @@ import { getCurrentDbClientSnapshot } from '../localDb/client/current.js';
 import { parseAgentMetaRecord } from '../localDb/messageMutations.js';
 import { isDbTransportOutcomeUnknown } from '../localDb/client/DbTransport.js';
 import { broadcastMessageAgentMetaUpdate } from '../localDb/ipc/messages.js';
-import { botProfiles, mediaBlobs, mediaRefs, messages, sessions } from '../localDb/schema.js';
+import { botProfiles, botSessionLinks, mediaBlobs, mediaRefs, messages, sessions } from '../localDb/schema.js';
 import type { CompanionVoiceResult } from '../localDb/worker/opHandlers/companionVoiceTx.js';
 import { withBotProfileLocks } from '../maker-ipc/botProfileLock.js';
 import { getSessionRewindGeneration, withSendToSessionLock } from '../maker-ipc/sendToSessionLock.js';
@@ -39,11 +39,15 @@ export async function bindCompletedCompanionVoice(
   const { client } = snapshot;
   const [row] = await client.drizzle.select({
     id: messages.id, content: messages.content, clearBoundary: sessions.clearedAt,
+    profileVersion: botSessionLinks.profileVersion,
   }).from(messages)
     .innerJoin(sessions, eq(sessions.id, messages.sessionId))
-    .innerJoin(botProfiles, eq(botProfiles.canonicalSessionId, sessions.id))
+    .innerJoin(botProfiles, and(eq(botProfiles.canonicalSessionId, sessions.id),
+      eq(botProfiles.id, proof.botId), eq(botProfiles.status, 'active'), isNull(botProfiles.hiddenAt)))
+    .innerJoin(botSessionLinks, and(eq(botSessionLinks.botId, botProfiles.id),
+      eq(botSessionLinks.sessionId, sessions.id), eq(botSessionLinks.role, 'canonical'),
+      isNull(botSessionLinks.archivedAt), eq(botSessionLinks.profileVersion, botProfiles.currentVersion)))
     .where(and(eq(sessions.id, proof.sessionId), eq(sessions.source, 'bot'), eq(sessions.status, 'active'),
-      eq(botProfiles.id, proof.botId), eq(botProfiles.status, 'active'),
       eq(messages.clientId, proof.assistantMessageId), eq(messages.role, 'assistant'), isNull(messages.rewindAt)))
     .limit(1);
   if (!row || !current()) return;
@@ -57,7 +61,8 @@ export async function bindCompletedCompanionVoice(
         if (!current(signal) || (!readOnly && !hasAssetGrant(assetId, jobId))) return 'stale';
         const args = {
           sessionId: proof.sessionId, messageId: target.id, clientId: proof.assistantMessageId, botId: proof.botId,
-          bodyDigest, clearBoundary: target.clearBoundary, assetId, jobId, now: Date.now(),
+          profileVersion: target.profileVersion, bodyDigest, clearBoundary: target.clearBoundary,
+          assetId, jobId, now: Date.now(),
         };
         if (!readOnly) {
           const [blob] = await client.drizzle.select({ ext: mediaBlobs.ext, bytes: mediaBlobs.bytes })
@@ -111,7 +116,11 @@ export async function readCompanionVoiceProjection(input: {
     hash: mediaRefs.hash, jobId: mediaRefs.originId, digest: mediaRefs.label,
     ext: mediaBlobs.ext, mimeType: mediaBlobs.mimeType, size: mediaBlobs.bytes,
   }).from(messages).innerJoin(sessions, eq(sessions.id, messages.sessionId))
-    .innerJoin(botProfiles, and(eq(botProfiles.canonicalSessionId, sessions.id), eq(botProfiles.status, 'active')))
+    .innerJoin(botProfiles, and(eq(botProfiles.canonicalSessionId, sessions.id),
+      eq(botProfiles.status, 'active'), isNull(botProfiles.hiddenAt)))
+    .innerJoin(botSessionLinks, and(eq(botSessionLinks.botId, botProfiles.id),
+      eq(botSessionLinks.sessionId, sessions.id), eq(botSessionLinks.role, 'canonical'),
+      isNull(botSessionLinks.archivedAt), eq(botSessionLinks.profileVersion, botProfiles.currentVersion)))
     .innerJoin(mediaRefs, and(sql`${mediaRefs.id} = 'companion-voice:' || ${messages.id}`,
       eq(mediaRefs.refKind, 'message'), eq(mediaRefs.refId, messages.id), eq(mediaRefs.originSessionId, sessions.id),
       eq(mediaRefs.originKind, 'tool')))

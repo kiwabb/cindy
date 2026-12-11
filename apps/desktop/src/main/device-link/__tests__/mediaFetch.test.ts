@@ -10,13 +10,20 @@ import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 const imageResolve = vi.hoisted(() => vi.fn());
 const ownerScope = vi.hoisted(() => ({ value: 'owner-a' }));
 vi.mock('../../appSessionState.js', () => ({ activeOwnerScopeKey: () => ownerScope.value }));
+const companionGrant = vi.hoisted(() => vi.fn());
+vi.mock('../companionRemoteMediaGrant.desktop.js', () => ({ authorizeCompanionRemoteMedia: companionGrant }));
+vi.mock('../../cindy-media/blobStore.desktop.js', () => ({
+  resolveSafe: () => ({ absPath: '/store/companion.png', mimeType: 'image/png' }),
+}));
 const videoResolve = vi.hoisted(() => vi.fn());
 vi.mock('../../imageCacheStore.desktop.js', () => ({ resolveSafe: imageResolve }));
 vi.mock('../../videoCacheStore.js', () => ({ resolveSafe: videoResolve }));
 
 const uploadLocalFile = vi.hoisted(() => vi.fn());
+const removeRemote = vi.hoisted(() => vi.fn());
 vi.mock('../mediaTransfer.desktop.js', () => ({
   uploadLocalFile,
+  removeRemote,
   mimeOf: () => 'application/octet-stream',
 }));
 
@@ -56,6 +63,8 @@ async function codeOf(fn: () => Promise<unknown>): Promise<string> {
 beforeEach(() => {
   ownerScope.value = 'owner-a';
   vi.clearAllMocks();
+  companionGrant.mockReset().mockResolvedValue(null);
+  removeRemote.mockReset().mockResolvedValue(undefined);
   assertSharedTaskMedia.mockReset();
   __testing.uploadCache.clear();
   statMock.mockResolvedValue({ isFile: () => true, size: 42, mtimeMs: 1000 });
@@ -860,4 +869,73 @@ describe('__testing.isInsideRealDir', () => {
     // 兄弟目录靠字符串前缀会误判成"在内"(`/a/bb` 以 `/a/b` 开头),必须按路径段比。
     expect(inside(path.resolve('/a/bb/c.png'), path.resolve('/a/b'))).toBe(false);
   });
+});
+
+// Tier: behavior. A stored companion image is never a reusable OSS grant: each
+// original-row render checks the Host, even when a peer asks for a file version.
+it('bypasses prepare-only and upload caches for companion locators, then rejects revocation', async () => {
+  const url = `cindy-media://companion-remote/v1/session/reply/photo/${'a'.repeat(64)}`;
+  let allowed = true;
+  companionGrant.mockImplementation(async () => ({ url: `cindy-media://blobs/${'b'.repeat(64)}.png`,
+    mimeType: 'image/png', size: 42, isCurrent: () => true,
+    assertStillAuthorized: async () => { if (!allowed) throw new Error('COMPANION_MEDIA_REVOKED'); } }));
+  const first = await fetchLocalMediaToOss({ url, prepareOnly: true });
+  const second = await fetchLocalMediaToOss({ url, prepareOnly: true });
+  expect(first.ossKey).toBeTruthy();
+  expect(second.ossKey).toBeTruthy();
+  expect(uploadLocalFile).toHaveBeenCalledTimes(2);
+  expect(__testing.uploadCache.size).toBe(0);
+  allowed = false;
+  await expect(fetchLocalMediaToOss({ url })).rejects.toThrow('COMPANION_MEDIA_REVOKED');
+  expect(uploadLocalFile).toHaveBeenCalledTimes(3);
+});
+
+it('never returns an inline companion thumbnail after its row is revoked', async () => {
+  const url = `cindy-media://companion-remote/v1/session/reply/photo/${'a'.repeat(64)}`;
+  companionGrant.mockResolvedValue({ url: `cindy-media://blobs/${'b'.repeat(64)}.png`,
+    mimeType: 'image/png', size: 42, isCurrent: () => true,
+    assertStillAuthorized: async () => { throw new Error('COMPANION_MEDIA_REVOKED'); } });
+  __testing.setThumbnailRenderer(async () => Buffer.from([1, 2, 3]));
+  try {
+    await expect(fetchLocalMediaToOss({ url, thumbnail: true })).rejects.toThrow('COMPANION_MEDIA_REVOKED');
+    expect(uploadLocalFile).not.toHaveBeenCalled();
+  } finally { __testing.setThumbnailRenderer(null); }
+});
+
+it('deletes a staged companion OSS upload when a controller is revoked before delivery', async () => {
+  const url = `cindy-media://companion-remote/v1/session/reply/photo/${'a'.repeat(64)}`;
+  let allowed = true;
+  companionGrant.mockResolvedValue({ url: `cindy-media://blobs/${'b'.repeat(64)}.png`,
+    mimeType: 'image/png', size: 42, isCurrent: () => true,
+    assertStillAuthorized: async () => undefined });
+  uploadLocalFile.mockImplementationOnce(async () => {
+    allowed = false;
+    return { key: 'staged-key', size: 42, contentType: 'image/png' };
+  });
+  await runDeviceLinkInvokeContext({ controllerDeviceId: 'owner-phone',
+    channel: 'device-link:media:fetch', isControllerAuthorized: () => allowed },
+  async () => {
+    await expect(fetchLocalMediaToOss({ url })).rejects.toThrow('COMPANION_MEDIA_REVOKED');
+  });
+  expect(removeRemote).toHaveBeenCalledExactlyOnceWith('staged-key');
+});
+
+it('withholds a rendered companion thumbnail when the requesting controller loses access', async () => {
+  const url = `cindy-media://companion-remote/v1/session/reply/photo/${'a'.repeat(64)}`;
+  let allowed = true;
+  companionGrant.mockResolvedValue({ url: `cindy-media://blobs/${'b'.repeat(64)}.png`,
+    mimeType: 'image/png', size: 42, isCurrent: () => true,
+    assertStillAuthorized: async () => undefined });
+  __testing.setThumbnailRenderer(async () => {
+    allowed = false;
+    return Buffer.from([1, 2, 3]);
+  });
+  try {
+    await runDeviceLinkInvokeContext({ controllerDeviceId: 'owner-phone',
+      channel: 'device-link:media:fetch', isControllerAuthorized: () => allowed },
+    async () => {
+      await expect(fetchLocalMediaToOss({ url, thumbnail: true })).rejects.toThrow('COMPANION_MEDIA_REVOKED');
+    });
+    expect(uploadLocalFile).not.toHaveBeenCalled();
+  } finally { __testing.setThumbnailRenderer(null); }
 });

@@ -462,6 +462,7 @@ import {
   isCindyPersonalRuntime,
 } from './cindy-make/versionRuntimeIdentity.js';
 import { registerCompanionVoicePlayback } from './companion-media/voicePlayback.desktop.js';
+import { registerCompanionPhotoPlayback } from './companion-media/photoPlayback.desktop.js';
 import { createStorageIpcHandlers } from './cindy-media/storageIpc';
 import { registerLocalAgentConfirmationIpc, cancelLocalAgentConfirmations } from './local-agent/confirmation.js';
 import { disposeLocalAgentHost, localAgentConnections, localAgentDeveloperConnection, revokeLocalAgentConnections, setLocalAgentCreateVisibleSessions } from './local-agent/service.js';
@@ -10289,6 +10290,7 @@ app.on('ready', async () => {
   registerModelProtocolHandler();
   registerRemoteMediaProtocolHandler();
   registerCompanionVoicePlayback();
+  registerCompanionPhotoPlayback();
   registerCindyMediaProtocolHandler();
   registerMcpAppProtocol();
 

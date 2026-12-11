@@ -357,6 +357,7 @@ import {
   formatRemoteMediaSize,
   mediaLoadFailureKey,
   isDesktopLocalMediaUrl,
+  isCompanionRemoteMediaUrl,
   isDirectPreviewableMediaUrl,
   type MobileResolvedRemoteMedia,
   type ResolveRemoteMediaFn,
@@ -596,6 +597,8 @@ interface CompanionQuoteActions extends CompanionQuoteOptions {
 interface MessageActions {
   onRetryImageDelivery?: (imageId: string) => Promise<void>;
   companion?: boolean;
+  /** Hide retained companion bytes immediately when the Host is no longer available. */
+  companionMediaAvailable?: boolean;
   intermediateProcess?: boolean;
   companionQuoteActions?: CompanionQuoteActions;
   companionThreads?: CompanionThreads;
@@ -692,6 +695,7 @@ function sameMapEntries<V>(
 
 export function MessageRenderer({
   companion = false,
+  companionMediaAvailable = true,
   companionQuote,
   companionThreads,
   conversationHeader,
@@ -760,6 +764,7 @@ export function MessageRenderer({
   devRecycleItems = false,
 }: {
   companion?: boolean;
+  companionMediaAvailable?: boolean;
   /** Companion private chats only; ordinary tasks keep their existing message actions. */
   companionQuote?: CompanionQuoteOptions;
   companionThreads?: CompanionThreads;
@@ -1157,6 +1162,11 @@ export function MessageRenderer({
   useEffect(() => {
     if (!historyActive) setPayload(null);
   }, [historyActive, payload]);
+  useEffect(() => {
+    if (payload?.kind !== 'media' || !isCompanionRemoteMediaUrl(payload.media.url)) return;
+    if (!companionMediaAvailable || !items.some((item) => item.type === 'message'
+      && item.message.companionMedia?.some((entry) => entry.url === payload.media.url))) setPayload(null);
+  }, [companionMediaAvailable, items, payload]);
   // 关闭回调必须引用稳定:内联闭包每次渲染换新,会经 ImageLightbox 透传成
   // LightboxPage 手势 useMemo 的依赖,流式回复期间每 token 重建手势图,
   // 可能打断进行中的捏合/拖动手势(rule 7)。
@@ -1870,6 +1880,7 @@ export function MessageRenderer({
   }, [companion, companionQuote, lastCompanionReplyKey]);
   const actions: MessageActions & { firstUserMessageClientId?: string } = useMemo(() => ({
     companion,
+    companionMediaAvailable,
     companionQuoteActions,
     companionThreads,
     companionWorkingLabel,
@@ -1918,6 +1929,7 @@ export function MessageRenderer({
     screenWidth: viewportLayout.contentWidth,
   }), [
     companion,
+    companionMediaAvailable,
     companionQuoteActions,
     companionThreads,
     companionWorkingLabel,
@@ -3593,7 +3605,7 @@ function MessageBubble({
   actions: MessageActions & { firstUserMessageClientId?: string };
 }) {
   const { colors: userBubbleColors } = useUserBubbleAppearance();
-  const { user: viewer } = useAuth();
+  const { user: viewer, accountGeneration } = useAuth();
   const styles = useThemedStyles(makeStyles);
   const { colors, mode } = useTheme();
   const { t, i18n: i18nInstance } = useTranslation();
@@ -4273,6 +4285,22 @@ function MessageBubble({
         </ErrorNotice>
       ) : bubbleShown ? (
         bubble
+      ) : null}
+      {actions.companion && actions.companionMediaAvailable && !isStreamingAssistant && item.message.companionMedia?.length ? (
+        <View style={[styles.toolMediaBlock, { gap: contentLayout.attachmentGap }]} testID="message.companionMedia">
+          {item.message.companionMedia.map((entry) => {
+            const label = t(entry.kind === 'audio' ? 'message.payloadPresentation.audio' : 'message.payloadPresentation.image');
+            return <MediaPreview
+              key={`${accountGeneration}:${entry.url}`}
+              label={label}
+              layout={contentLayout}
+              media={entry}
+              onOpen={actions.onOpenPayload ? () => actions.onOpenPayload!(buildMediaPayload(entry, label)) : undefined}
+              onResolveRemoteMedia={actions.onResolveRemoteMedia}
+              variant={entry.kind === 'image' ? 'attachment' : 'card'}
+            />;
+          })}
+        </View>
       ) : null}
       {threadEligible && actions.companionThreads ? (
         <View style={styles.companionThreadSummary}>
@@ -7383,7 +7411,7 @@ function MediaPreview({
   const styles = useThemedStyles(makeStyles);
   const visible = useContext(MessageHeavyContentVisibilityContext);
   const preview = summarizeMessagePayloadPreview(buildMediaPayload(media, label));
-  const durableUri = media.kind === 'image' && variant === 'attachment'
+  const durableUri = media.kind === 'image' && variant === 'attachment' && !isCompanionRemoteMediaUrl(media.url)
     ? getSentAttachmentThumbUri(localPreview?.sourceRef ?? media.url)
     : null;
   const localCandidate = localPreview?.uri ?? durableUri;

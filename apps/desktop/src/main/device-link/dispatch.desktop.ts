@@ -20,6 +20,7 @@ import {
 } from './remoteBotSessionBoundary.js';
 import { captureSharedTaskPeer, captureSharedTaskPush, assertSharedTaskInvoke, sharedTaskMetadataTopic, sharedTaskAccessFailure } from './sharedTaskDispatch.js';
 import { fetchLocalMediaToOss } from './mediaFetch';
+import { removeRemote } from './mediaTransfer.desktop';
 import { MAX_SHARED_TASK_TOPICS, refreshSharedTaskPeer, releaseSharedTaskWatchesOnWorkdirChange } from './sharedTaskDispatch.js';
 import { admitSharedTaskFsWatchTopics } from './sharedTaskFileAccess.js';
 import { transcribeRemoteVoiceInput } from './voiceTranscribe';
@@ -150,6 +151,7 @@ export const {
   sharedTaskMetadataTopic,
   sharedTaskAccessFailure,
   fetchLocalMediaToOss: (...args) => fetchLocalMediaToOss(...args),
+  discardRemoteMedia: (...args) => removeRemote(...args),
   MAX_SHARED_TASK_TOPICS,
   refreshSharedTaskPeer,
   releaseSharedTaskWatchesOnWorkdirChange,

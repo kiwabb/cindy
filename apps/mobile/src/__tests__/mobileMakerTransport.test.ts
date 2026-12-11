@@ -146,6 +146,26 @@ describe("mobile maker transport", () => {
     expect(await maker.fetchRemoteMedia('xdt-file://open?path=/a.txt', { stream: false })).toEqual(result);
     expect(invoke).toHaveBeenCalledTimes(2);
   });
+  it('never serves a revoked companion picture from peer or disk caches before Host authorization', async () => {
+    setMobileAuthOwner('companion-owner');
+    const url = `cindy-media://companion-remote/v1/s/c/photo/${'a'.repeat(64)}`;
+    fileCache.readLatest.mockResolvedValue({ ossKey: '', size: 3, mimeType: 'image/png', inlineBase64: 'b2xk' });
+    fileCache.readInline.mockResolvedValue({ ossKey: '', size: 3, mimeType: 'image/png', inlineBase64: 'b2xk' });
+    const peer = vi.fn(async () => null);
+    const uninstall = installPeerFileDownload(peer);
+    const invoke = vi.fn(async () => { throw new Error('MEDIA_REVOKED'); });
+    const maker = createMobileMakerTransport({ deviceId: 'companion-host', invoke: invoke as RemoteInvoke });
+    try {
+      await expect(maker.fetchRemoteMedia(url, { stream: false })).rejects.toThrow('MEDIA_REVOKED');
+      expect(invoke).toHaveBeenCalledExactlyOnceWith('companion-host', 'device-link:media:fetch',
+        [{ url, prepareOnly: true, metadataOnly: true, skipCache: true }]);
+      expect(fileCache.readLatest).not.toHaveBeenCalled();
+      expect(fileCache.readInline).not.toHaveBeenCalled();
+      expect(peer).not.toHaveBeenCalled();
+    } finally {
+      uninstall(); authOwnerTesting.reset(); vi.clearAllMocks();
+    }
+  });
   it('opens a cached file without waiting for connection or host metadata, then refreshes in background', async () => {
     setMobileAuthOwner('cache-first-owner');
     const cached = { ossKey: '', size: 3, mimeType: 'application/pdf', version: 'a'.repeat(64), inlineBase64: 'YWJj' };

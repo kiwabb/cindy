@@ -3173,19 +3173,22 @@ export function MessageStream({
     () => new HistoryViewHandoff<HistoryChatMessage>((row) => row.isStreaming === true),
     [historyView],
   );
-  const allowLocalCompanionVoice = !ownerDeviceId && !remoteHostId &&
+  const allowLocalCompanionMedia = !ownerDeviceId && !remoteHostId &&
     (sessionSource === 'bot' || simplifiedBotConversation);
-  const liveVoiceRevisions = useMemo(() => {
-    const revisions = new Map<string, string | null>();
-    if (allowLocalCompanionVoice) {
+  const liveMediaRevisions = useMemo(() => {
+    const revisions = new Map<string, { voice?: string | null; photo?: string | null }>();
+    if (allowLocalCompanionMedia) {
       for (const row of messages) {
-        if (row.role === 'assistant' && row.companionVoiceRevision !== undefined) {
-          revisions.set(row.clientId, row.companionVoiceRevision);
+        if (row.role === 'assistant' &&
+            (row.companionVoiceRevision !== undefined || row.companionPhotoRevision !== undefined)) {
+          revisions.set(row.clientId, {
+            voice: row.companionVoiceRevision, photo: row.companionPhotoRevision,
+          });
         }
       }
     }
     return revisions;
-  }, [allowLocalCompanionVoice, messages]);
+  }, [allowLocalCompanionMedia, messages]);
   // Observe live rows before the first history page too: a stream can finish
   // while that page is in flight. Local tasks retain their existing path.
   const historyLiveMessages = useMemo(
@@ -6980,8 +6983,9 @@ export function MessageStream({
                     }
 
                     const msg = item.message;
-                    const liveVoiceRevision = liveVoiceRevisions.get(msg.clientId);
-                    const voiceRevision = liveVoiceRevision === undefined ? msg.companionVoiceRevision : liveVoiceRevision;
+                    const liveMedia = liveMediaRevisions.get(msg.clientId);
+                    const voiceRevision = liveMedia?.voice === undefined ? msg.companionVoiceRevision : liveMedia.voice;
+                    const photoRevision = liveMedia?.photo === undefined ? msg.companionPhotoRevision : liveMedia.photo;
 
                     // v2: ThinkingCard manages its own expand state via
                     // useExpandedBlockMemory; no need to thread isTurnActive.
@@ -7017,7 +7021,8 @@ export function MessageStream({
                         sessionTitle={sessionTitle}
                         agentKind={agentKind}
                         remoteHostId={remoteHostId}
-                        companionVoiceRevision={allowLocalCompanionVoice ? voiceRevision ?? undefined : undefined}
+                        companionVoiceRevision={allowLocalCompanionMedia ? voiceRevision ?? undefined : undefined}
+                        companionPhotoRevision={allowLocalCompanionMedia ? photoRevision ?? undefined : undefined}
                         sessionRunning={isSessionStreaming}
                         assistantForkBlocked={shouldBlockAssistantFork(
                           isSessionStreaming,
@@ -7215,6 +7220,7 @@ const MessageItem = memo(function MessageItem({
   agentKind,
   remoteHostId,
   companionVoiceRevision,
+  companionPhotoRevision,
   sessionRunning,
   assistantForkBlocked,
   assistantIsTurnFinal,
@@ -7245,6 +7251,7 @@ const MessageItem = memo(function MessageItem({
    *  to gate Fork/Rewind (unsupported on remote cc daemon sessions). */
   remoteHostId?: string | null;
   companionVoiceRevision?: string;
+  companionPhotoRevision?: string;
   /** Forwarded to User/AssistantMessage so they can read this agent's
    *  capabilities (gates Fork/Rewind icon visibility). */
   agentKind?: 'cc' | 'codex' | 'pi';
@@ -7408,6 +7415,7 @@ const MessageItem = memo(function MessageItem({
             createdAt={message.createdAt}
             messageClientId={message.clientId}
             companionVoiceRevision={companionVoiceRevision}
+            companionPhotoRevision={companionPhotoRevision}
             replyToClientId={message.replyToClientId}
             agentKind={agentKind}
             remoteHostId={remoteHostId}

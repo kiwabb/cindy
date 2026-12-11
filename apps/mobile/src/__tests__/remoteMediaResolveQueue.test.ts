@@ -78,6 +78,30 @@ describe('remoteMediaResolveQueue', () => {
     expect(queue.peekFresh(imageRequest('a.png').url)).toBe(fullResolved);
   });
 
+  it.each(['image', 'audio'] as const)('rechecks companion %s receipts on every request without reusing byte or error caches', async (kind) => {
+    const url = `cindy-media://companion-remote/v1/s/c/${kind === 'image' ? 'photo' : 'voice'}/${'a'.repeat(64)}`;
+    let allowed = true;
+    let sequence = 0;
+    const resolve = vi.fn(async (_media: RemoteMediaRequest, _opts?: { skipCache?: boolean }) => {
+      if (!allowed) throw new Error('MEDIA_REVOKED');
+      return resolvedMedia(`companion-${++sequence}`);
+    });
+    const queue = createRemoteMediaResolveQueue({ resolve });
+    const media = { kind, url };
+    const first = await queue.request(media);
+    const second = await queue.request(media);
+    expect(first).not.toBe(second);
+    expect(resolve).toHaveBeenCalledTimes(2);
+    expect(resolve.mock.calls[0]?.[1]).toEqual({ skipCache: true });
+    expect(resolve.mock.calls[1]?.[1]).toEqual({ skipCache: true });
+    expect(queue.peekFresh(url)).toBeNull();
+    allowed = false;
+    await expect(queue.request(media)).rejects.toThrow('MEDIA_REVOKED');
+    await expect(queue.request(media)).rejects.toThrow('MEDIA_REVOKED');
+    expect(resolve).toHaveBeenCalledTimes(4);
+    expect(queue.releaseAll().map((item) => item.ossKey).sort()).toEqual(['key/companion-1', 'key/companion-2']);
+  });
+
   it('cachedOnly only consumes fresh cache: hit returns, miss rejects without enqueue or negative cache', async () => {
     const { pending, resolve } = manualResolver();
     const queue = createRemoteMediaResolveQueue({ resolve });

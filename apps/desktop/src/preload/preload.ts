@@ -6709,6 +6709,8 @@ contextBridge.exposeInMainWorld('electronAPI', {
     messages: {
       companionVoice: (sessionId: string, clientId: string): Promise<string | undefined> =>
         ipcRenderer.invoke('local-db:messages:companion-voice', sessionId, clientId),
+      companionPhoto: (sessionId: string, clientId: string): Promise<string | undefined> =>
+        ipcRenderer.invoke('local-db:messages:companion-photo', sessionId, clientId),
       historyView: (
         sessionId: string,
         opts?: { before?: string | null; lazyDetails?: boolean },
@@ -8870,7 +8872,7 @@ contextBridge.exposeInMainWorld('electronAPI', {
       get: (id: string): Promise<unknown | null> => ipcRenderer.invoke('maker:schedule:get', id),
       create: (input: unknown): Promise<unknown> =>
         ipcRenderer.invoke('maker:schedule:create', input),
-      companionAutonomous: (input: { botId: string; update?: { greeting?: boolean; sharing?: boolean; contextual?: boolean; paused?: boolean; resume?: boolean } }): Promise<{ greeting: boolean; sharing: boolean; contextual: boolean; paused: boolean; homeChanged: boolean; canEdit: boolean; monitor: { active: boolean; nextAt: number | null; readError: boolean; lastDecision: { at: number; reason: string } | null } }> =>
+      companionAutonomous: (input: { botId: string; listPhotoModels?: boolean; update?: { greeting?: boolean; sharing?: boolean; contextual?: boolean; paused?: boolean; resume?: boolean; voice?: boolean; photo?: boolean; photoModel?: { providerId: string; modelId: string; sourceAgent?: 'pi' | 'codex' | 'cc' } | null } }): Promise<{ greeting: boolean; sharing: boolean; contextual: boolean; paused: boolean; voice: boolean; photo: boolean; photoModel: { providerId: string; modelId: string; sourceAgent?: 'pi' | 'codex' | 'cc' } | null; photoModels?: Array<{ providerId: string; modelId: string; sourceAgent?: 'pi' | 'codex' | 'cc'; name: string }>; homeChanged: boolean; canEdit: boolean; monitor: { active: boolean; nextAt: number | null; readError: boolean; lastDecision: { at: number; reason: string } | null } }> =>
         ipcRenderer.invoke('maker:schedule:companion-autonomous', input),
       createCompanionFollowUp: (input: { botId: string; topic: string; dueAt: number }): Promise<unknown> =>
         ipcRenderer.invoke('maker:schedule:create-companion-follow-up', input),

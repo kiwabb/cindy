@@ -94,6 +94,8 @@ export function mirrorSourceLabel(meta: Record<string, unknown>): string | null 
 /** A file the owner sent with a message, as the room media upload reads it. */
 export interface CompanionMirrorAttachment {
   id: string; name: string; category: 'image' | 'file'; mimeType: string; size: number; url: string | null; path: string | null;
+  /** Internal-only admission fence, checked again before remote upload and seal. */
+  assertCurrent?: () => void | Promise<void>;
 }
 
 /**
@@ -117,6 +119,19 @@ export function mirrorAttachments(row: CompanionMirrorRow): CompanionMirrorAttac
   ].filter(attachment => attachment.url || attachment.path);
 }
 
+/** The cloud room imports this row only after optional media finishes or its deadline expires. */
+function mediaPending(row: CompanionMirrorRow): boolean {
+  const meta = parse(row.agentMeta);
+  if (!meta || typeof meta !== 'object' || !('origin' in meta) || !('companionMediaPending' in meta)) return false;
+  const origin = meta.origin;
+  const pending = meta.companionMediaPending;
+  return row.role === 'assistant' && !!origin && typeof origin === 'object' && 'kind' in origin &&
+    'runId' in origin && origin.kind === 'scheduler' && !!pending && typeof pending === 'object' &&
+    'attemptId' in pending && 'expiresAt' in pending && pending.attemptId === origin.runId &&
+    typeof pending.expiresAt === 'number' && pending.expiresAt > Date.now() &&
+    pending.expiresAt <= row.createdAt + 180_000;
+}
+
 /** Pending native items must be revisited even after the normal trailing re-scan expires. */
 function samplingPending(row: CompanionMirrorRow): boolean {
   const meta = parse(row.agentMeta);
@@ -127,7 +142,7 @@ function samplingPending(row: CompanionMirrorRow): boolean {
 /** Room text of a canonical row, or null when the row is not part of the visible conversation. */
 export function mirrorMessageText(row: CompanionMirrorRow, options: { placeholders?: boolean } = {}): string | null {
   if (row.role !== 'user' && row.role !== 'assistant') return null;
-  if (samplingPending(row)) return null;
+  if (samplingPending(row) || mediaPending(row)) return null;
   if (row.clientId.startsWith(COMPANION_DIRECT_CLIENT_PREFIX) || row.clientId.startsWith(COMPANION_HISTORY_CLIENT_PREFIX)) return null;
   const parsedMeta = parse(row.agentMeta);
   const meta = parsedMeta && typeof parsedMeta === 'object' ? parsedMeta as Record<string, unknown> : {};
@@ -221,8 +236,8 @@ export function createCompanionMirror(deps: {
    * remembered so the trailing re-scan does not send them again.
    */
   const blocksCursor = (row: CompanionMirrorRow) => {
+    if (mediaPending(row)) return true;
     if (!samplingPending(row)) return false;
-    // Unknown output stays hidden after shutdown/account switch, but a dead runtime
     // cannot keep this companion's forward/backfill cursor or hand-over blocked.
     if (row.samplingRuntimeId === undefined) return true;
     const pending = (parse(row.agentMeta) as { samplingAttemptPending?: { runtimeId?: string } } | null)?.samplingAttemptPending;

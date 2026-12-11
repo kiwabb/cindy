@@ -1,4 +1,5 @@
 import type { CompanionVoiceArgs, CompanionVoiceResult } from '../../worker/opHandlers/companionVoiceTx.js';
+import type { CompanionPhotoArgs, CompanionPhotoResult } from '../../worker/opHandlers/companionPhotoTx.js';
 import type { ScenePublicationWindow } from '../../../companion-life-context/publicationWindow.js';
 import type { ProjectArchiveGuard } from '../../projectArchiveGuard.js';
 import type { PluginUsageTransaction, PluginUsageHandle } from '../../../../shared/pluginUsage.js';
@@ -43,6 +44,7 @@ export type DbTxName =
   | 'session.agentSwitchFallback'
   | 'context.rebuild'
   | 'companionVoice.attach'
+  | 'companionPhoto.commit'
   | 'message.insert'
   | 'message.userActivitySnapshot'
   | 'message.updateContent'
@@ -1404,6 +1406,7 @@ export type DbTxArgsByName = {
   'session.agentSwitchFallback': SessionAgentSwitchFallbackArgs;
   'context.rebuild': ContextRebuildArgs;
   'companionVoice.attach': CompanionVoiceArgs;
+  'companionPhoto.commit': CompanionPhotoArgs;
   'message.insert': MessageInsertArgs;
   'message.userActivitySnapshot': { sessionId: string };
   'message.updateContent': MessageUpdateContentArgs;
@@ -1508,6 +1511,7 @@ export type DbTxResultByName = {
   'session.agentSwitchFallback': undefined;
   'context.rebuild': undefined;
   'companionVoice.attach': CompanionVoiceResult;
+  'companionPhoto.commit': CompanionPhotoResult;
   'message.insert': { changes: number };
   'message.userActivitySnapshot': UserActivitySnapshot | null;
   'message.updateContent': { changes: number };

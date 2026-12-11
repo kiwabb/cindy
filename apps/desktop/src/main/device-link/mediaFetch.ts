@@ -34,13 +34,14 @@ import * as cindyMediaBlobStore from '../cindy-media/blobStore.desktop.js';
 import { getSensitiveMediaBlocklist, isPathAllowedAgainst } from '../filePathPolicy.js';
 import { materializeSshRemoteMedia } from '../file-browser/ssh-media.js';
 import { getSessionFsSnapshot } from '../localDb/ipc/sessions.js';
-import { mimeOf, uploadLocalFile } from './mediaTransfer.desktop.js';
+import { mimeOf, uploadLocalFile, removeRemote } from './mediaTransfer.desktop.js';
 import { createLogger } from '../logger.js';
 import { getDeviceLinkInvokeContext } from './invoke-context.js';
 import { sharedTaskMediaId, withSharedTaskMedia } from './sharedTaskMediaContext.js';
 import { assertSharedTaskMedia } from './sharedTaskMediaAccess.js';
 import { readFileVersion } from './fileVersion.js';
 import { activeOwnerScopeKey } from '../appSessionState.js';
+import { authorizeCompanionRemoteMedia } from './companionRemoteMediaGrant.desktop.js';
 import { agentNetMediaCacheScope } from './agentNetMediaRouting.js';
 
 const log = createLogger('device-link:mediaFetch');
@@ -321,6 +322,9 @@ export async function resolveAuthorizedMedia(arg: unknown, maximumBytes?: number
       : {};
   const url = record.url;
   if (typeof url !== 'string' || !url) throw new Error('media:fetch 缺少 url');
+  // This locator is not a blob grant: its row, revision and owner are verified on
+  // every request, including thumbnails, prepare-only calls and would-be cache hits.
+  const companionGrant = await authorizeCompanionRemoteMedia(url);
   const sharedTask = getDeviceLinkInvokeContext()?.sharedTask;
   let sharedRoot: string | { file: string } | undefined;
   if (sharedTask) {
@@ -330,7 +334,7 @@ export async function resolveAuthorizedMedia(arg: unknown, maximumBytes?: number
   const sshOrigin = isPathMedia ? await parseSshMediaOrigin(url) : null;
   const constraints: PathMediaConstraints = isPathMedia
     ? parsePathMediaConstraints(url)
-    : { baseDir: null, maxBytes: null };
+    : { baseDir: null, maxBytes: companionGrant?.size ?? null };
   if (maximumBytes !== undefined)
     constraints.maxBytes = Math.min(constraints.maxBytes ?? maximumBytes, maximumBytes);
   let absPath: string;
@@ -354,7 +358,8 @@ export async function resolveAuthorizedMedia(arg: unknown, maximumBytes?: number
     sourceVersion = materialized.sourceVersion;
     mimeType = materialized.mime;
   } else {
-    ({ absPath, mimeType } = resolveLocalMedia(url));
+    ({ absPath, mimeType } = resolveLocalMedia(companionGrant?.url ?? url));
+    if (companionGrant && mimeType !== companionGrant.mimeType) throw new Error('COMPANION_MEDIA_REVOKED');
     if (!isPathMedia && mimeType?.startsWith('image/')) {
       try {
         const source = await stat(absPath);
@@ -437,29 +442,43 @@ export async function resolveAuthorizedMedia(arg: unknown, maximumBytes?: number
   return {
     absPath, mimeType, uploadExtHint, maxBytes: constraints.maxBytes,
     // Only the authorized SSH materializer supplies immutable versioned copies.
-    sourceVersion,
+    sourceVersion, companionGrant,
   };
 }
 
 export function fetchLocalMediaToOss(arg: unknown): Promise<MediaFetchResult> {
   const scope = activeOwnerScopeKey();
-  const assertCurrent = () => { if (scope !== activeOwnerScopeKey()) throw new Error('DEVICE_LINK_SCOPE_CHANGED'); };
-  return fetchLocalMediaForOwner(arg, assertCurrent).then((result) => { assertCurrent(); return result; });
+  const invoke = getDeviceLinkInvokeContext();
+  const assertCurrent = () => {
+    if (scope !== activeOwnerScopeKey()) throw new Error('DEVICE_LINK_SCOPE_CHANGED');
+    if (invoke?.isControllerAuthorized?.() === false) throw new Error('COMPANION_MEDIA_REVOKED');
+  };
+  return fetchLocalMediaForOwner(arg, assertCurrent).then(async (result) => {
+    try { assertCurrent(); return result; }
+    catch (error) {
+      if (result.ossKey) await removeRemote(result.ossKey);
+      throw error;
+    }
+  });
 }
 async function fetchLocalMediaForOwner(arg: unknown, assertCurrent: () => void): Promise<MediaFetchResult> {
   const record =
     arg && typeof arg === 'object'
       ? (arg as { url?: unknown; skipCache?: unknown; thumbnail?: unknown; prepareOnly?: unknown; metadataOnly?: unknown })
       : {};
-  const { absPath, mimeType, uploadExtHint, maxBytes, sourceVersion } = await resolveAuthorizedMedia(arg);
-  assertCurrent();
+  const { absPath, mimeType, uploadExtHint, maxBytes, sourceVersion, companionGrant } = await resolveAuthorizedMedia(arg);
+  const assertMediaCurrent = () => {
+    assertCurrent();
+    if (companionGrant && !companionGrant.isCurrent()) throw new Error('COMPANION_MEDIA_REVOKED');
+  };
+  assertMediaCurrent();
   const url = record.url as string;
   const sharedTask = getDeviceLinkInvokeContext()?.sharedTask;
   const mediaScope = sharedTask?.author.sharedTaskId ?? sharedTaskMediaId();
   const transportScope = agentNetMediaCacheScope();
   const cacheKey = (transportScope ? transportScope + '\0' : '') + (mediaScope ? `${mediaScope}:${url}` : url);
-  const skipCache = record.skipCache === true;
-  if (record.prepareOnly === true && record.thumbnail !== true) {
+  const skipCache = record.skipCache === true || !!companionGrant;
+  if (record.prepareOnly === true && !companionGrant && record.thumbnail !== true) {
     const file = await open(absPath, constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0));
     try {
       const before = await file.stat();
@@ -505,6 +524,8 @@ async function fetchLocalMediaForOwner(arg: unknown, assertCurrent: () => void):
         const thumb = await withRenderTimeout(thumbnailRenderer(absPath), THUMB_RENDER_TIMEOUT_MS);
         if (thumb && thumb.byteLength > 0 && thumb.byteLength <= THUMB_INLINE_MAX_BYTES) {
           log.debug(`media:fetch thumb ${url.slice(0, 40)} → inline ${thumb.byteLength}B`);
+          await companionGrant?.assertStillAuthorized();
+          assertMediaCurrent();
           return {
             ossKey: '',
             mimeType: 'image/webp',
@@ -514,6 +535,7 @@ async function fetchLocalMediaForOwner(arg: unknown, assertCurrent: () => void):
         }
       }
     } catch (err) {
+      if (companionGrant) await companionGrant.assertStillAuthorized();
       log.warn('chat thumbnail render failed, fallback to full image', {
         error: err instanceof Error ? err.message : String(err),
         url: url.slice(0, 60),
@@ -550,31 +572,38 @@ async function fetchLocalMediaForOwner(arg: unknown, assertCurrent: () => void):
   }
 
   if (sharedTask && !sharedTask.isCurrent()) throw new Error('[PERMISSION_DENIED] Shared task access revoked');
-  assertCurrent();
+  assertMediaCurrent();
   const uploaded = await withSharedTaskMedia(sharedTask?.author.sharedTaskId, () => uploadLocalFile(absPath, {
-    assertCurrent,
+    assertCurrent: assertMediaCurrent,
     ...(maxBytes !== null ? { maxBytes } : {}),
     ...(mimeType ? { contentType: mimeType } : {}),
     ...(uploadExtHint ? { extHint: uploadExtHint } : {}),
   }));
-  if (cacheable && st) {
-    rememberUpload(cacheKey, {
-      ossKey: uploaded.key,
-      mimeType: uploaded.contentType,
-      size: uploaded.size,
-      statSize: st.size,
-      statMtimeMs: st.mtimeMs,
-      uploadedAt: Date.now(),
-    });
+  try {
+    if (cacheable && st && !companionGrant) {
+      rememberUpload(cacheKey, {
+        ossKey: uploaded.key,
+        mimeType: uploaded.contentType,
+        size: uploaded.size,
+        statSize: st.size,
+        statMtimeMs: st.mtimeMs,
+        uploadedAt: Date.now(),
+      });
+    }
+    log.debug(`media:fetch ${url.slice(0, 40)} → ossKey=${uploaded.key} size=${uploaded.size}`);
+    // Fallback downloads can join the same durable version cache as direct transfers.
+    // A changing source remains viewable but must never be indexed under an old version.
+    const afterUpload = versioned ? await readIdentity().catch(() => null) : null;
+    const version = beforeUpload && afterUpload && uploaded.size === beforeUpload.stat.size
+      && beforeUpload.version === afterUpload.version
+      ? beforeUpload.version : undefined;
+    await companionGrant?.assertStillAuthorized();
+    assertMediaCurrent();
+    return { ossKey: uploaded.key, mimeType: uploaded.contentType, size: uploaded.size, ...(version ? { version } : {}) };
+  } catch (error) {
+    if (companionGrant) await removeRemote(uploaded.key);
+    throw error;
   }
-  log.debug(`media:fetch ${url.slice(0, 40)} → ossKey=${uploaded.key} size=${uploaded.size}`);
-  // Fallback downloads can join the same durable version cache as direct transfers.
-  // A changing source remains viewable but must never be indexed under an old version.
-  const afterUpload = versioned ? await readIdentity().catch(() => null) : null;
-  const version = beforeUpload && afterUpload && uploaded.size === beforeUpload.stat.size
-    && beforeUpload.version === afterUpload.version
-    ? beforeUpload.version : undefined;
-  return { ossKey: uploaded.key, mimeType: uploaded.contentType, size: uploaded.size, ...(version ? { version } : {}) };
 }
 
 export const __testing = {

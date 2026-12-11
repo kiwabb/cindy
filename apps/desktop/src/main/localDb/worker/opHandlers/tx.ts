@@ -1,6 +1,7 @@
 import { isScenePublicationWindowCurrent, type ScenePublicationWindow } from '../../../companion-life-context/publicationWindow.js';
 import { createHash } from 'node:crypto';
 import { runCompanionVoiceTransaction, reconcileCompanionVoiceMutation, invalidateCompanionVoiceOnEdit, type CompanionVoiceArgs } from './companionVoiceTx.js';
+import { runCompanionPhotoTransaction, type CompanionPhotoArgs } from './companionPhotoTx.js';
 import { COMPANION_MEDIA_CLIENT_PREFIX } from '../../../../shared/companionMediaReceipt.js';
 import { applyCompanionPhotoRef } from './companionMediaRef.js';
 import type { CompanionPhotoPublication } from '../../client/tx/types.js';
@@ -152,6 +153,8 @@ function dispatchTransaction(db: Database.Database, args: unknown): unknown {
       return saveMcpAppViewState(db, txArgs);
     case 'companionVoice.attach':
       return runCompanionVoiceTransaction(db, txArgs as CompanionVoiceArgs, value => createHash('sha256').update(value).digest('hex'));
+    case 'companionPhoto.commit':
+      return runCompanionPhotoTransaction(db, txArgs as CompanionPhotoArgs, value => createHash('sha256').update(value).digest('hex'));
     case 'message.insert':
       return messageInsert(db, txArgs);
     case 'message.userActivitySnapshot':

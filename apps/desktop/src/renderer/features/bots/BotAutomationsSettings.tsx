@@ -10,6 +10,7 @@ import { Input } from '@/components/ui/input';
 import { FormField } from '@/components/ui/form-field';
 import { Spinner } from '@/components/ui/spinner';
 import { Switch } from '@/components/ui/switch';
+import { Select } from '@/components/ui/select';
 import { toast } from '@/components/ui/toast';
 import { useAuth } from '@/contexts/AuthContext';
 import { useSchedules } from '../scheduler/hooks/useSchedules';
@@ -44,12 +45,20 @@ function CompanionAutonomousSettings({ botId }: { botId: string }) {
   const [monitorState, setMonitorState] = useState<'loading' | 'ready' | 'error'>('loading');
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState(false);
+  const [photoModels, setPhotoModels] = useState<NonNullable<AutonomousResult['photoModels']> | null>(null);
+  const [modelLoading, setModelLoading] = useState(false);
+  const [modelError, setModelError] = useState(false);
   const saving = useRef(false);
   const revision = useRef(0);
+  const modelBotId = useRef(botId);
+  modelBotId.current = botId;
   const mounted = useRef(false);
   const api = window.electronAPI.maker.schedule.companionAutonomous;
   useEffect(() => {
     mounted.current = true;
+    setPhotoModels(null);
+    setModelLoading(false);
+    setModelError(false);
     let disposed = false;
     let inFlight = false;
     let timer: ReturnType<typeof setTimeout> | undefined;
@@ -105,18 +114,41 @@ function CompanionAutonomousSettings({ botId }: { botId: string }) {
     setError(false);
     try {
       const result: AutonomousResult = await api({ botId, update });
-      if (mounted.current) {
+      if (mounted.current && modelBotId.current === botId) {
         setSettings(result);
         setMonitor(result.monitor ?? null);
         setMonitorState(result.monitor ? 'ready' : 'error');
       }
     } catch {
-      if (mounted.current) setError(true);
+      if (mounted.current && modelBotId.current === botId) setError(true);
     } finally {
       saving.current = false;
-      if (mounted.current) setBusy(false);
+      if (mounted.current && modelBotId.current === botId) setBusy(false);
     }
   };
+  const loadPhotoModels = async () => {
+    if (!api || modelLoading || photoModels) return;
+    setModelLoading(true);
+    setModelError(false);
+    try {
+      const result = await api({ botId, listPhotoModels: true });
+      if (mounted.current && modelBotId.current === botId) setPhotoModels(result.photoModels ?? []);
+    } catch {
+      if (mounted.current && modelBotId.current === botId) setModelError(true);
+    } finally {
+      if (mounted.current && modelBotId.current === botId) setModelLoading(false);
+    }
+  };
+  const modelKey = (value: { providerId: string; modelId: string; sourceAgent?: string }) =>
+    JSON.stringify([value.providerId, value.modelId, value.sourceAgent ?? '']);
+  const selectedModel = settings?.photoModel;
+  const choices = photoModels
+    ? selectedModel && !photoModels.some(model => modelKey(model) === modelKey(selectedModel))
+      ? [{ ...selectedModel, name: selectedModel.modelId, unavailable: true }, ...photoModels] : photoModels
+    : selectedModel ? [{ ...selectedModel, name: selectedModel.modelId }] : [];
+  const options = choices.map(model => ({ value: modelKey(model),
+    label: `${model.name} · ${model.providerId}${model.sourceAgent ? ` (${model.sourceAgent})` : ''}`,
+    disabled: 'unavailable' in model && model.unavailable }));
   const editable = !!settings?.canEdit && !busy;
   const prefix = 'bots.automations.autonomous';
   return <section className="space-y-3 rounded-xl border border-[var(--border-default)] p-4">
@@ -163,6 +195,40 @@ function CompanionAutonomousSettings({ botId }: { botId: string }) {
         <p id="contextual-consent-description" className="text-13 text-[var(--text-secondary)]">
           {t(prefix + '.contextualDescription')}
         </p>
+      </div>
+      <div className="space-y-1 border-t border-[var(--border-default)] pt-3">
+        <label className="flex items-center justify-between gap-2 text-13">
+          {t(prefix + '.voice')}
+          <Switch checked={settings.voice} disabled={!editable}
+            aria-describedby="autonomous-voice-description"
+            onCheckedChange={voice => void save({ voice })} />
+        </label>
+        <p id="autonomous-voice-description" className="text-13 text-[var(--text-secondary)]">
+          {t(prefix + '.voiceDescription')}
+        </p>
+      </div>
+      <div className="space-y-2">
+        <label className="flex items-center justify-between gap-2 text-13">
+          {t(prefix + '.photo')}
+          <Switch checked={settings.photo} disabled={!editable || !selectedModel}
+            aria-describedby="autonomous-photo-description"
+            onCheckedChange={photo => void save({ photo })} />
+        </label>
+        <p id="autonomous-photo-description" className="text-13 text-[var(--text-secondary)]">
+          {t(prefix + '.photoDescription')}
+        </p>
+        <Select label={t(prefix + '.photoModel')} value={selectedModel ? modelKey(selectedModel) : ''}
+          width="md" disabled={!editable}
+          options={options} onOpenChange={open => { if (open) void loadPhotoModels(); }}
+          onValueChange={value => {
+            const chosen = choices.find(model => modelKey(model) === value);
+            if (chosen) void save({ photoModel: { providerId: chosen.providerId,
+              modelId: chosen.modelId, ...(chosen.sourceAgent ? { sourceAgent: chosen.sourceAgent } : {}) },
+              photo: true });
+          }} />
+        {modelLoading && <p className="text-12 text-[var(--text-secondary)]">{t(prefix + '.modelLoading')}</p>}
+        {modelError && <p role="alert" className="text-12 text-[var(--text-danger)]">{t(prefix + '.modelError')}</p>}
+        {photoModels?.length === 0 && <p className="text-12 text-[var(--text-secondary)]">{t(prefix + '.noPhotoModels')}</p>}
       </div>
       {settings.homeChanged && <p className="text-13">{t(prefix + '.homeChanged')}</p>}
       {(settings.greeting || settings.sharing || settings.contextual) && (

@@ -22,6 +22,7 @@ import * as ledger from './ledger';
 import { buildRangedFileResponse, buildRangedMediaResponse } from './rangeResponse';
 import { createLogger } from '../logger';
 import { isCompanionVoicePlaybackUrl, serveCompanionVoicePlayback } from '../companion-media/voicePlayback.desktop.js';
+import { isCompanionPhotoPlaybackUrl, serveCompanionPhotoPlayback } from '../companion-media/photoPlayback.desktop.js';
 
 const log = createLogger('cindyMediaProtocol');
 
@@ -44,6 +45,7 @@ export function registerCindyMediaProtocolHandler(): void {
   protocol.handle(SCHEME, async (request) => {
     try {
       if (isCompanionVoicePlaybackUrl(request.url)) return serveCompanionVoicePlayback(request);
+      if (isCompanionPhotoPlaybackUrl(request.url)) return serveCompanionPhotoPlayback(request);
       if (blobStore.parseClientWallpaperUrl(request.url)?.ext === '.mp4') {
         return await buildRangedFileResponse({
           ...(await blobStore.openClientWallpaperVideo(request.url)),

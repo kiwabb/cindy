@@ -101,3 +101,22 @@ EOF 必须等全部写入完成。桌面与手机使用同一实现；不改 Mob
 `[MEDIA_SOURCE_MISSING]` 稳定标记，不回传本机路径。新版 Mobile 据此提示重新导入，
 旧版继续按通用加载失败处理；新版连接旧 Host 时也保留通用失败回退。不改变 relay、
 取件权限、缓存键或重试范围，不需要服务端同步上线。
+
+## 伙伴主动消息的远程语音与插画
+
+同账号 Mobile 从已有助手消息的 `companionVoiceRevision`／`companionPhotoRevision`
+构造 `cindy-media://companion-remote/v1/<sessionId>/<clientId>/<voice|photo>/<revision>`；
+两个 ID 经 `encodeURIComponent` 编码，修订号为 64 位小写十六进制摘要。URL 只是
+定位符，不是授权凭据。Host 在现有 `device-link:media:fetch` 的同账号、远程控制
+开关及逐设备撤权准入后，按原消息、当前账号、未清空／未撤回的 canonical
+伙伴会话、权威媒体引用和回执重新校验修订号；共享任务访客拒绝。上传期间与
+返回缩略图／OSS key 前复核授权，撤权后的在途 OSS 对象尽力删除、不返回 key。
+旧的本机签名 `companion-photo`／`companion-voice` URL 仍不允许远程取件。
+
+这类定位符不走 Host 的上传去重、Mobile 的图片磁盘缓存或 peer 版本缓存；
+每次展示必须重新从 Host 取授权结果，撤权或离线时不得显示旧副本。Host
+忽略该定位符的 `prepareOnly`，直接走现有有界 inline 缩略图或 OSS 路径，
+不把已验证媒体的原始 blob URL 放入消息或回包。旧 Mobile 忽略可选修订字段，
+旧 Host 对新定位符返回原有 `MEDIA_FETCH_FAILED`，均保留文字消息；没有新增
+channel、relay payload、服务端适配或自动重试。回归见
+`companionRemoteMediaGrant.desktop.test.ts`、`mediaFetch.test.ts` 与 Mobile 会话展示测试。

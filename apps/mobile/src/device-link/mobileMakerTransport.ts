@@ -84,6 +84,7 @@ import type {
   MobileRemoteMediaFetchOptions,
   MobileRemoteMediaFetchResult,
 } from "@/session/remoteMedia";
+import { isCompanionRemoteMediaUrl } from '@/session/remoteMedia';
 import type {
   RemoteSchedule,
   RemoteScheduleCreateFromTemplateInput,
@@ -1095,6 +1096,7 @@ export function createMobileMakerTransport({
     fallback?: () => Promise<MobileRemoteMediaFetchResult>,
     stream = opts?.stream ?? true,
   ) => {
+    const companionRemote = isCompanionRemoteMediaUrl(url);
     const fetch = async (prepareOnly: boolean, metadataOnly = false) => {
       if (!fileIsCurrent() || opts?.signal?.aborted) throw new Error('FILE_PEER_CANCELLED');
       await opts?.beforeFetch?.();
@@ -1105,13 +1107,13 @@ export function createMobileMakerTransport({
           prepareOnly,
           // Older shared hosts use a closed request-field allowlist.
           ...(metadataOnly && !isSharedTaskPeer(deviceId) ? { metadataOnly: true } : {}),
-          ...(opts?.skipCache ? { skipCache: true } : {}),
+          ...(opts?.skipCache || companionRemote ? { skipCache: true } : {}),
           ...(opts?.thumbnail ? { thumbnail: true } : {}),
         },
       ]);
     };
     const withDownload = (result: MobileRemoteMediaFetchResult): MobileRemoteMediaFetchResult => {
-      if (stream || opts?.thumbnail || !result.ossKey || !validFileVersion(result.version)) return result;
+      if (companionRemote || stream || opts?.thumbnail || !result.ossKey || !validFileVersion(result.version)) return result;
       return { ...result, cacheDownload: async (downloadUrl) => {
         const active = () => fileIsCurrent() && !opts?.signal?.aborted;
         if (!active()) throw new Error('FILE_PEER_CANCELLED');
@@ -1169,18 +1171,18 @@ export function createMobileMakerTransport({
       "result",
       () =>
         readDeviceFile({
-          cacheFirst: stream || opts?.revalidate || opts?.skipCache || opts?.thumbnail || isSharedTaskPeer(deviceId) ? undefined : {
+          cacheFirst: companionRemote || stream || opts?.revalidate || opts?.skipCache || opts?.thumbnail || isSharedTaskPeer(deviceId) ? undefined : {
             read: async () => (await getFileCache())?.readLatest(deviceId, url, () => fileIsCurrent() && !opts?.signal?.aborted) ?? null,
             retain: async (result) => { await opts?.retainBackground?.(withDownload(result), fileIsCurrent); },
           },
           stream,
-          peerStream: opts?.playback && !isSharedTaskPeer(deviceId) ? async metadata => {
+          peerStream: !companionRemote && opts?.playback && !isSharedTaskPeer(deviceId) ? async metadata => {
             const { openPeerMediaStream } = await import("./peerMediaStream");
             return openPeerMediaStream(deviceId, url, metadata, fileIsCurrent, opts?.signal);
           } : undefined,
           inline: () => fetch(true),
           revalidate: () => fetch(true, true),
-          inlineCache: opts?.thumbnail ? undefined : {
+          inlineCache: companionRemote || opts?.thumbnail ? undefined : {
             read: async (metadata) => {
               const cache = await getFileCache();
               if (opts?.skipCache) {
@@ -1212,7 +1214,7 @@ export function createMobileMakerTransport({
           prepare: () =>
             stage("prepare", () => fetch(!opts?.thumbnail, !opts?.thumbnail), describeResult),
           peer: (metadata) =>
-            !isSharedTaskPeer(deviceId) && metadata.size <= FILE_PEER_MAX_BYTES
+            !companionRemote && !isSharedTaskPeer(deviceId) && metadata.size <= FILE_PEER_MAX_BYTES
               ? stage(
                   "direct",
                   () => tryMobilePeerFile(deviceId, url, opts?.signal, trace || undefined,

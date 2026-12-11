@@ -50,8 +50,8 @@ const bind = () => bindCompletedCompanionVoice({
 beforeEach(() => {
   vi.clearAllMocks();
   fixture.generation = 1;
-  fixture.limit.mockResolvedValueOnce([{ id: 'assistant-row', content: 'fixture text', clearBoundary: null }])
-    .mockResolvedValue([{ ext: 'wav', bytes: 4 }]);
+  fixture.limit.mockResolvedValueOnce([{ id: 'assistant-row', content: 'fixture text', clearBoundary: null,
+    profileVersion: 1 }]).mockResolvedValue([{ ext: 'wav', bytes: 4 }]);
   fixture.tx.mockReset().mockRejectedValueOnce(createDbTransportError(DB_TRANSPORT_OUTCOME_UNKNOWN, 'reply lost'));
   fixture.broadcast.mockResolvedValue(true);
 });
@@ -61,8 +61,10 @@ it('broadcasts the original row once when readback confirms a lost write receipt
   const voice = await bind();
 
   await expect(voice?.commit(assetId, 'job')).resolves.toBe('existing');
-  expect(fixture.tx).toHaveBeenNthCalledWith(1, 'companionVoice.attach', expect.objectContaining({ readOnly: false }));
-  expect(fixture.tx).toHaveBeenNthCalledWith(2, 'companionVoice.attach', expect.objectContaining({ readOnly: true }));
+  expect(fixture.tx).toHaveBeenNthCalledWith(1, 'companionVoice.attach',
+    expect.objectContaining({ readOnly: false, profileVersion: 1 }));
+  expect(fixture.tx).toHaveBeenNthCalledWith(2, 'companionVoice.attach',
+    expect.objectContaining({ readOnly: true, profileVersion: 1 }));
   expect(fixture.broadcast).toHaveBeenCalledExactlyOnceWith('session', 'assistant-client-id', fixture.scope);
 
   await expect(voice?.recover(assetId, 'job')).resolves.toBe('existing');

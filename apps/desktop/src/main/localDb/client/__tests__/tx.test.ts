@@ -3672,15 +3672,17 @@ describe('db worker tx handlers', () => {
     await withClient(async (client, reopen) => {
       await seedSession(client, 'voice-chat', { source: 'bot' });
       for (const sql of [
-        'CREATE TABLE bot_profiles(id TEXT, canonical_session_id TEXT, status TEXT)',
+        'CREATE TABLE bot_profiles(id TEXT, canonical_session_id TEXT, status TEXT, hidden_at INTEGER, current_version INTEGER)',
+        'CREATE TABLE bot_session_links(bot_id TEXT, session_id TEXT, role TEXT, archived_at INTEGER, profile_version INTEGER)',
         'CREATE TABLE media_blobs(hash TEXT PRIMARY KEY, is_cache INTEGER, mime_type TEXT)',
         'CREATE TABLE media_refs(id TEXT PRIMARY KEY, hash TEXT REFERENCES media_blobs(hash), ref_kind TEXT, ref_id TEXT, origin_session_id TEXT, origin_kind TEXT, origin_id TEXT, label TEXT, created_at INTEGER)',
-        "INSERT INTO bot_profiles VALUES ('voice-bot', 'voice-chat', 'active')",
+        "INSERT INTO bot_profiles VALUES ('voice-bot', 'voice-chat', 'active', NULL, 1)",
+        "INSERT INTO bot_session_links VALUES ('voice-bot', 'voice-chat', 'canonical', NULL, 1)",
         "INSERT INTO messages(id, client_id, session_id, role, content, created_at) VALUES ('row', 'reply', 'voice-chat', 'assistant', 'original', 1)",
       ]) await client.exec(sql);
       const { createHash } = await import('node:crypto');
       const assetId = 'a'.repeat(64);
-      const args = { sessionId: 'voice-chat', botId: 'voice-bot', messageId: 'row', clientId: 'reply',
+      const args = { sessionId: 'voice-chat', botId: 'voice-bot', profileVersion: 1, messageId: 'row', clientId: 'reply',
         bodyDigest: createHash('sha256').update('original').digest('hex'),
         clearBoundary: null, assetId, jobId: 'job', now: 2 };
       await client.exec("INSERT INTO media_blobs VALUES (?, 0, 'audio/mpeg')", [assetId]);
@@ -3688,11 +3690,25 @@ describe('db worker tx handlers', () => {
       await expect(client.tx('companionVoice.attach', args)).rejects.toThrow('fixture write rejected');
       expect(await client.query('SELECT id FROM media_refs')).toEqual([]);
       await client.exec('DROP TRIGGER reject_voice');
+      await client.exec("UPDATE bot_session_links SET archived_at = 2");
+      expect(await client.tx('companionVoice.attach', args)).toBe('stale');
+      await client.exec("UPDATE bot_session_links SET archived_at = NULL");
+      await client.exec("UPDATE bot_profiles SET current_version = 2");
+      await client.exec("UPDATE bot_session_links SET profile_version = 2");
+      expect(await client.tx('companionVoice.attach', args)).toBe('stale');
+      await client.exec("UPDATE bot_profiles SET current_version = 1");
+      await client.exec("UPDATE bot_session_links SET profile_version = 1");
+      expect(await client.query('SELECT id FROM media_refs')).toEqual([]);
       expect(await client.tx('companionVoice.attach', args)).toBe('committed');
       const restarted = await reopen();
       expect(await restarted.tx('companionVoice.attach', { ...args, readOnly: true })).toBe('existing');
       expect(await restarted.tx('companionVoice.attach', { ...args, jobId: 'different-job', readOnly: true })).toBe('stale');
       expect(await restarted.tx('companionVoice.attach', { ...args, readOnly: true })).toBe('existing');
+      await restarted.exec("UPDATE bot_profiles SET current_version = 2");
+      await restarted.exec("UPDATE bot_session_links SET profile_version = 2");
+      expect(await restarted.tx('companionVoice.attach', { ...args, readOnly: true })).toBe('stale');
+      await restarted.exec("UPDATE bot_profiles SET current_version = 1");
+      await restarted.exec("UPDATE bot_session_links SET profile_version = 1");
       expect(await restarted.query('SELECT ref_id, origin_id FROM media_refs')).toEqual([{ ref_id: 'row', origin_id: 'job' }]);
       await restarted.tx('sessionImport.execute', {
         action: 'messages', sessionId: 'voice-chat', clientIdPrefix: 'import:', idPrefix: 'import:',

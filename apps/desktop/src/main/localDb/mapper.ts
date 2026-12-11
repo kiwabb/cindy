@@ -390,12 +390,25 @@ export function messageToCamel(row: MessageRow): Message {
       agentMeta = null;
     }
   }
-  const voiceMeta = agentMeta as (AgentMeta & { companionVoice?: { version?: unknown; jobId?: unknown } }) | null;
-  const voice = voiceMeta?.companionVoice;
-  if (voiceMeta && voice !== undefined) delete voiceMeta.companionVoice;
+  const mediaMeta = agentMeta as (AgentMeta & {
+    companionVoice?: { version?: unknown; jobId?: unknown };
+    companionPhoto?: { version?: unknown; jobId?: unknown };
+    companionPhotoAttempt?: unknown; companionMediaPending?: unknown;
+  }) | null;
+  const voice = mediaMeta?.companionVoice;
+  const photo = mediaMeta?.companionPhoto;
+  if (mediaMeta) {
+    delete mediaMeta.companionVoice;
+    delete mediaMeta.companionPhoto;
+    delete mediaMeta.companionPhotoAttempt;
+    delete mediaMeta.companionMediaPending;
+  }
   const companionVoiceRevision = row.role === 'assistant' && voice?.version === 1 &&
     typeof voice.jobId === 'string' && voice.jobId.length > 0 && voice.jobId.length <= 256
     ? createHash('sha256').update(row.id).update('\0').update(voice.jobId).digest('hex') : undefined;
+  const companionPhotoRevision = row.role === 'assistant' && photo?.version === 1 &&
+    typeof photo.jobId === 'string' && photo.jobId.length > 0 && photo.jobId.length <= 256
+    ? createHash('sha256').update(row.id).update('\0').update(photo.jobId).digest('hex') : undefined;
   const rebuild = (agentMeta as (AgentMeta & { contextRebuild?: unknown }) | null)?.contextRebuild;
   if (rebuild) {
     const contextRebuild = projectHandoffPreview(rebuild);
@@ -412,6 +425,7 @@ export function messageToCamel(row: MessageRow): Message {
     toolUseId: row.toolUseId,
     agentMeta,
     ...(companionVoiceRevision ? { companionVoiceRevision } : {}),
+    ...(companionPhotoRevision ? { companionPhotoRevision } : {}),
     agentKind: (row.agentKind as 'cc' | 'codex' | 'pi' | null) ?? null,
     createdAt: new Date(row.createdAt).toISOString(),
   };

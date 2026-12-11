@@ -16,8 +16,13 @@ vi.mock('../botPronounContext', () => ({ useBotTranslation: () => ({ t }) }));
 vi.mock('@/components/ui/confirm-dialog-provider', () => ({ useConfirmDialog: () => ({ confirm: vi.fn() }) }));
 const owner = { dataOwnerId: 'owner-a', dataOwnerGeneration: 1 };
 vi.mock('@/contexts/AuthContext', () => ({ useAuth: () => owner }));
+const originalScrollIntoView = Element.prototype.scrollIntoView;
 
-afterEach(() => { cleanup(); vi.useRealTimers(); vi.unstubAllGlobals(); vi.clearAllMocks(); owner.dataOwnerId = 'owner-a'; Reflect.deleteProperty(document, 'visibilityState'); });
+afterEach(() => {
+  cleanup(); vi.useRealTimers(); vi.unstubAllGlobals(); vi.clearAllMocks();
+  Element.prototype.scrollIntoView = originalScrollIntoView;
+  owner.dataOwnerId = 'owner-a'; Reflect.deleteProperty(document, 'visibilityState');
+});
 
 it('creates exactly one Shanghai-time follow-up from the native settings, then refreshes the list', async () => {
   const bot = { id: 'bot-fixture', name: 'Companion', homeDir: '/data/owners/owner-fixture/bots/bot-fixture' };
@@ -62,6 +67,41 @@ it('saves greeting and sharing independently from an initially disabled state', 
   await waitFor(() => expect(greeting.getAttribute('aria-checked')).toBe('true'));
   expect(companionAutonomous).toHaveBeenLastCalledWith({ botId: 'bot-fixture', update: { greeting: true } });
   expect(sharing.getAttribute('aria-checked')).toBe('false');
+});
+
+// Tier: behavior. A legacy buddy must not generate paid media until the owner opts in,
+// and two connections to one image model must retain the chosen source route.
+it('loads image models only on request and saves voice and picture opt-ins separately', async () => {
+  Element.prototype.scrollIntoView = vi.fn();
+  useSchedules.mockReturnValue({ schedules: [], loading: false, error: null, refresh });
+  const settings = { greeting: true, sharing: true, contextual: false, paused: false, homeChanged: false,
+    canEdit: true, voice: false, photo: false, photoModel: null as null | { providerId: string; modelId: string; sourceAgent: string } };
+  const companionAutonomous = vi.fn(async (input: {
+    botId: string; listPhotoModels?: boolean; update?: Partial<typeof settings>;
+  }) => {
+    if (input.listPhotoModels) return { ...settings, photoModels: [
+      { providerId: 'provider', modelId: 'art', name: 'Art', sourceAgent: 'pi' },
+      { providerId: 'provider', modelId: 'art', name: 'Art', sourceAgent: 'codex' },
+    ] };
+    return { ...Object.assign(settings, input.update) };
+  });
+  vi.stubGlobal('electronAPI', { maker: { schedule: { companionAutonomous } } });
+  render(<BotAutomationsSettings bot={{ id: 'bot-fixture', name: 'Companion' }} />);
+  const voice = await screen.findByRole('switch', { name: 'bots.automations.autonomous.voice' });
+  const photo = screen.getByRole('switch', { name: 'bots.automations.autonomous.photo' });
+  expect(voice.getAttribute('aria-checked')).toBe('false');
+  expect(photo.getAttribute('aria-checked')).toBe('false');
+  expect(photo.hasAttribute('disabled')).toBe(true);
+  expect(companionAutonomous).toHaveBeenCalledExactlyOnceWith({ botId: 'bot-fixture' });
+  fireEvent.click(voice);
+  await waitFor(() => expect(voice.getAttribute('aria-checked')).toBe('true'));
+  expect(photo.getAttribute('aria-checked')).toBe('false');
+  fireEvent.click(screen.getByRole('combobox', { name: 'bots.automations.autonomous.photoModel' }));
+  fireEvent.click(await screen.findByRole('option', { name: 'Art · provider (pi)' }));
+  await waitFor(() => expect(photo.getAttribute('aria-checked')).toBe('true'));
+  expect(companionAutonomous).toHaveBeenLastCalledWith({ botId: 'bot-fixture', update: {
+    photo: true, photoModel: { providerId: 'provider', modelId: 'art', sourceAgent: 'pi' },
+  } });
 });
 
 // Unit: contextual consent must be independently reversible and expose pause when it is the only enabled mode.

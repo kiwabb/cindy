@@ -296,6 +296,68 @@ describe('partner conversation presentation', () => {
     for (const element of cases) expect(renderClient(element)).not.toContain('companion.taskResult');
   });
 
+  it('keeps proactive voice and picture on the original assistant reply and drops revoked revisions', () => {
+    const voiceRevision = 'a'.repeat(64);
+    const photoRevision = 'b'.repeat(64);
+    const message = msg('final', 'assistant', 'The original answer', {
+      agentMeta: { assistantPhase: 'final_answer' },
+      companionVoiceRevision: voiceRevision, companionPhotoRevision: photoRevision,
+    });
+    const renderReply = (row: RemoteMessage) => renderClient(<MessageRenderer
+      items={companionConversationItems(buildMobileMessageRenderItems([row]))}
+      companion companionAvatar={<i />} />);
+    const normalized = buildMobileMessageRenderItems([message]);
+    expect(normalized.find((item) => item.type === 'message')?.message.body).toBe('The original answer');
+    const html = renderReply(message);
+    expect(html.match(/companion\.replyRow/g)).toHaveLength(1);
+    expect(html.match(/message\.agentBubble/g)).toHaveLength(1);
+    expect(normalized.find((item) => item.type === 'message')?.message.companionMedia).toMatchObject([
+      { kind: 'audio', url: `cindy-media://companion-remote/v1/s/final/voice/${voiceRevision}` },
+      { kind: 'image', url: `cindy-media://companion-remote/v1/s/final/photo/${photoRevision}` },
+    ]);
+    expect(html).toContain('message.companionMedia');
+    expect(html).toContain('message.mediaPreviewButton');
+    expect(html).not.toContain(voiceRevision);
+    expect(html).not.toContain(photoRevision);
+    expect(renderReply({ ...message, companionVoiceRevision: undefined, companionPhotoRevision: undefined }))
+      .not.toContain('message.companionMedia');
+    expect(renderReply({ ...message, companionVoiceRevision: undefined, companionPhotoRevision: 'invalid' }))
+      .not.toContain('message.companionMedia');
+    expect(renderClient(<MessageRenderer items={buildMobileMessageRenderItems([message])} />))
+      .not.toContain('message.companionMedia');
+    expect(renderClient(<MessageRenderer items={buildMobileMessageRenderItems([message])}
+      companion companionMediaAvailable={false} />)).not.toContain('message.companionMedia');
+  });
+
+  it('fetches only the picture thumbnail from Host while online and hides cached presentation offline', async () => {
+    const photoRevision = 'c'.repeat(64);
+    const items = buildMobileMessageRenderItems([msg('final', 'assistant', 'Answer', {
+      companionVoiceRevision: 'a'.repeat(64), companionPhotoRevision: photoRevision,
+    })]);
+    const resolveRemoteMedia = vi.fn(async () => ({
+      url: 'data:image/png;base64,AA==', ossKey: '', mimeType: 'image/png',
+      size: 1, expiresAt: '2999-01-01T00:00:00.000Z', previewable: true,
+    }));
+    Object.assign(globalThis, { IS_REACT_ACT_ENVIRONMENT: true });
+    const host = document.createElement('div');
+    const { createRoot } = require('react-dom/client') as typeof import('react-dom/client');
+    const root = createRoot(host);
+    try {
+      await act(async () => root.render(<MessageRenderer items={items} companion
+        companionMediaAvailable onResolveRemoteMedia={resolveRemoteMedia} />));
+      expect(resolveRemoteMedia).toHaveBeenCalledExactlyOnceWith({
+        kind: 'image',
+        url: `cindy-media://companion-remote/v1/s/final/photo/${photoRevision}`,
+        previewable: false, thumbnail: true,
+      }, expect.objectContaining({ forceRefresh: false }));
+      expect(host.querySelectorAll('[data-testid="message.companionMedia"] [data-testid="message.mediaPreviewButton"]')).toHaveLength(2);
+      await act(async () => root.render(<MessageRenderer items={items} companion
+        companionMediaAvailable={false} onResolveRemoteMedia={resolveRemoteMedia} />));
+      expect(host.querySelector('[data-testid="message.companionMedia"]')).toBeNull();
+      expect(resolveRemoteMedia).toHaveBeenCalledTimes(1);
+    } finally { act(() => root.unmount()); }
+  });
+
   // #8864 regression: one user -> process -> final reply looked like two replies.
   // Production projection + renderer, unit tier: the entire turn owns one portrait,
   // including expanded details. The old test explicitly required the duplicate.

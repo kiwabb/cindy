@@ -1,5 +1,6 @@
 import { isScenePublicationWindowCurrent } from '../../companion-life-context/publicationWindow.js';
 import { runCompanionVoiceTransaction, reconcileCompanionVoiceMutation, invalidateCompanionVoiceOnEdit } from '../worker/opHandlers/companionVoiceTx.js';
+import { runCompanionPhotoTransaction } from '../worker/opHandlers/companionPhotoTx.js';
 import { COMPANION_MEDIA_CLIENT_PREFIX } from '../../../shared/companionMediaReceipt.js';
 import { applyCompanionPhotoRef } from '../worker/opHandlers/companionMediaRef.js';
 import { readUserActivitySnapshot, assertUserActivitySnapshot } from '../worker/opHandlers/userActivitySnapshot.js';
@@ -39,6 +40,7 @@ import { isBackgroundDbRpc } from './rpcAdmission.js';
 const WORKER_CODE = `
 const isScenePublicationWindowCurrent = ${isScenePublicationWindowCurrent.toString()};
 const runCompanionVoiceTransaction = ${runCompanionVoiceTransaction.toString()};
+const runCompanionPhotoTransaction = ${runCompanionPhotoTransaction.toString()};
 const reconcileCompanionVoiceMutation = ${reconcileCompanionVoiceMutation.toString()};
 const invalidateCompanionVoiceOnEdit = ${invalidateCompanionVoiceOnEdit.toString()};
 const COMPANION_MEDIA_CLIENT_PREFIX = ${JSON.stringify(COMPANION_MEDIA_CLIENT_PREFIX)};
@@ -562,6 +564,8 @@ function dispatchTransaction(readyDb, payload) {
       return saveMcpAppViewState(readyDb, request.args);
     case 'companionVoice.attach':
       return runCompanionVoiceTransaction(readyDb, request.args, value => crypto.createHash('sha256').update(value).digest('hex'));
+    case 'companionPhoto.commit':
+      return runCompanionPhotoTransaction(readyDb, request.args, value => crypto.createHash('sha256').update(value).digest('hex'));
     case 'message.insert':
       return messageInsert(readyDb, request.args);
     case 'message.userActivitySnapshot':

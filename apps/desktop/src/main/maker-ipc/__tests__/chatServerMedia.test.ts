@@ -357,6 +357,23 @@ describe('chat private media', () => {
     expect(vi.mocked(api).mock.calls.some(([route]) => route.endsWith('/complete'))).toBe(false);
   });
 
+  // Tier: behavior. A private receipt revoked while the signed upload is prepared must not
+  // PUT the former companion message's audio or image to the room.
+  it('awaits a projected attachment revocation before remote PUT', async () => {
+    let live = true;
+    f.fetch.mockClear();
+    const api = vi.fn(async () => {
+      live = false;
+      return { id: 'media', uploadUrl: 'https://upload.example.test/signed' };
+    }) as unknown as ChatApi;
+    const attachmentWithReceipt = { ...attachment, readBytes: async () => Buffer.from('generated audio'),
+      assertCurrent: async () => { await Promise.resolve(); if (!live) throw new Error('COMPANION_MEDIA_REVOKED'); } };
+    await expect(createChatMedia(api, () => true, 'https://chat.example.test')
+      .upload('room', 'scheduled', [attachmentWithReceipt], 'actor')).rejects.toThrow('COMPANION_MEDIA_REVOKED');
+    expect(f.fetch).not.toHaveBeenCalled();
+    expect(vi.mocked(api).mock.calls.some(([route]) => route.endsWith('/complete'))).toBe(false);
+  });
+
   it.each([undefined, '120'])('preserves PUT 429 Retry-After %s for settlement backoff', async retryAfter => {
     f.read.mockResolvedValue({ buffer: Buffer.from('png') });
     f.fetch.mockResolvedValue(new Response('', { status: 429, headers: retryAfter ? { 'Retry-After': retryAfter } : {} }));

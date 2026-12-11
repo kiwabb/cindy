@@ -50,6 +50,12 @@ const deviceLinkSettings = vi.hoisted(() => ({
 vi.mock('../settings-store.desktop', () => ({
   readDeviceLinkSettings: () => deviceLinkSettings.value,
 }));
+const remoteMedia = vi.hoisted(() => ({ fetch: vi.fn(), discard: vi.fn() }));
+vi.mock('../mediaFetch', () => ({ fetchLocalMediaToOss: remoteMedia.fetch }));
+vi.mock('../mediaTransfer.desktop', async (importOriginal) => ({
+  ...(await importOriginal<Record<string, unknown>>()),
+  removeRemote: remoteMedia.discard,
+}));
 
 import { __testing, dropAllControllers, runInvoke, wireInboundDispatch, setHistoryToolNameReader, setRemoteTurnChangeAction } from '../dispatch.desktop';
 import { __testing as registry } from '../invoke-registry';
@@ -96,6 +102,8 @@ beforeEach(() => {
     revokedControllers: [],
   };
   __testing.reset();
+  remoteMedia.fetch.mockReset();
+  remoteMedia.discard.mockReset().mockResolvedValue(undefined);
 });
 
 // Test value: public push dispatch must deliver the new metadata invalidation to both controllers.
@@ -1594,4 +1602,34 @@ describe('history delta bases follow the Host closing a controller', () => {
       client.stop();
     }
   });
+});
+
+// Tier: behavior. DeviceLink must stamp a real owner-phone invoke before the
+// Host reads a companion attachment, and must not deliver a staged OSS key
+// when that phone is revoked or remote control is disabled during the upload.
+it('admits a live companion media fetch and discards in-flight uploads on controller revocation', async () => {
+  const args = [{ url: `cindy-media://companion-remote/v1/session/reply/photo/${'a'.repeat(64)}` }];
+  remoteMedia.fetch.mockImplementationOnce(async () => {
+    const context = getDeviceLinkInvokeContext();
+    if (context?.controllerDeviceId !== 'owner-phone' || context.channel !== 'device-link:media:fetch' ||
+        context.isControllerAuthorized?.() !== true) throw new Error('COMPANION_MEDIA_FORBIDDEN');
+    return { ossKey: 'safe-key', mimeType: 'image/png', size: 42 };
+  });
+  expect(await runInvoke('owner-phone', { channel: 'device-link:media:fetch', args }))
+    .toMatchObject({ ok: true, result: { ossKey: 'safe-key' } });
+  remoteMedia.fetch.mockImplementationOnce(async () => {
+    deviceLinkSettings.value.revokedControllers.push('owner-phone');
+    return { ossKey: 'staged-key', mimeType: 'image/png', size: 42 };
+  });
+  expect(await runInvoke('owner-phone', { channel: 'device-link:media:fetch', args }))
+    .toMatchObject({ ok: false, error: { code: 'ACCESS_REVOKED' } });
+  expect(remoteMedia.discard).toHaveBeenCalledExactlyOnceWith('staged-key');
+  deviceLinkSettings.value.revokedControllers = [];
+  remoteMedia.fetch.mockImplementationOnce(async () => {
+    deviceLinkSettings.value.remoteControlEnabled = false;
+    return { ossKey: 'disabled-key', mimeType: 'image/png', size: 42 };
+  });
+  expect(await runInvoke('owner-phone', { channel: 'device-link:media:fetch', args }))
+    .toMatchObject({ ok: false, error: { code: 'ACCESS_REVOKED' } });
+  expect(remoteMedia.discard).toHaveBeenLastCalledWith('disabled-key');
 });

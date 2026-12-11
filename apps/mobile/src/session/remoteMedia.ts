@@ -140,6 +140,10 @@ export type ResolveRemoteMediaFn = (
 export function isDesktopLocalMediaUrl(url: unknown): url is string {
   return isPayloadDesktopLocalMediaUrl(url);
 }
+/** Only Host-validated companion references bypass every Mobile byte cache. */
+export function isCompanionRemoteMediaUrl(url: string): boolean {
+  return url.startsWith('cindy-media://companion-remote/v1/');
+}
 
 export function isDirectPreviewableMediaUrl(url: unknown): url is string {
   return (
