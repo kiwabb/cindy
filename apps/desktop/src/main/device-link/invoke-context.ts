@@ -18,6 +18,8 @@ import type { SharedTaskPeerCapture } from './sharedTaskDispatch.js';
 export interface DeviceLinkInvokeContext {
   controllerDeviceId: string;
   channel: string;
+  /** Host-owned access fence for sensitive media; never derived from invoke args. */
+  isControllerAuthorized?: () => boolean;
   /** Host-verified sharedTask identity and revocation fence; never populated from wire args. */
   sharedTask?: SharedTaskPeerCapture;
   /** Shared only within this invoke; an admitted native mutation must finish or roll back. */

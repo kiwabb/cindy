@@ -609,6 +609,8 @@ export interface ContextRebuildMeta {
 export interface Message {
   /** Read hint only. Main validates the native attachment before returning a playback grant. */
   companionVoiceRevision?: string;
+  /** Display hint only; Main rechecks the exact photo receipt and visible media ref. */
+  companionPhotoRevision?: string;
   /** Local durable-push order, retained by the display cache. */
   cacheReceipt?: import('@cindy/maker-shared/message-window').HistoryCacheReceipt;
   id: string;

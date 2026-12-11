@@ -235,6 +235,8 @@ function remoteMessageEqual(previous: RemoteMessage, next: RemoteMessage): boole
     && previous.toolUseId === next.toolUseId
     && previous.createdAt === next.createdAt
     && previous.systemCardType === next.systemCardType
+    && previous.companionVoiceRevision === next.companionVoiceRevision
+    && previous.companionPhotoRevision === next.companionPhotoRevision
     && deepValueEqual(previous.content, next.content)
     && deepValueEqual(previous.agentMeta, next.agentMeta)
     && deepValueEqual(previous.mobileToolInputProjection, next.mobileToolInputProjection)

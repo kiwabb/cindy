@@ -2000,6 +2000,10 @@ function preferCompleteMessage(existing: RemoteMessage | undefined, incoming: Re
   return {
     ...existing,
     createdAt: incoming.createdAt,
+    // Truncated content does not make its Host receipt hints stale: a later
+    // authoritative window can revoke one revision and replace the other.
+    companionVoiceRevision: incoming.companionVoiceRevision,
+    companionPhotoRevision: incoming.companionPhotoRevision,
     agentMeta: {
       ...(existing.agentMeta ?? {}),
       ...(incoming.agentMeta ?? {}),

@@ -161,6 +161,9 @@ export interface RemoteMessage {
   toolUseId: string | null;
   agentMeta: Record<string, unknown> | null;
   createdAt: string;
+  /** Opaque Host-stamped companion receipt hints; never a media URL or authorization. */
+  companionVoiceRevision?: string;
+  companionPhotoRevision?: string;
   /** Large settled tool input released from the transcript mirror and recoverable by message id. */
   mobileToolInputProjection?: MobileToolInputProjection;
   systemCardData?: MobileSystemCardData;

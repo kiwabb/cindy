@@ -3403,11 +3403,15 @@ describe('remoteSessionStore', () => {
     const full = {
       ...messageAt('m1', 's1', '2026-01-01T10:00:01.000Z'),
       content: '完整的长内容',
+      companionVoiceRevision: 'a'.repeat(64),
+      companionPhotoRevision: 'b'.repeat(64),
     };
     const truncated = {
       ...messageAt('m1', 's1', '2026-01-01T10:00:01.500Z'),
       content: '[remote content truncated: payload too large]',
       agentMeta: { remoteContentTruncated: true, agentTaskStatus: 'failed' as const },
+      companionVoiceRevision: undefined,
+      companionPhotoRevision: 'c'.repeat(64),
     };
     remoteSessionStore.setMessages('s1', [full]);
 
@@ -3422,6 +3426,8 @@ describe('remoteSessionStore', () => {
     expect(rows[0].createdAt).toBe('2026-01-01T10:00:01.500Z');
     expect(rows[0].agentMeta?.agentTaskStatus).toBe('failed');
     expect(rows[0].agentMeta?.remoteContentTruncated).not.toBe(true);
+    expect(rows[0].companionVoiceRevision).toBeUndefined();
+    expect(rows[0].companionPhotoRevision).toBe('c'.repeat(64));
   });
 
   it('does not emit when a reseed returns the same session list or message window', () => {

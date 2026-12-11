@@ -8,6 +8,8 @@ import { withPersonalOutreachPublication } from './personalOutreachPublicationGa
 export function publishCompanionOutreachMessage(input: {
   sessionId: string; clientId: string; text: string; agentKind: 'pi' | 'codex' | 'cc';
   createdAt: number; slotId: string; label: string; attemptId: string;
+  /** Mirroring waits for optional media, without modifying Pi's text. */
+  mediaPendingUntil?: number;
 }, options: Parameters<typeof createMessage>[2]) {
   if (isCindyPersonalRuntime() && personalVerifiedSchemaVersion() === null) {
     return Promise.reject(new Error('Companion publication owner is not verified'));
@@ -17,7 +19,9 @@ export function publishCompanionOutreachMessage(input: {
     clientId: input.clientId, role: 'assistant', content: input.text,
     agentKind: input.agentKind, createdAt: input.createdAt,
     agentMeta: { origin: { kind: 'scheduler', scheduleId: input.slotId,
-      scheduleName: input.label, runId: input.attemptId } },
+      scheduleName: input.label, runId: input.attemptId },
+      ...(input.mediaPendingUntil ? { companionMediaPending: {
+        attemptId: input.attemptId, expiresAt: input.mediaPendingUntil } } : {}) },
   }, personal155 ? { ...options, finalAdmission: true } : options);
   return personal155
     ? withPersonalOutreachPublication(activeOwnerScopeKey(), publish, { sessionId: input.sessionId, scheduleId: input.slotId })

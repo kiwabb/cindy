@@ -115,6 +115,11 @@ vi.mock('../../localDb/ipc/bots.js', () => ({
 }));
 vi.mock('../../localDb/ipc/messages.js', () => ({ createMessage: h.publish }));
 vi.mock('../../maker-host/active-catalog.js', () => ({ getActiveCatalog: () => ({}) }));
+vi.mock('../../cindy-media/invocationService.js', () => ({ callCindyMedia: vi.fn() }));
+vi.mock('../companionOutreachMedia.desktop.js', () => ({
+  queueCompanionOutreachMedia: vi.fn(),
+  stopCompanionOutreachMedia: vi.fn(),
+}));
 vi.mock('../../maker-host/model-disable-store.js', () => ({ readModelDisableOverrides: () => ({}) }));
 vi.mock('../../maker-host/index.js', () => ({ getMakerIfReady: () => h.maker }));
 vi.mock('../../maker-host/companionOfflineContext.js', () => ({

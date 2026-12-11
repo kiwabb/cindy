@@ -7,6 +7,7 @@ import { collectPluginInvocations, type PluginInvocation } from './pluginInvocat
 import { extractPayloadToolResultFiles, extractPayloadToolCardIds, extractPayloadTurnEndCardIds, type PayloadToolFile } from '@cindy/maker-shared/payload-summary';
 import { placeBotTaskCardsAfterIntroduction, readBotCollaborationMeta, type BotCollaborationMeta } from '@cindy/maker-shared/botCollaboration';
 import { readBotDirectMessageMeta, type BotDirectMessageMeta } from '@cindy/maker-shared/botDirectMessage';
+import { companionRemoteMediaUrl } from '@cindy/maker-shared/companion-remote-media';
 import type { MobileSystemCardData, RemoteMessage, RemoteMessageRole } from '@/session/types';
 import type { MobileSystemCardType } from '@/session/systemCard';
 import { contentToPreview } from '@/utils/contentPreview';
@@ -119,6 +120,8 @@ export interface NormalizedRemoteMessage {
   /** user 专用：目标桌面落库的引用范围摘要，不含被引用消息正文。 */
   sessionReferences?: MobilePersistedSessionReferenceMetadata[];
   media?: NormalizedToolMedia[];
+  /** Media projected from Host-stamped companion receipt revisions, on this same assistant row. */
+  companionMedia?: NormalizedToolMedia[];
   files?: PayloadToolFile[];
   cardIds?: string[];
   turnEndCardIds?: string[];
@@ -648,6 +651,19 @@ export function normalizeRemoteMessages(
       ? hookSource.userText
       : message.role === 'assistant' ? stripGoalVerdictBlock(rawBody)
         : readRecord(message.agentMeta?.origin)?.kind === 'session' ? forwardedRequestDisplayText(rawBody) : rawBody;
+    const companionMedia: NormalizedToolMedia[] = [];
+    if (message.role === 'assistant' && message.sessionId && message.clientId) {
+      const voiceUrl = companionRemoteMediaUrl({
+        sessionId: message.sessionId, clientId: message.clientId,
+        kind: 'voice', revision: message.companionVoiceRevision ?? '',
+      });
+      const photoUrl = companionRemoteMediaUrl({
+        sessionId: message.sessionId, clientId: message.clientId,
+        kind: 'photo', revision: message.companionPhotoRevision ?? '',
+      });
+      if (voiceUrl) companionMedia.push({ kind: 'audio', url: voiceUrl, previewable: false });
+      if (photoUrl) companionMedia.push({ kind: 'image', url: photoUrl, previewable: false });
+    }
     const turnCost = readTurnCost(message);
     result.push({
       key: messageNormalizeKey(message),
@@ -658,6 +674,7 @@ export function normalizeRemoteMessages(
       body,
       ...(message.role === 'user' && !hookSource && body !== rawBody ? { draftBody: rawBody } : {}),
       attachments: userContent?.attachments,
+      ...(companionMedia.length ? { companionMedia } : {}),
       ...(userContent?.quotesEncoded === true ? { quotesEncoded: true } : {}),
       sessionReferences: userContent?.sessionReferences,
       // 转发卡片的正文已去掉资料段,原正文上的范围不再适用。

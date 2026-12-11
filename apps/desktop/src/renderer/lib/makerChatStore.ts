@@ -486,6 +486,7 @@ export interface AskUserQuestionItem {
 
 export interface ChatMessage {
   companionVoiceRevision?: string | null;
+  companionPhotoRevision?: string | null;
   /** Local durable-push order, retained by the display cache. */
   cacheReceipt?: HistoryCacheReceipt;
   /** Private Bot reply provenance, projected from persisted/live agent metadata. */
@@ -5577,7 +5578,7 @@ function hydratePersistedMessage(
   // even after the host has delivered a source-free row.
   for (const field of [
     'automationOrigin', 'sourceDevice', 'sourcePlugin', 'sourceGroup',
-    'hookSource', 'sharedAuthorName', 'sharedAuthorMemberId', 'companionVoiceRevision',
+    'hookSource', 'sharedAuthorName', 'sharedAuthorMemberId', 'companionVoiceRevision', 'companionPhotoRevision',
   ] as const) {
     if (persisted[field] === undefined) delete hydrated[field];
   }
@@ -9354,6 +9355,8 @@ function initGlobalListeners(options: GlobalListenerOptions = {}): void {
     // A durable update without the hint revokes playback in cached history, too.
     if (mapped.role === 'assistant' && !mapped.companionVoiceRevision &&
         existing?.companionVoiceRevision !== undefined) mapped.companionVoiceRevision = null;
+    if (mapped.role === 'assistant' && !mapped.companionPhotoRevision &&
+        existing?.companionPhotoRevision !== undefined) mapped.companionPhotoRevision = null;
     if (existing?.cacheHydrated || existing?.cacheReceipt) {
       // This is a live body now; it must not inherit the replaced cache's order or provenance.
       mapped.cacheHydrated = false;
@@ -20621,6 +20624,8 @@ function mapServerMessages(serverMsgs: Message[]): ChatMessage[] {
       role: m.role,
       ...(m.role === 'assistant' && m.companionVoiceRevision
         ? { companionVoiceRevision: m.companionVoiceRevision } : {}),
+      ...(m.role === 'assistant' && m.companionPhotoRevision
+        ? { companionPhotoRevision: m.companionPhotoRevision } : {}),
       content: typeof m.content === 'string' ? m.content : JSON.stringify(m.content),
       ...(m.role === 'assistant' ? { sourceGroup: readMessageSourceGroup(m.agentMeta) } : {}),
       ...(followUpOrigin?.kind === 'scheduler' ? { automationOrigin: followUpOrigin } : {}),

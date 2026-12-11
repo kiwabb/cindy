@@ -23,6 +23,7 @@
     "./chat-history": "./src/chatHistory.ts",
     "./chat-read-receipts": "./src/chatReadReceipts.ts",
     "./chat-reply-quote": "./src/chatReplyQuote.ts",
+    "./companion-remote-media": "./src/companionRemoteMedia.ts",
     "./command-display": "./src/commandDisplay.ts",
     "./gift-card": "./src/giftCard.ts",
     "./gift-card-amount": "./src/giftCardAmount.ts",

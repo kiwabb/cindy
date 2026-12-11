@@ -21,7 +21,7 @@ export type ChatUploadAttachment = BotGroupAttachment & {
   /** Original Markdown target, for shared reference definitions; never serialized. */
   sourceUrl?: string;
   readBytes?: () => Promise<Buffer>;
-  assertCurrent?: () => void;
+  assertCurrent?: () => void | Promise<void>;
 };
 
 const MAX_SIZE = 100 * 1024 * 1024;
@@ -94,7 +94,7 @@ export function createChatMedia(api: ChatApi, current: () => boolean, endpoint: 
       async function uploadOne(attachment: ChatUploadAttachment): Promise<ChatContentBlock> {
         let stage = 'read';
         const started = Date.now();
-        const checkFile = async () => { await checkUpload(); attachment.assertCurrent?.(); };
+        const checkFile = async () => { await checkUpload(); await attachment.assertCurrent?.(); check(); };
         try {
           await checkFile();
           if (attachment.size > MAX_SIZE) throw new Error('ATTACHMENT_TOO_LARGE');
@@ -149,7 +149,7 @@ export function createChatMedia(api: ChatApi, current: () => boolean, endpoint: 
           await checkFile();
           stage = 'complete';
           await api(`/conversations/${roomId}/media/${upload.id}/complete`, 'POST', { operationId: `seal:${upload.id}` }, actorId);
-          check(); attachment.assertCurrent?.();
+          await checkFile();
           if (attachment.mimeType.startsWith('image/') && supportedMime(attachment.mimeType)) {
             // Keep the bytes actually uploaded, not a later re-read of a mutable source.
             // Cache failure must not turn an already sealed upload into a failed send.
@@ -158,7 +158,7 @@ export function createChatMedia(api: ChatApi, current: () => boolean, endpoint: 
               await chatMediaPersistentCache(endpoint, roomId, upload.id, () => { check(); assertCacheCurrent(); })
                 ?.put(bytes, attachment.mimeType);
             } catch { log?.warn('Chat image cache write failed', { stage: 'retain' }); }
-            check(); attachment.assertCurrent?.();
+            await checkFile();
           }
           return { type: 'media', mediaId: upload.id, caption: metadata.name };
         } catch (error) {

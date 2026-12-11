@@ -143,6 +143,50 @@ describe('companion conversation mirror', () => {
     expect(t.imported().flat().map(m => m.content[0]!.text)).toEqual(['hi', 'done']);
   });
 
+  // Tier: behavior. Mirroring the text before its billed media settles permanently loses
+  // attachments because the source row id is imported only once.
+  it('waits for a scheduled media receipt and imports the text with image and audio exactly once', async () => {
+    const now = Date.now();
+    const origin = { kind: 'scheduler', runId: 'media-attempt' };
+    const pending = reply('Fictional outing', { createdAt: now,
+      agentMeta: JSON.stringify({ origin, companionMediaPending: { attemptId: origin.runId, expiresAt: now + 60_000 } }) });
+    const rows = [pending, user('later', { createdAt: now + 1 })];
+    let ready = false;
+    const attachments: NonNullable<Parameters<typeof createCompanionMirror>[0]['replyAttachments']> =
+      async () => ready ? [
+        { id: 'picture', name: 'scene.png', category: 'image', mimeType: 'image/png',
+          size: 10, url: 'cindy-media://blobs/picture.png', path: null },
+        { id: 'speech', name: 'voice.mp3', category: 'file', mimeType: 'audio/mpeg',
+          size: 10, url: 'cindy-media://blobs/speech.mp3', path: null },
+      ] : [];
+    const upload: NonNullable<Parameters<typeof createCompanionMirror>[0]['uploadMedia']> =
+      async (_roomId, _sourceId, files) => [{ type: 'media', mediaId: files[0]!.id }];
+    const t = setup(rows, undefined, upload, attachments);
+    await t.mirror.syncBot('bot', 'actor', 'Mia');
+    expect(t.imported().flat().map(message => message.content[0]!.text)).toEqual(['later']);
+    ready = true;
+    pending.agentMeta = JSON.stringify({ origin });
+    await t.mirror.syncBot('bot', 'actor', 'Mia');
+    const delivered = t.imported().flat().filter(message => message.sourceId === `cindy:session-1:${pending.id}`);
+    expect(delivered).toHaveLength(1);
+    expect(delivered[0]!.content).toEqual([
+      { type: 'text', text: 'Fictional outing' }, { type: 'media', mediaId: 'picture' },
+      { type: 'media', mediaId: 'speech' },
+    ]);
+    await t.mirror.syncBot('bot', 'actor', 'Mia');
+    expect(t.imported().flat().filter(message => message.sourceId === `cindy:session-1:${pending.id}`)).toHaveLength(1);
+  });
+
+  it('releases text after the media deadline even when the background process disappeared', async () => {
+    const now = Date.now();
+    const pending = reply('Still readable', { createdAt: now - 180_000,
+      agentMeta: JSON.stringify({ origin: { kind: 'scheduler', runId: 'old' },
+        companionMediaPending: { attemptId: 'old', expiresAt: now - 1 } }) });
+    const t = setup([pending]);
+    await t.mirror.syncBot('bot', 'actor', 'Mia');
+    expect(t.imported().flat().map(message => message.content[0]!.text)).toEqual(['Still readable']);
+  });
+
   it.each([false, true])('defers only pending sampling text with an existing cursor=%s', async (existing) => {
     const rows = [user('hi'), reply('previous reply')];
     const t = setup(rows);

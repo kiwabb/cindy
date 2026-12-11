@@ -192,9 +192,9 @@ function createPhotoLedger(sqlite: Database.Database): void {
   sqlite.exec(`
     ALTER TABLE sessions ADD COLUMN source TEXT;
     UPDATE sessions SET source = 'bot';
-    CREATE TABLE bot_profiles(id TEXT, canonical_session_id TEXT, status TEXT);
+    CREATE TABLE bot_profiles(id TEXT, canonical_session_id TEXT, status TEXT, hidden_at INTEGER, current_version INTEGER);
     CREATE TABLE bot_session_links(bot_id TEXT, session_id TEXT, role TEXT, archived_at INTEGER, profile_version INTEGER);
-    INSERT INTO bot_profiles VALUES ('bot', 's1', 'active');
+    INSERT INTO bot_profiles VALUES ('bot', 's1', 'active', NULL, 1);
     INSERT INTO bot_session_links VALUES ('bot', 's1', 'canonical', NULL, 1);
     CREATE TABLE media_blobs(hash TEXT PRIMARY KEY, is_cache INTEGER);
     CREATE TABLE media_refs(id TEXT PRIMARY KEY, hash TEXT, ref_kind TEXT, ref_id TEXT, origin_session_id TEXT,
@@ -324,7 +324,7 @@ describe('message write paths avoid large-content readback', () => {
   it('preserves authoritative planning and voice projections across history, live delivery, and IPC edits', async () => {
     const sqlite = h.sqlite!;
     createPhotoLedger(sqlite);
-    sqlite.exec('ALTER TABLE bot_profiles ADD COLUMN hidden_at INTEGER; ALTER TABLE media_blobs ADD COLUMN mime_type TEXT; ALTER TABLE media_refs ADD COLUMN label TEXT');
+    sqlite.exec('ALTER TABLE media_blobs ADD COLUMN mime_type TEXT; ALTER TABLE media_refs ADD COLUMN label TEXT');
     const assetId = 'c'.repeat(64);
     sqlite.prepare("INSERT INTO media_blobs VALUES (?, 0, 'audio/mpeg')").run(assetId);
     h.voiceSnapshot = { client: h.client, userId: 'fixture-owner', clientEpoch: 1 };
@@ -345,7 +345,7 @@ describe('message write paths avoid large-content readback', () => {
         agentMeta: { autoReviewUserText: { text: 'host evidence', acceptedAt: 1 } } });
       const voice = { version: 1, assetId, jobId: 'job' };
       expect(await h.client.tx('companionVoice.attach', {
-        sessionId: 's1', botId: 'bot', messageId: reply.id, clientId: reply.clientId,
+        sessionId: 's1', botId: 'bot', profileVersion: 1, messageId: reply.id, clientId: reply.clientId,
         bodyDigest: createHash('sha256').update('reply text').digest('hex'), clearBoundary: null,
         assetId, jobId: voice.jobId, now: 3,
       })).toBe('committed');
@@ -606,7 +606,7 @@ describe('message write paths avoid large-content readback', () => {
     const assetId = 'a'.repeat(64);
     sqlite.prepare("INSERT INTO media_blobs VALUES (?, 0, 'audio/mpeg')").run(assetId);
     const row = await createMessage('s1', { clientId: 'import:voice', role: 'assistant', content: 'original', createdAt: 1 });
-    const args = { sessionId: 's1', botId: 'bot', messageId: row.id, clientId: row.clientId,
+    const args = { sessionId: 's1', botId: 'bot', profileVersion: 1, messageId: row.id, clientId: row.clientId,
       bodyDigest: createHash('sha256').update('original').digest('hex'), clearBoundary: null,
       assetId, jobId: 'voice-job', now: 2 };
     const attach = (overrides = {}) => h.client.tx('companionVoice.attach', { ...args, ...overrides });
@@ -667,7 +667,7 @@ describe('message write paths avoid large-content readback', () => {
     const reply = () => readCompanionVoicePlayback('s1', row.clientId);
     expect(await reply()).toBeUndefined();
     expect(await h.client.tx('companionVoice.attach', {
-      sessionId: 's1', botId: 'bot', messageId: row.id, clientId: row.clientId,
+      sessionId: 's1', botId: 'bot', profileVersion: 1, messageId: row.id, clientId: row.clientId,
       bodyDigest: createHash('sha256').update('original').digest('hex'), clearBoundary: null,
       assetId, jobId: 'fixture-private-job', now: 2,
     })).toBe('committed');

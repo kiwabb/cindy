@@ -60,6 +60,7 @@ import {
 import { activeOwnerScopeKey, isAppSessionBoundaryPending } from '../appSessionState.js';
 import { createLogger } from '../logger.js';
 import type { DrizzleScheduleStorage } from '../scheduler-host/storage.desktop.js';
+import { validCompanionPhotoModel } from '../scheduler-host/companionAutonomousSettings.js';
 import {
   assertPreRunHookCommandSyntax,
   executePreRunHook,
@@ -428,20 +429,32 @@ export function registerScheduleHandlers(getMaker?: () => Maker | null): void {
     if (isDeviceLinkInvoke() || !isTrustedAppRendererEvent(event)) {
       throwIpcError('INVALID_PARAMS', 'Use the local desktop companion settings');
     }
-    const { botId, update: payload } = requireObject(raw, 'autonomous settings');
-    const update: { greeting?: boolean; sharing?: boolean; contextual?: boolean; paused?: boolean; resume?: boolean } = {};
+    const { botId, update: payload, listPhotoModels: listRaw } = requireObject(raw, 'autonomous settings');
+    if (listRaw !== undefined && typeof listRaw !== 'boolean') throwIpcError('INVALID_PARAMS', 'Expected a model listing flag');
+    const update: { greeting?: boolean; sharing?: boolean; contextual?: boolean; paused?: boolean; resume?: boolean;
+      voice?: boolean; photo?: boolean; photoModel?: { providerId: string; modelId: string; sourceAgent?: 'pi' | 'codex' | 'cc' } | null } = {};
     if (payload !== undefined) {
       const fields = requireObject(payload, 'settings update');
-      for (const key of ['greeting', 'sharing', 'contextual', 'paused', 'resume'] as const) {
+      for (const key of ['greeting', 'sharing', 'contextual', 'paused', 'resume', 'voice', 'photo'] as const) {
         const value = fields[key];
         if (value === undefined) continue;
         if (typeof value !== 'boolean') throwIpcError('INVALID_PARAMS', 'Expected a boolean setting');
         update[key] = value;
       }
+      if (fields.photoModel !== undefined) {
+        if (fields.photoModel !== null && !validCompanionPhotoModel(fields.photoModel)) {
+          throwIpcError('INVALID_PARAMS', 'Expected a selected image model');
+        }
+        const model = fields.photoModel;
+        update.photoModel = model === null ? null : {
+          providerId: model.providerId, modelId: model.modelId,
+          ...(model.sourceAgent ? { sourceAgent: model.sourceAgent } : {}),
+        };
+      }
     }
     return withScheduler(async () => {
       const { companionAutonomousSettings } = await import('../scheduler-host/companionOutreachHost.js');
-      return companionAutonomousSettings(requireString(botId, 'botId'), payload === undefined ? undefined : update);
+      return companionAutonomousSettings(requireString(botId, 'botId'), payload === undefined ? undefined : update, listRaw === true);
     });
   });
 

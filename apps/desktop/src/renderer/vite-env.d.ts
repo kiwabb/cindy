@@ -7587,7 +7587,7 @@ interface ElectronAPI {
       }) => Promise<unknown>;
       get: (id: string) => Promise<unknown | null>;
       create: (input: unknown) => Promise<unknown>;
-      companionAutonomous: (input: { botId: string; update?: { greeting?: boolean; sharing?: boolean; contextual?: boolean; paused?: boolean; resume?: boolean } }) => Promise<{ greeting: boolean; sharing: boolean; contextual: boolean; paused: boolean; homeChanged: boolean; canEdit: boolean; monitor: { active: boolean; nextAt: number | null; readError: boolean; lastDecision: { at: number; reason: string } | null } }>;
+      companionAutonomous: (input: { botId: string; listPhotoModels?: boolean; update?: { greeting?: boolean; sharing?: boolean; contextual?: boolean; paused?: boolean; resume?: boolean; voice?: boolean; photo?: boolean; photoModel?: { providerId: string; modelId: string; sourceAgent?: 'pi' | 'codex' | 'cc' } | null } }) => Promise<{ greeting: boolean; sharing: boolean; contextual: boolean; paused: boolean; voice: boolean; photo: boolean; photoModel: { providerId: string; modelId: string; sourceAgent?: 'pi' | 'codex' | 'cc' } | null; photoModels?: Array<{ providerId: string; modelId: string; sourceAgent?: 'pi' | 'codex' | 'cc'; name: string }>; homeChanged: boolean; canEdit: boolean; monitor: { active: boolean; nextAt: number | null; readError: boolean; lastDecision: { at: number; reason: string } | null } }>;
       createCompanionFollowUp: (input: { botId: string; topic: string; dueAt: number }) => Promise<unknown>;
       update: (id: string, patch: unknown) => Promise<unknown>;
       delete: (id: string) => Promise<void>;

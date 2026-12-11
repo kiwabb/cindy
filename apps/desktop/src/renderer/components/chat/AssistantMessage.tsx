@@ -183,6 +183,21 @@ function CompanionVoicePlayer({ sessionId, clientId }: { sessionId: string; clie
   }, [sessionId, clientId]);
   return src ? <InlineXdtAudioPlayer src={src} preload="none" /> : null;
 }
+/** A display hint never carries a blob id. Main grants a signed local URL after rechecking the row. */
+function CompanionPhotoPlayer({ sessionId, clientId }: { sessionId: string; clientId: string }) {
+  const { t } = useTranslation();
+  const [src, setSrc] = useState<string>();
+  useEffect(() => {
+    let current = true;
+    void window.electronAPI?.localDb?.messages?.companionPhoto?.(sessionId, clientId)
+      .then(url => { if (current && url?.startsWith('cindy-media://companion-photo/v1/')) setSrc(url); })
+      .catch(() => {});
+    return () => { current = false; };
+  }, [sessionId, clientId]);
+  return src ? <img loading="lazy" src={src} alt={t('bots.automations.autonomous.photoAlt')}
+    className="mt-2 max-h-80 max-w-full rounded-xl object-contain" /> : null;
+}
+
 
 interface AssistantMessageProps {
   pluginUi: PluginUiMessageCandidates;
@@ -209,6 +224,7 @@ interface AssistantMessageProps {
    *  the Fork button is not rendered. */
   messageClientId?: string;
   companionVoiceRevision?: string;
+  companionPhotoRevision?: string;
   /** The owner message this reply answers; shown above the bubble when the setting is on. */
   replyToClientId?: string;
   /** Owning agent kind — gates Fork icon visibility via capabilities,
@@ -268,6 +284,7 @@ export const AssistantMessage = memo(function AssistantMessage({
   createdAt,
   messageClientId,
   companionVoiceRevision,
+  companionPhotoRevision,
   replyToClientId,
   agentKind,
   remoteHostId,
@@ -482,6 +499,9 @@ export const AssistantMessage = memo(function AssistantMessage({
         </div>
         {companionVoiceRevision && currentSessionId && messageClientId && !isStreaming &&
           <CompanionVoicePlayer key={JSON.stringify([currentSessionId, messageClientId, companionVoiceRevision])}
+            sessionId={currentSessionId} clientId={messageClientId} />}
+        {companionPhotoRevision && currentSessionId && messageClientId && !isStreaming &&
+          <CompanionPhotoPlayer key={JSON.stringify([currentSessionId, messageClientId, companionPhotoRevision])}
             sessionId={currentSessionId} clientId={messageClientId} />}
         {pluginUi.turnFooter && !isStreaming && showActionBar && <PluginUiSlot position="turn.footer" sessionId={currentSessionId} clientId={messageClientId} role="assistant" />}
         {/* 自绘卡在场:提供原文 ↔ 意识卡片切换(信任边界,主机绘制,始终可切回原文)。 */}

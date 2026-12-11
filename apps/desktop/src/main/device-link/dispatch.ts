@@ -474,6 +474,8 @@ export interface InboundDispatchPorts {
   sharedTaskMetadataTopic: typeof sharedTaskMetadataTopic;
   sharedTaskAccessFailure: typeof sharedTaskAccessFailure;
   fetchLocalMediaToOss?: typeof fetchLocalMediaToOss;
+  /** Best-effort deletion of a fetched OSS object if access changes before delivery. */
+  discardRemoteMedia?: (ossKey: string) => Promise<void>;
   MAX_SHARED_TASK_TOPICS: typeof MAX_SHARED_TASK_TOPICS;
   refreshSharedTaskPeer: typeof refreshSharedTaskPeer;
   releaseSharedTaskWatchesOnWorkdirChange: typeof releaseSharedTaskWatchesOnWorkdirChange;
@@ -533,6 +535,7 @@ export function createInboundDispatch(ports: InboundDispatchPorts) {
     sharedTaskMetadataTopic,
     sharedTaskAccessFailure,
     fetchLocalMediaToOss = unavailable('fetchLocalMediaToOss'),
+    discardRemoteMedia,
     MAX_SHARED_TASK_TOPICS,
     refreshSharedTaskPeer,
     releaseSharedTaskWatchesOnWorkdirChange,
@@ -5222,7 +5225,18 @@ async function executeRemoteInvoke(src: string, payload: InvokePayload | undefin
   // 上传 OSS 中转 → 回 { ossKey, mimeType, size }。已过三道 gate,等同受信本地访问。
   if (payload.channel === DL_MEDIA_FETCH_CHANNEL) {
     try {
-      const result = await fetchLocalMediaToOss((payload.args ?? [])[0]);
+      const outer = getDeviceLinkInvokeContext();
+      const isControllerAuthorized = () =>
+        (outer?.sharedTask ? outer.sharedTask.isCurrent() : readDeviceLinkSettings().remoteControlEnabled) &&
+        !isControllerRevoked(src);
+      const result = await runDeviceLinkInvokeContext({
+        controllerDeviceId: src, channel: payload.channel, isControllerAuthorized,
+        ...(outer?.sharedTask ? { sharedTask: outer.sharedTask, sharedTaskSetting: outer.sharedTaskSetting } : {}),
+      }, () => fetchLocalMediaToOss((payload.args ?? [])[0]));
+      if (!isControllerAuthorized()) {
+        if (result.ossKey) await discardRemoteMedia?.(result.ossKey).catch(() => undefined);
+        return { ok: false, error: { code: 'ACCESS_REVOKED', message: 'Remote control is no longer allowed' } };
+      }
       return { ok: true, result };
     } catch (err) {
       const message = err instanceof Error ? err.message : String(err);

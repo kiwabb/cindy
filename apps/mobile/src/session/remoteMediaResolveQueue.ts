@@ -19,6 +19,7 @@
  */
 import { i18n } from '@/i18n';
 import {
+  isCompanionRemoteMediaUrl,
   isResolvedRemoteMediaFresh,
   type MobileResolvedRemoteMedia,
 } from '@/session/remoteMedia';
@@ -155,6 +156,7 @@ export function createRemoteMediaResolveQueue(
   let inFlightCount = 0;
   /** releaseAll 已执行:此后完成的 in-flight 结果改走 onOrphanResolved,不回填缓存。 */
   let released = false;
+  let uncachedSequence = 0;
 
   function estimateCacheBytes(media: MobileResolvedRemoteMedia): number {
     const inlineBytes = media.inlineBase64 ? media.inlineBase64.length * 2 : 0;
@@ -269,6 +271,13 @@ export function createRemoteMediaResolveQueue(
             settleEntry(key, entry, resolved);
             return;
           }
+          // Companion receipts can be revoked or cleared while this screen remains mounted.
+          // Never return their bytes (or failures) from a prior request without Host revalidation.
+          if (isCompanionRemoteMediaUrl(entry.media.url)) {
+            retire(resolved);
+            settleEntry(key, entry, resolved);
+            return;
+          }
           // 刷新重取覆盖旧条目时,旧 OSS 对象(ossKey 不同才是真被替换,相同则仍在用)
           // 退出 cache 但仍可能被已挂载行持有,延迟到最终 releaseAll 再删除。
           const prev = cache.get(key);
@@ -295,7 +304,7 @@ export function createRemoteMediaResolveQueue(
             entry.waiters.push(...entry.forcedFollowUp);
             entry.forcedFollowUp = undefined;
           }
-          if (!released) {
+          if (!released && !isCompanionRemoteMediaUrl(entry.media.url)) {
             errorCache.set(key, {
               message: err instanceof Error ? err.message : String(err),
               until: now() + errorTtlMs,
@@ -334,9 +343,11 @@ export function createRemoteMediaResolveQueue(
     media: RemoteMediaRequest,
     opts: RemoteMediaRequestOptions = {},
   ): Promise<MobileResolvedRemoteMedia> {
-    // key 是队列/缓存键(缩略图带前缀,原图 = 裸 url),entry.media 才是原始请求。
-    const key = requestKeyOf(media);
-    const cached = cache.get(key);
+    // A revision is only a hint, not an auth grant: even two concurrent requests
+    // for the same row must each pass through the Host before returning bytes.
+    const companionRemote = isCompanionRemoteMediaUrl(media.url);
+    const key = companionRemote ? `${requestKeyOf(media)}\u0000${++uncachedSequence}` : requestKeyOf(media);
+    const cached = companionRemote ? undefined : cache.get(key);
     if (cached && !opts.forceRefresh && isFresh(cached, now())) {
       touchCacheEntry(key, cached);
       return Promise.resolve(cached);
@@ -347,7 +358,7 @@ export function createRemoteMediaResolveQueue(
       return Promise.reject(new Error(i18n.t('composer.attachments.mediaCacheMiss')));
     }
 
-    const negative = errorCache.get(key);
+    const negative = companionRemote ? undefined : errorCache.get(key);
     if (negative && (opts.forceRefresh || negative.until <= now())) {
       // forceRefresh 是用户显式动作(重试按钮 / 加载失败自愈),穿透负缓存。
       errorCache.delete(key);
@@ -362,7 +373,7 @@ export function createRemoteMediaResolveQueue(
     return new Promise<MobileResolvedRemoteMedia>((resolve, reject) => {
       let entry = entries.get(key);
       if (!entry) {
-        entry = { media, waiters: [], inFlight: false, skipCache: !!opts.forceRefresh };
+        entry = { media, waiters: [], inFlight: false, skipCache: companionRemote || !!opts.forceRefresh };
         entries.set(key, entry);
         if (opts.front) pendingOrder.unshift(key);
         else pendingOrder.push(key);
@@ -410,6 +421,7 @@ export function createRemoteMediaResolveQueue(
   return {
     request,
     peekFresh(url) {
+      if (isCompanionRemoteMediaUrl(url)) return null;
       const cached = cache.get(url);
       if (!cached || !isFresh(cached, now())) return null;
       touchCacheEntry(url, cached);

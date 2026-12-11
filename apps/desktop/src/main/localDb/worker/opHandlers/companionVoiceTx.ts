@@ -5,6 +5,7 @@ export interface CompanionVoiceArgs {
   messageId: string;
   clientId: string;
   botId: string;
+  profileVersion: number;
   bodyDigest: string;
   clearBoundary: number | null;
   assetId: string;
@@ -19,18 +20,23 @@ export type CompanionVoiceResult = 'committed' | 'existing' | 'stale' | 'unknown
 export function runCompanionVoiceTransaction(
   db: Database.Database, args: CompanionVoiceArgs, digest: (value: string) => string,
 ): CompanionVoiceResult {
-  const { sessionId, messageId, clientId, botId, bodyDigest, clearBoundary, assetId, jobId, now, readOnly } = args;
+  const { sessionId, messageId, clientId, botId, profileVersion, bodyDigest, clearBoundary, assetId, jobId, now, readOnly } = args;
   if (![sessionId, messageId, clientId, botId, jobId].every(value => typeof value === 'string' && value.length > 0 && value.length <= 256) ||
       typeof assetId !== 'string' || typeof bodyDigest !== 'string' ||
       !/^[0-9a-f]{64}$/.test(assetId) || !/^[0-9a-f]{64}$/.test(bodyDigest) ||
+      !Number.isSafeInteger(profileVersion) || profileVersion < 1 ||
       !Number.isSafeInteger(now) || (clearBoundary !== null && !Number.isSafeInteger(clearBoundary))) return 'stale';
   return db.transaction(() => {
     const row = db.prepare(`SELECT m.content, m.agent_meta FROM messages m JOIN sessions s ON s.id = m.session_id
+      JOIN bot_profiles b ON b.id = ? AND b.status = 'active' AND b.hidden_at IS NULL
+        AND b.canonical_session_id = s.id AND b.current_version = ?
+      JOIN bot_session_links l ON l.bot_id = b.id AND l.session_id = s.id
+        AND l.role = 'canonical' AND l.archived_at IS NULL AND l.profile_version = ?
       WHERE m.id = ? AND m.session_id = ? AND m.client_id = ? AND m.role = 'assistant'
-      AND m.rewind_at IS NULL AND s.status = 'active' AND s.source = 'bot' AND s.cleared_at IS ?
-      AND (s.cleared_at IS NULL OR m.created_at > s.cleared_at)
-      AND EXISTS (SELECT 1 FROM bot_profiles b WHERE b.id = ? AND b.status = 'active' AND b.canonical_session_id = s.id)`)
-      .get(messageId, sessionId, clientId, clearBoundary, botId) as { content: string; agent_meta: string | null } | undefined;
+        AND m.rewind_at IS NULL AND s.status = 'active' AND s.source = 'bot' AND s.cleared_at IS ?
+        AND (s.cleared_at IS NULL OR m.created_at > s.cleared_at)`)
+      .get(botId, profileVersion, profileVersion, messageId, sessionId, clientId, clearBoundary) as
+      { content: string; agent_meta: string | null } | undefined;
     if (!row || digest(row.content) !== bodyDigest) return 'stale';
     const refId = 'companion-voice:' + messageId;
     const ref = db.prepare(`SELECT hash, origin_id, label FROM media_refs
@@ -74,17 +80,20 @@ export function reconcileCompanionVoiceMutation(
     WHERE session_id = ? AND client_id = ? AND (? = 0 OR rewind_at IS NULL)`)
     .get(content, sessionId, clientId, skipRewound ? 1 : 0) as { id: string; same_body: number; role: string; agent_meta: string | null } | undefined;
   const oldMeta = parse(row?.agent_meta);
-  const next = incomingMeta === undefined ? oldMeta : parse(incomingMeta);
-  const original = oldMeta?.companionVoice;
-  if (original === undefined && next?.companionVoice === undefined) return incomingMeta === undefined ? row?.agent_meta ?? null : incomingMeta;
-  if (next) delete next.companionVoice;
-  if (row && original !== undefined) {
+  const next = incomingMeta === undefined ? (oldMeta && { ...oldMeta }) : parse(incomingMeta);
+  const ownedKeys = ['companionVoice', 'companionPhoto', 'companionPhotoAttempt', 'companionMediaPending'] as const;
+  if (!ownedKeys.some(key => oldMeta?.[key] !== undefined || next?.[key] !== undefined)) {
+    return incomingMeta === undefined ? row?.agent_meta ?? null : incomingMeta;
+  }
+  if (next) for (const key of ownedKeys) delete next[key];
+  if (row) {
     if (row.same_body === 1 && (role === undefined || role === row.role)) {
-      if (next) next.companionVoice = original;
-      else return JSON.stringify({ companionVoice: original });
+      for (const key of ownedKeys) if (oldMeta?.[key] !== undefined && next) next[key] = oldMeta[key];
     } else {
-      db.prepare(`DELETE FROM media_refs WHERE id = ? AND ref_kind = 'message' AND ref_id = ? AND origin_session_id = ?`)
-        .run('companion-voice:' + row.id, row.id, sessionId);
+      for (const kind of ['voice', 'photo']) {
+        db.prepare(`DELETE FROM media_refs WHERE id = ? AND ref_kind = 'message' AND ref_id = ? AND origin_session_id = ?`)
+          .run('companion-' + kind + ':' + row.id, row.id, sessionId);
+      }
     }
   }
   return next ? JSON.stringify(next) : incomingMeta ?? row?.agent_meta ?? null;
@@ -93,10 +102,16 @@ export function reconcileCompanionVoiceMutation(
 /** Compare in SQLite so edits do not read large bodies back to Main. */
 export function invalidateCompanionVoiceOnEdit(db: Database.Database, sessionId: string, clientId: string, content: string): void {
   const row = db.prepare(`SELECT id FROM messages WHERE session_id = ? AND client_id = ? AND content IS NOT ?
-    AND json_type(CASE WHEN json_valid(agent_meta) THEN agent_meta END, '$.companionVoice') = 'object'`)
+    AND (json_type(CASE WHEN json_valid(agent_meta) THEN agent_meta END, '$.companionVoice') IS NOT NULL
+      OR json_type(CASE WHEN json_valid(agent_meta) THEN agent_meta END, '$.companionPhoto') IS NOT NULL
+      OR json_type(CASE WHEN json_valid(agent_meta) THEN agent_meta END, '$.companionPhotoAttempt') IS NOT NULL
+      OR json_type(CASE WHEN json_valid(agent_meta) THEN agent_meta END, '$.companionMediaPending') IS NOT NULL)`)
     .get(sessionId, clientId, content) as { id: string } | undefined;
   if (!row) return;
-  db.prepare(`DELETE FROM media_refs WHERE id = ? AND ref_kind = 'message' AND ref_id = ? AND origin_session_id = ?`)
-    .run('companion-voice:' + row.id, row.id, sessionId);
-  db.prepare("UPDATE messages SET agent_meta = json_remove(agent_meta, '$.companionVoice') WHERE id = ?").run(row.id);
+  for (const kind of ['voice', 'photo']) {
+    db.prepare(`DELETE FROM media_refs WHERE id = ? AND ref_kind = 'message' AND ref_id = ? AND origin_session_id = ?`)
+      .run('companion-' + kind + ':' + row.id, row.id, sessionId);
+  }
+  db.prepare(`UPDATE messages SET agent_meta = json_remove(agent_meta, '$.companionVoice',
+    '$.companionPhoto', '$.companionPhotoAttempt', '$.companionMediaPending') WHERE id = ?`).run(row.id);
 }

@@ -163,6 +163,28 @@ describe('messageRenderModel', () => {
     expect(nextUser.message.attachments).toBe(previousUser.message.attachments);
   });
 
+  it('replaces assistant companion media when revisions arrive and are revoked without changing text', () => {
+    const assistant = message({ id: 'assistant-media', role: 'assistant', content: 'Answer', createdAt: at(2) });
+    const voiceRevision = 'a'.repeat(64);
+    const photoRevision = 'b'.repeat(64);
+    const initial = buildMobileMessageRenderItems([assistant]);
+    const attached = buildMobileMessageRenderItems([{
+      ...assistant, companionVoiceRevision: voiceRevision, companionPhotoRevision: photoRevision,
+    }]);
+    const withMedia = reconcileMobileMessageRenderItems(initial, attached);
+    expect(withMedia[0]).not.toBe(initial[0]);
+    const attachedMessage = expectType(withMedia[0], 'message').message;
+    expect(attachedMessage.companionMedia).toMatchObject([
+      { kind: 'audio', url: expect.stringContaining(voiceRevision) },
+      { kind: 'image', url: expect.stringContaining(photoRevision) },
+    ]);
+
+    const revoked = buildMobileMessageRenderItems([{ ...assistant }]);
+    const withoutMedia = reconcileMobileMessageRenderItems(withMedia, revoked);
+    expect(withoutMedia[0]).not.toBe(withMedia[0]);
+    expect(expectType(withoutMedia[0], 'message').message.companionMedia).toBeUndefined();
+  });
+
   it('reuses rows after an equivalent history refresh with newly deserialized messages', () => {
     const messages = [
       message({

@@ -5,6 +5,7 @@ import { COMPANION_FOLLOW_UP_CLIENT_PREFIX } from '../../shared/companionFollowU
 import { untrustedJsonBlock } from '../../shared/untrustedPrompt.js';
 import { activeOwnerScopeKey, getActiveAppSession, ownerScopedUserDataPath } from '../appSessionState.js';
 import { isPersonalSharedSchema155 } from '../cindy-make/personalSharedSchema.js';
+import { callCindyMedia } from '../cindy-media/invocationService.js';
 import { companionHomes } from '../companion-cloud/homes.js';
 import { mirrorMessageText } from '../companion-cloud/mirror.js';
 import { mirrorColumns, visibleRows } from '../companion-cloud/turnImages.js';
@@ -30,8 +31,10 @@ import { createCompanionLifeScheduleReader } from '../maker-ipc/companionLifeSch
 import {
   AUTONOMOUS_ATTEMPT_MS, AUTONOMOUS_IDLE_MS, autonomousTickStart,
 } from './companionAutonomousPolicy.js';
+import type { CompanionPhotoModelSelection } from './companionAutonomousPolicy.js';
 import { readAutonomousSchedule, takeAutonomousDue } from './companionAutonomousSchedule.js';
-import { listAutonomousSettings, readAutonomousSettings, writeAutonomousSettings } from './companionAutonomousSettings.js';
+import { listAutonomousSettings, readAutonomousSettings, validCompanionPhotoModel, writeAutonomousSettings } from './companionAutonomousSettings.js';
+import { queueCompanionOutreachMedia, stopCompanionOutreachMedia } from './companionOutreachMedia.desktop.js';
 import { createCompanionOutreachDiagnostics, type CompanionOutreachDiagnosticReason } from './companionOutreachDiagnostics.js';
 import { withBotProfileLocks } from '../maker-ipc/botProfileLock.js';
 import { teammateWorkspaceDir } from '../maker-ipc/botProjectMemory.js';
@@ -560,6 +563,21 @@ async function fireCompanionOutreach(botId: string, request: OutreachRequest, ct
           if (!await ledger.claim(key)) throw new Error('Companion contextual source already attempted');
         }
       }
+      const preference = request.kind ? await readAutonomousSettings(ownerRoot, botId) : null;
+      const voice = preference?.voice === true && preference.paused !== true;
+      const photoModel = preference?.paused !== true && preference?.photo === true && request.kind === 'sharing'
+        ? preference.photoModel ?? null : null;
+      const mediaPendingUntil = voice || photoModel ? Date.now() + 180_000 : undefined;
+      const scheduleMedia = (saved: { id: string }) => {
+        if (!mediaPendingUntil || !ownerId || signal.aborted) return;
+        queueMicrotask(() => {
+          if (signal.aborted || !isDataOwnerBroadcastScopeCurrent(scope)) return;
+          queueCompanionOutreachMedia({ botId, profileVersion: target.profileVersion,
+            sessionId: target.id, clientId, messageId: saved.id, ownerRoot, ownerScope, ownerId, scope, attemptId,
+            expiresAt: mediaPendingUntil, signal, voice, photoModel, topic: request.topic,
+            isHome: () => isHome(botId) });
+        });
+      };
       const stage = piStage;
       const source = piSource;
       let barrier: ReturnType<typeof tryAcquirePiAdoptionInputBarrier> = null;
@@ -567,7 +585,7 @@ async function fireCompanionOutreach(botId: string, request: OutreachRequest, ct
         publishCompanionOutreachMessage({
           sessionId: target.id, clientId, text, agentKind: supportedAgentKind,
           createdAt: Math.max(Date.now(), (target.clearedAt ?? 0) + 1),
-          slotId: scheduleId, label: request.label, attemptId,
+          slotId: scheduleId, label: request.label, attemptId, mediaPendingUntil,
         }, {
           broadcastOwnerScope: scope,
           ...(wish ? { requireNewPublication: true as const } : {}),
@@ -587,7 +605,7 @@ async function fireCompanionOutreach(botId: string, request: OutreachRequest, ct
                 }) !== 'allow') throw new Error('Companion follow-up lost publication eligibility');
           },
         });
-      if (!nativePi) return send().catch(error => {
+      if (!nativePi) return send().then(saved => { scheduleMedia(saved); return saved; }).catch(error => {
         request.reportFailure?.(signal.aborted ? 'cancelled' : 'publication-failed');
         throw error;
       });
@@ -775,11 +793,11 @@ async function fireCompanionOutreach(botId: string, request: OutreachRequest, ct
           piStageOwned = false;
           throw new Error('Pi companion adoption was cancelled');
         }
-        if (saved) return saved;
-        const [row] = await db.select().from(messages)
-          .where(and(eq(messages.sessionId, target.id), eq(messages.clientId, clientId))).limit(1);
-        if (!row) throw new Error('Pi companion receipt is unavailable');
-        return messageToCamel(row);
+        const delivered = saved ?? messageToCamel((await db.select().from(messages)
+          .where(and(eq(messages.sessionId, target.id), eq(messages.clientId, clientId))).limit(1))[0]!);
+        if (!delivered?.id) throw new Error('Pi companion receipt is unavailable');
+        scheduleMedia(delivered);
+        return delivered;
       } catch (error) {
         if (error instanceof PiTranscriptProofError) {
           const safe = (value: unknown, allowed: readonly string[]) =>
@@ -892,16 +910,37 @@ function hasLocalAutonomousHome(botId: string) {
 
 export async function companionAutonomousSettings(
   botId: string,
-  update?: { greeting?: boolean; sharing?: boolean; contextual?: boolean; paused?: boolean; resume?: boolean },
+  update?: { greeting?: boolean; sharing?: boolean; contextual?: boolean; paused?: boolean; resume?: boolean;
+    voice?: boolean; photo?: boolean; photoModel?: CompanionPhotoModelSelection | null },
+  includePhotoModels = false,
 ) {
   const root = ownerScopedUserDataPath();
   const scope = captureDataOwnerBroadcastScope();
   const ownerId = getActiveAppSession().dataOwnerId;
+  if (includePhotoModels && (!ownerId || !hasLocalAutonomousHome(botId))) {
+    throw new Error('Photo models require a locally hosted companion');
+  }
+  const photoModels = includePhotoModels ? await (async () => {
+    const catalog = await callCindyMedia({ action: 'list_models', capability: 'image.generate' });
+    if (!isDataOwnerBroadcastScopeCurrent(scope)) throw new Error('Companion owner changed');
+    if (catalog.ok !== true || !Array.isArray(catalog.models)) throw new Error('Photo models are unavailable');
+    return (catalog.models as Array<{ id?: unknown; provider_id?: unknown; source_agent?: unknown;
+      source_agents?: unknown; name?: unknown }>).flatMap(item => {
+      const routes = item.source_agent ? [item.source_agent]
+        : Array.isArray(item.source_agents) && item.source_agents.length ? item.source_agents : [undefined];
+      return routes.flatMap(sourceAgent => {
+        const model = { providerId: item.provider_id, modelId: item.id,
+          ...(sourceAgent ? { sourceAgent } : {}) };
+        if (!validCompanionPhotoModel(model)) return [];
+        return [{ ...model, name: typeof item.name === 'string' && item.name.trim() ? item.name : model.modelId }];
+      });
+    }).slice(0, 100);
+  })() : undefined;
   const change = async () => {
     const profile = await readBotSettingsProfile(botId);
     if (!profile.enabled || !isDataOwnerBroadcastScopeCurrent(scope)) throw new Error('Companion is unavailable');
     const current = await readAutonomousSettings(root, botId) ?? {
-      greeting: false, sharing: false, contextual: false, paused: false,
+      greeting: false, sharing: false, contextual: false, paused: false, voice: false, photo: false, photoModel: null,
     };
     if (!isDataOwnerBroadcastScopeCurrent(scope)) throw new Error('Companion is unavailable');
     const canEdit = hasLocalAutonomousHome(botId);
@@ -922,18 +961,26 @@ export async function companionAutonomousSettings(
       const active = !!service && service.root === root && service.current();
       return { active, nextAt, readError, lastDecision: active ? service.decisions.get(botId) ?? null : null };
     };
-    if (!update) return { ...current, homeChanged: !canEdit, canEdit, monitor: await monitor() };
+    if (!update) return { ...current, homeChanged: !canEdit, canEdit, monitor: await monitor(),
+      ...(photoModels ? { photoModels } : {}) };
     if (!canEdit) throw new Error('Autonomous messages require a local companion home');
+    const model = update.photoModel === undefined ? current.photoModel ?? null : update.photoModel;
+    const photo = update.photo ?? current.photo ?? false;
+    if (photo && !model) throw new Error('Select a photo model before enabling generated photos');
     const settings = {
       greeting: update.greeting ?? current.greeting,
       sharing: update.sharing ?? current.sharing,
       contextual: update.contextual ?? current.contextual,
       paused: update.resume ? false : update.paused ?? current.paused,
+      voice: update.voice ?? current.voice ?? false,
+      photo, photoModel: model,
     };
     await writeAutonomousSettings(root, botId, settings);
+    stopCompanionOutreachMedia(root, botId);
     const inFlight = generating.get(JSON.stringify([root, botId]));
     if (inFlight?.kind && (settings.paused || !settings[inFlight.kind])) inFlight.controller?.abort();
-    return { ...settings, homeChanged: false, canEdit, monitor: await monitor() };
+    return { ...settings, homeChanged: false, canEdit, monitor: await monitor(),
+      ...(photoModels ? { photoModels } : {}) };
   };
   return withBotProfileLocks([botId], () => {
     if (!update) return change();
