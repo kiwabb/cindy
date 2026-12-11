@@ -28,6 +28,8 @@ const journalSchema = z.strictObject({
       authorityToken: id, inputToken: id, hostPid: z.number().int().positive().max(Number.MAX_SAFE_INTEGER),
       nativePid: z.number().int().positive().max(Number.MAX_SAFE_INTEGER), source: nativeVersion.nullable(),
       fork: nativeVersion, triggerEntryId: id, assistantEntryId: id, responseHash: z.string().regex(/^[a-f0-9]{64}$/),
+      // Legacy journals omit the witness; both absent and explicit null authorize no patch.
+      systemPatchHash: z.string().regex(/^[a-f0-9]{64}$/).nullable().optional(),
     }),
   })),
 });

@@ -73,6 +73,13 @@ vi.mock('../../maker-host/createDesktopProviderService.js', () => ({
   getDesktopProviderService: vi.fn(),
 }));
 vi.mock('../../logger.js', () => ({ createLogger: () => ({ warn: vi.fn() }) }));
+vi.mock('../../scheduler-host/companionOutreachHost.js', () => ({
+  companionAutonomousSettings: vi.fn(async () => ({ canEdit: true })),
+  debugCompanionOutreachOnce: vi.fn(async () => ({ status: 'published', reason: 'delivered' })),
+}));
+vi.mock('../../localDb/ipc/bots.js', () => ({
+  readBotSettingsProfile: vi.fn(async () => ({ name: '晶晶', enabled: true })),
+}));
 vi.mock('../runtime.js', () => ({ openLocalAgentRuntime: vi.fn() }));
 vi.mock('../server.js', () => ({
   LocalAgentError: class extends Error {
@@ -100,6 +107,7 @@ vi.mock('../server.js', () => ({
     };
   },
 }));
+import { debugCompanionOutreachOnce } from '../../scheduler-host/companionOutreachHost.js';
 import { registerLocalAgentConfirmationIpc, cancelLocalAgentConfirmations } from '../confirmation.js';
 
 function answer(requestId: string, value: unknown, event?: any) {
@@ -149,6 +157,39 @@ afterEach(async () => {
 });
 
 describe('generic local app Cindy authorization', () => {
+  it('requires a separate native confirmation for each real companion send attempt', async () => {
+    const client = { id: 'monitor', name: 'Monitor' };
+    mock.confirm.mockResolvedValueOnce(false).mockResolvedValueOnce(true);
+    expect(await mock.deps.debugCompanion('bot-a', 'unused', client)).toEqual({ status: 'skipped', reason: 'cancelled' });
+    expect(debugCompanionOutreachOnce).not.toHaveBeenCalled();
+    expect(await mock.deps.debugCompanion('bot-a', 'unused', client)).toEqual({ status: 'published', reason: 'delivered' });
+    expect(debugCompanionOutreachOnce).toHaveBeenCalledOnce();
+    expect(mock.confirm).toHaveBeenCalledTimes(2);
+    expect(mock.confirm.mock.calls[0][0]).toMatchObject({ message: expect.stringContaining('晶晶') });
+  });
+  it('dismisses the native confirmation on grant revocation and never starts the real send', async () => {
+    mock.confirm.mockImplementationOnce(() => Promise.withResolvers<boolean>().promise);
+    const controller = new AbortController();
+    const pending = mock.deps.debugCompanion('bot-a', 'unused', { id: 'monitor', name: 'Monitor' }, controller.signal);
+    await vi.waitFor(() => expect(mock.confirm).toHaveBeenCalledOnce());
+    const requestId = mock.confirm.mock.calls[0][0].requestId;
+    controller.abort();
+    expect(answer(requestId, true)).toBe(false);
+    await expect(pending).rejects.toMatchObject({ code: 'UNAUTHORIZED' });
+    expect(debugCompanionOutreachOnce).not.toHaveBeenCalled();
+    expect(mock.send).toHaveBeenCalledWith('local-agent:confirmation:dismissed', requestId);
+  });
+  it('does not publish if the owner changes during native confirmation', async () => {
+    mock.confirm.mockImplementationOnce(async () => { mock.owner = 'owner-b'; return true; });
+    expect(await mock.deps.debugCompanion('bot-a', 'unused', { id: 'monitor', name: 'Monitor' }))
+      .toEqual({ status: 'skipped', reason: 'cancelled' });
+    expect(debugCompanionOutreachOnce).not.toHaveBeenCalled();
+  });
+  it('rejects a monitor selection from another owner before opening a confirmation', async () => {
+    await expect(mock.deps.debugCompanion('bot-a', 'another-owner', { id: 'monitor', name: 'Monitor' }))
+      .rejects.toMatchObject({ code: 'UNAUTHORIZED' });
+    expect(mock.confirm).not.toHaveBeenCalled();
+  });
   // #7631: a settings write is owner-scoped, validated and never granted by
   // an app RPC. Existing revocation tests do not exercise this new operation.
   it('changes only the requested connection and rejects malformed or stale-owner settings writes', async () => {

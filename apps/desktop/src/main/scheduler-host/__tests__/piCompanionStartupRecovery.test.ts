@@ -264,6 +264,30 @@ it('blocks pending startups before Pi can open, then permits a later startup aft
   await writer!.release();
 });
 
+// Tier: unit. A journal written by the adoption store with a new witness must
+// pass the read-only startup parser and reconcile through real native-file proof.
+it.each([null, 'native-patch'] as const)('recovers a persisted pending Pi journal with system patch witness %s', async witness => {
+  const h = await fixture();
+  h.candidate.systemPatchHash = null;
+  if (witness) {
+    const rows = (await fs.readFile(h.candidate.fork.path, 'utf8')).trimEnd().split('\n').map(row => JSON.parse(row));
+    const patch = { type: 'message', id: 'native-patch', parentId: 'base', message: {
+      role: 'system', content: '', sections: { preamble: 'Pi identity' }, timestamp: 1740000000000,
+    } };
+    rows.splice(2, 0, patch);
+    rows[3].parentId = patch.id;
+    const fork = lines(rows);
+    await fs.writeFile(h.candidate.fork.path, fork);
+    h.candidate.fork.version = hash(fork);
+    h.candidate.systemPatchHash = hash(JSON.stringify(patch.message));
+  }
+  await h.setPending();
+  await expect(h.guard('session', true)).rejects.toThrow('PI_ADOPTION_RECOVERY_PENDING');
+  await h.tick();
+  expect(h.onRecovered).toHaveBeenCalledExactlyOnceWith('session');
+  await expect(h.guard('session', false)).resolves.toBeNull();
+});
+
 it.each(['source', 'fork'] as const)('recovers a custom-directory transcript when the DB points to its %s', async pointer => {
   const h = await fixture(true);
   if (pointer === 'fork') {

@@ -76,6 +76,14 @@ let autonomousMonitor: {
   current: () => boolean;
   decisions: Map<string, AutonomousDecision>;
 } | undefined;
+let manualOutreach: ((botId: string, signal?: AbortSignal) => Promise<{ status: 'published' | 'skipped'; reason: string }>) | undefined;
+
+/** Uses the live scheduler's guards and publication path without consuming its saved next-at. */
+export function debugCompanionOutreachOnce(botId: string, signal?: AbortSignal) {
+  if (!/^[a-z0-9][a-z0-9_-]{0,127}$/i.test(botId) || !manualOutreach)
+    throw new Error('Companion autonomous service is unavailable');
+  return manualOutreach(botId, signal);
+}
 
 function supportsFollowUpRoute(route: UtilityTextDispatchRoute) {
   return buildTextOneshotPinOptions(
@@ -640,11 +648,13 @@ async function fireCompanionOutreach(botId: string, request: OutreachRequest, ct
           ? { source: null, ...await readPiCompanionEmptyTranscriptProof({
               forkPath: stage.forkPath, forkLeafId: stage.forkLeafId,
               triggerEntryId: stage.triggerEntryId, assistantEntryId: stage.assistantEntryId, responseHash,
+              systemPatchHash: stage.systemPatchHash,
             }) }
           : await readPiCompanionTranscriptProof({
               sourcePath: stage.sourcePath, forkPath: stage.forkPath,
               sourceLeafId: stage.sourceLeafId, forkLeafId: stage.forkLeafId,
               triggerEntryId: stage.triggerEntryId, assistantEntryId: stage.assistantEntryId, responseHash,
+              systemPatchHash: stage.systemPatchHash,
             });
         if (!proof.forkContentVerified) throw new Error('Pi companion transcript verification failed');
         const runtimeInstanceId = source.runtimeInstanceId;
@@ -654,7 +664,7 @@ async function fireCompanionOutreach(botId: string, request: OutreachRequest, ct
           attemptId, clientId, ownerId, botId, sessionId: target.id, runtimeInstanceId,
           hostPid: process.pid, nativePid: 'producerPid' in stage ? stage.producerPid : stage.sourcePid, authorityToken, inputToken,
           source: proof.source, fork: proof.fork, triggerEntryId: stage.triggerEntryId,
-          assistantEntryId: stage.assistantEntryId, responseHash,
+          assistantEntryId: stage.assistantEntryId, responseHash, systemPatchHash: stage.systemPatchHash,
         };
         let saved: Awaited<ReturnType<typeof send>> | undefined;
         const assertOwner = () => {
@@ -806,7 +816,7 @@ async function fireCompanionOutreach(botId: string, request: OutreachRequest, ct
             companion: createHash('sha256').update(botId).digest('hex').slice(0, 16),
             code: safe(error.code, ['INVALID_PATH', 'UNAVAILABLE', 'CHANGED', 'LINE_TOO_LARGE', 'INVALID_TRANSCRIPT', 'UNVERIFIED']),
             stage: safe(error.stage, ['unspecified', 'arguments', 'branch', 'parent', 'source-prefix', 'empty-header',
-              'unexpected-entry', 'trigger', 'assistant', 'edit', 'trigger-edit', 'missing-edit']),
+              'unexpected-entry', 'system-patch', 'trigger', 'assistant', 'edit', 'trigger-edit', 'missing-edit']),
             entryType: safe(error.detail?.entryType, ['message', 'compaction', 'branch_summary', 'custom_message', 'label', 'session_info', 'other']),
             role: safe(error.detail?.role, ['user', 'assistant', 'toolResult', 'tool', 'system', 'developer', 'custom', 'other']),
             position: safe(error.detail?.position, ['before-trigger', 'after-trigger', 'after-assistant', 'after-edit']),
@@ -883,7 +893,7 @@ async function fireCompanionOutreach(botId: string, request: OutreachRequest, ct
     const outcome = await runCompanionOutreach(outreach, event);
     if (outcome.status === 'published') return { sessionId: target.id, resultText: 'Delivered to the main chat' };
     const reason = 'reason' in outcome ? outcome.reason : undefined;
-    const diagnostic = outcome.status === 'silent' ? 'empty-response'
+    const diagnostic = signal.aborted ? 'cancelled' : outcome.status === 'silent' ? 'empty-response'
       : reason === 'conversation-changed' ? 'state-changed' : reason ?? 'unknown-failure';
     return skip(reason ?? outcome.status, diagnostic);
   } finally {
@@ -997,10 +1007,13 @@ export function startCompanionAutonomous(takeDue = takeAutonomousDue) {
     log.info('Autonomous companion decision', { companion, reason });
   });
   let running = false;
+  let manualBotId: string | undefined;
+  let manualReason: CompanionOutreachDiagnosticReason | 'waiting' | undefined;
   const current = () => !controller.signal.aborted && isDataOwnerBroadcastScopeCurrent(scope);
   const monitor = { root, current, decisions: new Map<string, AutonomousDecision>() };
   autonomousMonitor = monitor;
   const record = (botId: string, reason: CompanionOutreachDiagnosticReason | 'waiting') => {
+    if (manualBotId === botId) manualReason = reason;
     if (reason !== 'waiting') diagnostics.record(botId, reason);
     if (!current() || autonomousMonitor !== monitor) return;
     if (reason === 'waiting' && monitor.decisions.has(botId)) return;
@@ -1033,7 +1046,8 @@ export function startCompanionAutonomous(takeDue = takeAutonomousDue) {
     }
   };
 
-  async function runTick(botId: string, startsAt: number, reportFailure: (reason: CompanionOutreachDiagnosticReason) => void) {
+  async function runTick(botId: string, startsAt: number, reportFailure: (reason: CompanionOutreachDiagnosticReason) => void,
+    manual = false, manualSignal?: AbortSignal) {
     let reportedFailure = false;
     const initial = await readAutonomousSettings(root, botId);
     if (!initial || (!initial.greeting && !initial.sharing && !initial.contextual)) {
@@ -1061,7 +1075,7 @@ export function startCompanionAutonomous(takeDue = takeAutonomousDue) {
       });
       const key = 'autonomous:' + startsAt;
       const eligible = async () => {
-        if (!current() || !hasLocalAutonomousHome(botId) || Date.now() >= startsAt + AUTONOMOUS_ATTEMPT_MS) return false;
+        if (manualSignal?.aborted || !current() || !hasLocalAutonomousHome(botId) || Date.now() >= startsAt + AUTONOMOUS_ATTEMPT_MS) return false;
         const settings = await readAutonomousSettings(root, botId);
         return JSON.stringify(settings) === JSON.stringify(initial);
       };
@@ -1088,7 +1102,7 @@ export function startCompanionAutonomous(takeDue = takeAutonomousDue) {
         return;
       }
       if (!await eligible()) return;
-      if (!await takeDue(root, botId, Date.now())) {
+      if (!manual && !await takeDue(root, botId, Date.now())) {
         record(botId, 'waiting');
         return;
       }
@@ -1101,7 +1115,7 @@ export function startCompanionAutonomous(takeDue = takeAutonomousDue) {
       }
       const kind = contextual ? 'contextual' : share ? 'sharing' : 'greeting';
       const request: OutreachRequest = {
-        key,
+        key: manual ? `autonomous:debug:${randomUUID()}` : key,
         occurredAt: startsAt, expiresAt: startsAt + AUTONOMOUS_ATTEMPT_MS,
         label: kind,
         kind, identity, topic: share?.activity ?? '', personalContext: contextual,
@@ -1110,7 +1124,7 @@ export function startCompanionAutonomous(takeDue = takeAutonomousDue) {
           reportFailure(reason);
         },
         async authorized() {
-          if (homeChanged || !await eligible()) return false;
+          if (manualSignal?.aborted || homeChanged || !await eligible()) return false;
           const live = await readTarget(botId);
           if (!live || live.id !== activeProfile.id || live.profileVersion !== activeProfile.profileVersion ||
               live.profileVersion !== live.version || live.activeIdentity?.trim() !== identity) return false;
@@ -1120,8 +1134,9 @@ export function startCompanionAutonomous(takeDue = takeAutonomousDue) {
             active.end === share.end && active.activity === share.activity;
         },
       };
+      const dispatchSignal = manualSignal ? AbortSignal.any([controller.signal, manualSignal]) : controller.signal;
       let result = await fireCompanionOutreach(botId, request, {
-        runId: randomUUID(), firedAt: Date.now(), signal: controller.signal,
+        runId: randomUUID(), firedAt: Date.now(), signal: dispatchSignal,
       });
       if (contextual && 'skipped' in result && result.skipped && result.resultText === 'No eligible contextual follow-up' && await eligible()) {
         share = initial.sharing ? await planReader(identity) : undefined;
@@ -1131,7 +1146,7 @@ export function startCompanionAutonomous(takeDue = takeAutonomousDue) {
           request.label = request.kind;
           request.topic = share?.activity ?? '';
           result = await fireCompanionOutreach(botId, request, {
-            runId: randomUUID(), firedAt: Date.now(), signal: controller.signal,
+            runId: randomUUID(), firedAt: Date.now(), signal: dispatchSignal,
           });
         }
       }
@@ -1141,6 +1156,26 @@ export function startCompanionAutonomous(takeDue = takeAutonomousDue) {
       unsubscribe();
     }
   }
+  const debugOnce = async (botId: string, signal?: AbortSignal) => {
+    if (!current() || autonomousMonitor !== monitor) throw new Error('Companion autonomous service is unavailable');
+    if (running) return { status: 'skipped' as const, reason: 'busy' };
+    running = true;
+    manualBotId = botId;
+    manualReason = undefined;
+    try {
+      await runTick(botId, autonomousTickStart(Date.now()), reason => record(botId, reason), true, signal);
+      const reason = manualReason ?? 'unknown-failure';
+      return { status: reason === 'delivered' ? 'published' as const : 'skipped' as const, reason };
+    } catch (error) {
+      if (!signal?.aborted || !(error instanceof DOMException && error.name === 'AbortError')) throw error;
+      record(botId, 'cancelled');
+      return { status: 'skipped' as const, reason: 'cancelled' };
+    } finally {
+      manualBotId = undefined;
+      running = false;
+    }
+  };
+  manualOutreach = debugOnce;
   // Clock-only wakeups. A valid candidate is claimed once; idle ticks never use a model.
   const timer = setInterval(() => void tick().catch(() => log.warn('Companion autonomous tick failed')), 60_000);
   return {
@@ -1149,6 +1184,7 @@ export function startCompanionAutonomous(takeDue = takeAutonomousDue) {
       clearInterval(timer);
       controller.abort();
       if (autonomousMonitor === monitor) autonomousMonitor = undefined;
+      if (manualOutreach === debugOnce) manualOutreach = undefined;
       monitor.decisions.clear();
       diagnostics.stop();
     },

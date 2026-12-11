@@ -1887,6 +1887,8 @@ export interface PiCompanionEmptyStage {
   forkLeafId: string;
   triggerEntryId: string;
   assistantEntryId: string;
+  /** SHA-256 of the native Pi system patch message, or null when Pi emitted none. */
+  systemPatchHash: string | null;
   text: string;
   /** Host calls only after proving the branch was not adopted or opened. */
   discard(): Promise<void>;
@@ -1903,6 +1905,17 @@ type PiProactiveStartOptions = StartSessionOptions & {
   [PI_COMPANION_OFFLINE_SOURCE]?: { sourcePath: string; tempRoot: string };
   [PI_COMPANION_SOURCE_TEMP]?: PiCompanionStageDirectory;
 };
+
+/** Witness only the patch Pi actually reported on the completed native branch. */
+function piCompanionSystemPatchHash(entries: Array<{ type?: unknown; id?: unknown; parentId?: unknown; message?: { role?: unknown } }>,
+  triggerId: string, parentId: unknown): string | null {
+  const patches = entries.filter(entry => entry.type === 'message' && entry.message?.role === 'system');
+  if (!patches.length) return null;
+  if (patches.length !== 1 || patches[0]?.id !== parentId || parentId === triggerId) {
+    throw new Error('Pi companion native system patch is not uniquely placed');
+  }
+  return createHash('sha256').update(JSON.stringify(patches[0].message)).digest('hex');
+}
 
 function piTranscriptHasToolActivity(entries: Array<{ type?: unknown; message?: { role?: unknown; content?: unknown } }>): boolean {
   return entries.some((entry) => {
@@ -2922,7 +2935,7 @@ export class PiAgent extends BaseAgent {
         throw new Error('Pi empty companion session escaped its private directory');
       }
       const rows = data.entries as Array<{
-        type?: unknown; id?: unknown; targetId?: unknown; replacement?: unknown;
+        type?: unknown; id?: unknown; parentId?: unknown; targetId?: unknown; replacement?: unknown;
         message?: { role?: unknown; stopReason?: unknown; content?: unknown };
       }>;
       const users = rows.filter(entry => entry.type === 'message' && entry.message?.role === 'user');
@@ -2938,6 +2951,7 @@ export class PiAgent extends BaseAgent {
           || assistant.message?.stopReason !== 'stop' || text !== completed.value || !edit || edit.id !== data.leafId) {
         throw new Error('Pi empty companion transcript did not prove the completed response and context edit');
       }
+      const systemPatchHash = piCompanionSystemPatchHash(rows, trigger.id, trigger.parentId);
       await candidate.close({ reason: 'navigation' });
       stopped = true;
       await verifyPiForkTranscript(forkPath, {
@@ -2957,7 +2971,7 @@ export class PiAgent extends BaseAgent {
       published = true;
       return {
         sourcePath: null, sourceLeafId: null, producerPid, forkPath: publishedForkPath,
-        forkLeafId: data.leafId, triggerEntryId: trigger.id, assistantEntryId: assistant.id, text,
+        forkLeafId: data.leafId, triggerEntryId: trigger.id, assistantEntryId: assistant.id, text, systemPatchHash,
         discard: () => discardPromise ??= discardPiFork(owned).catch(error => { discardPromise = undefined; throw error; }),
       };
     } finally {
@@ -8681,7 +8695,7 @@ export class PiAgent extends BaseAgent {
           throw new Error('Pi companion transcript could not be verified');
         }
         const appended = data.entries as Array<{
-          type?: unknown; id?: unknown; targetId?: unknown; replacement?: unknown;
+          type?: unknown; id?: unknown; parentId?: unknown; targetId?: unknown; replacement?: unknown;
           message?: { role?: unknown; stopReason?: unknown; content?: unknown };
         }>;
         const users = appended.filter(entry => entry.type === 'message' && entry.message?.role === 'user');
@@ -8698,6 +8712,7 @@ export class PiAgent extends BaseAgent {
             || !edit || edit.id !== data.leafId) {
           throw new Error('Pi companion transcript did not prove the completed response and context edit');
         }
+        const systemPatchHash = piCompanionSystemPatchHash(appended, trigger.id, trigger.parentId);
         await candidate.close({ reason: 'navigation' });
         stopped = true;
         await verifyPiForkTranscript(forkPath, {
@@ -8720,7 +8735,7 @@ export class PiAgent extends BaseAgent {
         return {
           sourcePath: source.path, sourceLeafId: source.leafId, sourcePid: source.pid,
           forkPath: publishedForkPath, forkLeafId: data.leafId,
-          triggerEntryId: trigger.id, assistantEntryId: assistant.id, text,
+          triggerEntryId: trigger.id, assistantEntryId: assistant.id, text, systemPatchHash,
           discard: async () => runExclusivePiRpc(async () => {
             if (forkUse.discarded) return;
             if (forkUse.attempted || companionSwitchUnconfirmed || companionSwitchPending

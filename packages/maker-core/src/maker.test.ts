@@ -482,7 +482,7 @@ describe('Maker empty Pi companion staging', () => {
   };
   const makeStage = (discard: () => Promise<void>): PiCompanionEmptyStage => ({
     sourcePath: null, sourceLeafId: null, producerPid: 123, forkPath: '/candidate',
-    forkLeafId: 'leaf', triggerEntryId: 'trigger', assistantEntryId: 'assistant', text: 'hello', discard,
+    forkLeafId: 'leaf', triggerEntryId: 'trigger', assistantEntryId: 'assistant', systemPatchHash: null, text: 'hello', discard,
   });
 
   it('stages without storage, hooks or Session publication while ordinary creation waits', async () => {

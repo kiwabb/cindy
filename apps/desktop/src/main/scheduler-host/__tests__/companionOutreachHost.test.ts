@@ -25,7 +25,8 @@ import { readPiCompanionEmptyTranscriptProof, readPiCompanionTranscriptProof } f
 import { CompanionOutreachLedger } from '../companionOutreachLedger.js';
 import { createHash } from 'node:crypto';
 import {
-  companionAutonomousSettings, startCompanionAutonomous, createCompanionFollowUp, readCompanionOutreachNote, withCompanionFollowUps,
+  companionAutonomousSettings, debugCompanionOutreachOnce, startCompanionAutonomous,
+  createCompanionFollowUp, readCompanionOutreachNote, withCompanionFollowUps,
 } from '../companionOutreachHost.js';
 import { currentPersonalFollowUpBinding, withPersonalFollowUpBinding } from '../personalFollowUpBinding.js';
 import { readOrCreateAutonomousSchedule } from '../companionAutonomousSchedule.js';
@@ -223,10 +224,16 @@ it('reports actual local monitor state without changing schedules or leaking own
     expect((await companionAutonomousSettings(botId, { greeting: true, paused: true })).monitor.nextAt).toBeNull();
     await engine.tick();
     expect((await companionAutonomousSettings(botId)).monitor.lastDecision).toEqual({ at: start, reason: 'paused' });
+    expect(await debugCompanionOutreachOnce(botId)).toEqual({ status: 'skipped', reason: 'paused' });
+    expect((await companionAutonomousSettings(botId)).monitor.nextAt).toBeNull();
     vi.setSystemTime(start + 60_000);
     await engine.tick();
     expect((await companionAutonomousSettings(botId)).monitor.lastDecision).toEqual({ at: start + 60_000, reason: 'paused' });
     expect(h.log.mock.calls.filter(call => call[1]?.reason === 'paused')).toHaveLength(1);
+    await companionAutonomousSettings(botId, { resume: true });
+    vi.setSystemTime(Date.parse('2026-11-24T02:00:00+08:00'));
+    expect(await debugCompanionOutreachOnce(botId)).toEqual({ status: 'skipped', reason: 'quiet-hours' });
+    expect((await companionAutonomousSettings(botId)).monitor.nextAt).toBeNull();
 
     const scheduleDir = join(root, 'companion-autonomous-schedules');
     const schedule = join(scheduleDir, `${createHash('sha256').update(botId).digest('hex')}.json`);
@@ -243,6 +250,7 @@ it('reports actual local monitor state without changing schedules or leaking own
     expect((await companionAutonomousSettings(botId)).monitor).toMatchObject({ active: false, lastDecision: null });
     engine.stop();
     expect((await companionAutonomousSettings(botId)).monitor.active).toBe(false);
+    expect(() => debugCompanionOutreachOnce(botId)).toThrow('unavailable');
   } finally {
     engine.stop();
     await rm(root, { recursive: true, force: true });
@@ -378,6 +386,8 @@ it.skipIf(process.platform !== 'darwin' && process.platform !== 'win32')('uses t
       await engine.tick();
       expect((await companionAutonomousSettings(botId)).monitor.lastDecision)
         .toEqual({ at: evening + idleInterval, reason: 'no-sharing-plan' });
+      expect(await debugCompanionOutreachOnce(botId)).toEqual({ status: 'skipped', reason: 'no-sharing-plan' });
+      expect((await companionAutonomousSettings(botId)).monitor.nextAt).toBe(nextAt);
       due = true;
       expect(h.publish).toHaveBeenCalledOnce();
       await companionAutonomousSettings(botId, { greeting: true });
@@ -732,9 +742,9 @@ it.skipIf(process.platform !== 'darwin' && process.platform !== 'win32')('uses t
 // Minimal inputs: one old native user entry or NULL source, an input/permission
 // change, a profile CAS race, or a lost commit reply. No profile or network access.
 it.skipIf(process.platform !== 'darwin' && process.platform !== 'win32').each([
-  ['cold', 'success'], ['live', 'success'], ['empty', 'success'],
+  ['cold', 'success'], ['live', 'success'], ['empty', 'success'], ['cold', 'patch-valid'], ['empty', 'patch-valid'],
   ['cold', 'input'], ['cold', 'revoke'], ['cold', 'cancel'], ['cold', 'profile-cas'], ['cold', 'lost-reply'], ['cold', 'lost-wish-reply'], ['cold', 'memory-revoked'],
-  ['cold', 'writer-busy'], ['cold', 'source-unavailable'], ['cold', 'unverified'], ['cold', 'unexpected'], ['cold', 'recovery-pending'], ['cold', 'silent'],
+  ['cold', 'writer-busy'], ['cold', 'source-unavailable'], ['cold', 'unverified'], ['cold', 'unexpected'], ['cold', 'patch-forged'], ['empty', 'patch-forged'], ['cold', 'recovery-pending'], ['cold', 'silent'], ['cold', 'manual-abort'],
 ] as const)('adopts Pi %s source safely with %s', async (kind, scenario) => {
   const sqlite = new Database(':memory:');
   const root = await realpath(await mkdtemp(join(tmpdir(), 'cindy-pi-outreach-')));
@@ -754,6 +764,7 @@ it.skipIf(process.platform !== 'darwin' && process.platform !== 'win32').each([
   vi.useFakeTimers({ toFake: ['Date'] });
   vi.setSystemTime(now);
   let engine: { tick(): Promise<void>; stop(): void } | undefined;
+  const manualAbort = new AbortController();
   try {
     sqlite.loadExtension(join(process.cwd(), 'native', 'sqlite-vec',
       `${process.platform}-${process.arch}`, process.platform === 'win32' ? 'vec0.dll' : 'vec0.dylib'));
@@ -789,10 +800,15 @@ it.skipIf(process.platform !== 'darwin' && process.platform !== 'win32').each([
       }
       await input.beforeDispatch?.();
       const source = kind === 'empty' ? null : sourcePath;
+      const patch = scenario.startsWith('patch-') ? { type: 'message', id: 'native-patch', parentId: source ? 'base' : null,
+        message: { role: 'system', content: '', sections: { preamble: 'Trusted Pi identity' }, timestamp: now } } : null;
+      const systemPatchHash = patch ? createHash('sha256').update(JSON.stringify(patch.message)).digest('hex') : null;
+      if (patch && scenario === 'patch-forged') patch.message.sections.preamble = 'Forged prompt text';
       await writeFile(forkPath, lines([
         { type: 'session', version: 3, id: 'fork', timestamp: new Date(now).toISOString(), cwd: root, ...(source ? { parentSession: source } : {}) },
         ...(source ? base : []),
-        { type: 'message', id: 'trigger', parentId: source ? 'base' : null, message: { role: 'user', content: 'internal prompt' } },
+        ...(patch ? [patch] : []),
+        { type: 'message', id: 'trigger', parentId: patch ? patch.id : source ? 'base' : null, message: { role: 'user', content: 'internal prompt' } },
         ...(scenario === 'unexpected' ? [{ type: 'message', id: 'extra', parentId: 'trigger',
           message: { role: 'toolResult', content: 'private tool result' } }] : []),
         { type: 'message', id: 'assistant', parentId: scenario === 'unexpected' ? 'extra' : 'trigger', message: { role: 'assistant', stopReason: 'stop', content: [{ type: 'text', text: scenario === 'unverified' ? 'tampered private reply' : text }] } },
@@ -815,9 +831,11 @@ it.skipIf(process.platform !== 'darwin' && process.platform !== 'win32').each([
           content: JSON.stringify('Please keep this input'), createdAt: now,
         }).run();
       }
+      if (scenario === 'manual-abort') manualAbort.abort();
       return {
         sourcePid: process.pid, producerPid: 2147483647, sourcePath: source, sourceLeafId: source ? 'base' : null,
         forkPath, forkLeafId: 'edit', triggerEntryId: 'trigger', assistantEntryId: 'assistant', text,
+        systemPatchHash,
         discard: async () => { await rm(forkPath, { force: true }); },
       };
     };
@@ -894,19 +912,24 @@ it.skipIf(process.platform !== 'darwin' && process.platform !== 'win32').each([
     await companionAutonomousSettings(botId, { greeting: !planning, sharing: false, contextual: !!planning });
     h.log.mockClear();
     engine = startCompanionAutonomous(async () => true);
-    await engine.tick();
-    await engine.tick();
+    if (scenario === 'manual-abort') {
+      expect(await debugCompanionOutreachOnce(botId, manualAbort.signal)).toEqual({ status: 'skipped', reason: 'cancelled' });
+    } else {
+      await engine.tick();
+      await engine.tick();
+    }
     expect(h.generate).not.toHaveBeenCalled();
     const expectedReason = scenario === 'writer-busy' ? 'pi-writer-busy'
       : scenario === 'source-unavailable' ? 'pi-source-unavailable'
-      : scenario === 'unverified' || scenario === 'unexpected' ? 'pi-transcript-unverified'
+      : scenario === 'unverified' || scenario === 'unexpected' || scenario === 'patch-forged' ? 'pi-transcript-unverified'
+      : scenario === 'manual-abort' ? 'cancelled'
       : scenario === 'recovery-pending' ? 'pi-recovery-pending' : null;
     if (expectedReason) {
       expect(h.log).toHaveBeenCalledWith('Autonomous companion decision', expect.objectContaining({ reason: expectedReason }));
-      if (scenario === 'unverified' || scenario === 'unexpected') {
+      if (scenario === 'unverified' || scenario === 'unexpected' || scenario === 'patch-forged') {
         const companion = createHash('sha256').update(botId).digest('hex').slice(0, 16);
         expect(h.log).toHaveBeenCalledWith(`Pi companion transcript proof failed ${JSON.stringify({
-          companion, code: 'UNVERIFIED', stage: scenario === 'unexpected' ? 'unexpected-entry' : 'assistant',
+          companion, code: 'UNVERIFIED', stage: scenario === 'unexpected' ? 'unexpected-entry' : scenario === 'patch-forged' ? 'system-patch' : 'assistant',
           entryType: scenario === 'unexpected' ? 'message' : null, role: scenario === 'unexpected' ? 'toolResult' : null,
           position: scenario === 'unexpected' ? 'after-trigger' : null,
         })}`);
@@ -919,6 +942,7 @@ it.skipIf(process.platform !== 'darwin' && process.platform !== 'win32').each([
       expect(diagnostics).not.toContain('Earlier conversation');
       expect(diagnostics).not.toContain('tampered private reply');
       expect(diagnostics).not.toContain('private tool result');
+      expect(diagnostics).not.toContain('Forged prompt text');
     }
     const rows = db.select().from(messages).all();
     const assistant = rows.filter(row => row.role === 'assistant');
@@ -929,7 +953,7 @@ it.skipIf(process.platform !== 'darwin' && process.platform !== 'win32').each([
     if (scenario === 'lost-reply') {
       expect(rows.find(row => row.id === 'accepted-user')?.content).toBe(JSON.stringify('Please keep this input'));
     }
-    if (scenario === 'success' || scenario === 'lost-reply' || scenario === 'lost-wish-reply') {
+    if (scenario === 'success' || scenario === 'patch-valid' || scenario === 'lost-reply' || scenario === 'lost-wish-reply') {
       expect(publishAttempts).toBe(1);
       expect(pointer).toBe(forkPath);
       expect(assistant).toHaveLength(1);
@@ -941,6 +965,8 @@ it.skipIf(process.platform !== 'darwin' && process.platform !== 'win32').each([
       const proofArgs = {
         forkPath, forkLeafId: 'edit', triggerEntryId: 'trigger', assistantEntryId: 'assistant',
         responseHash: createHash('sha256').update(text).digest('hex'),
+        systemPatchHash: scenario === 'patch-valid'
+          ? createHash('sha256').update(JSON.stringify({ role: 'system', content: '', sections: { preamble: 'Trusted Pi identity' }, timestamp: now })).digest('hex') : null,
       };
       const proof = kind === 'empty'
         ? await readPiCompanionEmptyTranscriptProof(proofArgs)
@@ -948,9 +974,9 @@ it.skipIf(process.platform !== 'darwin' && process.platform !== 'win32').each([
       expect(proof.forkContentVerified).toBe(true);
       expect(await readFile(pointer!, 'utf8')).toContain(text);
     } else {
-      expect(pointer).toBe(sourcePath);
+      expect(pointer).toBe(kind === 'empty' ? null : sourcePath);
       expect(assistant).toHaveLength(0);
-      expect(rows.find(row => row.id === 'old-user')?.content).toBe(JSON.stringify('Earlier conversation'));
+      if (kind !== 'empty') expect(rows.find(row => row.id === 'old-user')?.content).toBe(JSON.stringify('Earlier conversation'));
       if (scenario === 'profile-cas') expect(publishAttempts).toBe(1);
       if (scenario === 'input' || scenario === 'cancel') {
         expect(rows.find(row => row.id === 'accepted-user')?.content).toBe(JSON.stringify('Please keep this input'));

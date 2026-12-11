@@ -19,6 +19,8 @@ const candidateSchema = z.strictObject({
   nativePid: z.number().int().positive().max(Number.MAX_SAFE_INTEGER),
   source: nativeVersion.nullable(), fork: nativeVersion, triggerEntryId: id, assistantEntryId: id,
   responseHash: z.string().regex(/^[a-f0-9]{64}$/),
+  // Optional for older journals: missing witness authorizes no system patch.
+  systemPatchHash: z.string().regex(/^[a-f0-9]{64}$/).nullable().optional(),
 });
 const entrySchema = z.strictObject({
   candidate: candidateSchema,

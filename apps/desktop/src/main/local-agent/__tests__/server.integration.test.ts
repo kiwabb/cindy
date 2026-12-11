@@ -24,7 +24,7 @@ vi.mock('../../utils/atomicWriteFile.js', async (importOriginal) => {
     },
   };
 });
-import { createLocalAgentServer, type LocalAgentServerDeps } from '../server.js';
+import { createLocalAgentServer, LocalAgentError, type LocalAgentServerDeps } from '../server.js';
 import type { LocalAgentModel } from '../catalog.js';
 import { formatLocalAgentConnectionCode } from '../../../shared/localAgent.js';
 const { LocalAgentClient, parseConnectionCode } = await import(
@@ -126,6 +126,66 @@ async function fixture(overrides: Partial<LocalAgentServerDeps> = {}) {
 }
 
 describe('local application authorization and lifecycle', () => {
+  // Real RPC boundary: a paired grant is necessary, the companion is fixed by
+  // a single validated ID, and replaying a write request must not send twice.
+  it('accepts an approved one-shot companion request without exposing it to unpaired clients', async () => {
+    const debugCompanion = vi.fn(async () => ({ status: 'published' as const, reason: 'delivered' }));
+    const f = await fixture({ debugCompanion });
+    expect((await f.rpc('capabilities')).result.methods).toContain('companion/debug-once');
+    expect((await f.rpc('companion/debug-once', { botId: 'bot-a', owner: 'owner' })).error.code).toBe('UNAUTHORIZED');
+    const token = await f.connect({ id: 'monitor', name: 'Monitor' });
+    expect((await f.rpc('companion/debug-once', { botId: '../other', owner: 'owner' }, token)).error.code).toBe('INVALID_REQUEST');
+    expect((await f.rpc('companion/debug-once', { botId: 'bot-a', owner: '../other' }, token)).error.code).toBe('INVALID_REQUEST');
+    expect((await f.rpc('companion/debug-once', { botId: 'bot-a', owner: 'owner', extra: true }, token)).error.code).toBe('INVALID_REQUEST');
+    expect(debugCompanion).not.toHaveBeenCalled();
+    const id = 'client123:100';
+    expect((await f.rpc('companion/debug-once', { botId: 'bot-a', owner: 'owner' }, token, id)).result)
+      .toEqual({ status: 'published', reason: 'delivered' });
+    expect((await f.rpc('companion/debug-once', { botId: 'bot-a', owner: 'owner' }, token, id)).result)
+      .toEqual({ status: 'published', reason: 'delivered' });
+    expect(debugCompanion).toHaveBeenCalledOnce();
+    expect(debugCompanion).toHaveBeenCalledWith('bot-a', 'owner', { id: 'monitor', name: 'Monitor' }, expect.any(AbortSignal));
+  });
+
+  it('revokes a live grant while native send confirmation is open, then refuses its late approval', async () => {
+    const { promise: prompting, resolve: entered } = Promise.withResolvers<void>();
+    const { promise: approval, resolve: approve } = Promise.withResolvers<void>();
+    const send = vi.fn();
+    const f = await fixture({
+      debugCompanion: async (_botId, _owner, _client, signal) => {
+        entered();
+        await approval;
+        if (signal.aborted) throw new LocalAgentError('UNAUTHORIZED', '连接授权已撤销。');
+        send();
+        return { status: 'published', reason: 'delivered' };
+      },
+    });
+    const token = await f.connect({ id: 'monitor', name: 'Monitor' });
+    const pending = f.rpc('companion/debug-once', { botId: 'bot-a', owner: 'owner' }, token);
+    await prompting;
+    await f.server().revoke(f.server().connections()[0].id);
+    approve();
+    expect((await pending).error.code).toBe('UNAUTHORIZED');
+    expect(send).not.toHaveBeenCalled();
+  });
+
+  it('reports an unknown outcome if a grant is revoked after the scheduler starts', async () => {
+    const { promise: scheduling, resolve: started } = Promise.withResolvers<void>();
+    const { promise: completion, resolve: finish } = Promise.withResolvers<void>();
+    const f = await fixture({
+      debugCompanion: async () => {
+        started();
+        await completion;
+        return { status: 'published', reason: 'delivered' };
+      },
+    });
+    const token = await f.connect({ id: 'monitor', name: 'Monitor' });
+    const pending = f.rpc('companion/debug-once', { botId: 'bot-a', owner: 'owner' }, token);
+    await scheduling;
+    await f.server().revoke(f.server().connections()[0].id);
+    finish();
+    expect((await pending).error.code).toBe('OUTCOME_UNKNOWN');
+  });
   // #7631: only the owner setting may publish app sessions. RPC parameters
   // cannot enable it; the preference survives an API restart without allowing
   // the caller to select an existing Cindy task.
