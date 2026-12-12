@@ -51,6 +51,11 @@ export interface ActivityTransition {
   sessionId: string;
   previous: ActivityState | null;
   current: ActivityState | null;
+  /**
+   * 变化发生时 Cindy 正在退出（或切账号拆会话）：宿主关掉会话产生的「结束 / 移除」不是任务真正停下，
+   * 不能当成完成或主人停止；这串请求留着，重启后由续跑结果或启动扫描（被打断）收尾。
+   */
+  duringShutdown?: boolean;
 }
 
 export interface ProjectionFacts {
@@ -58,6 +63,8 @@ export interface ProjectionFacts {
   error: string | null;
   /** 投递前失败的那条排队输入（出错横幅 + queue-head 恢复）。 */
   failedHead: PersistedInputRow | null;
+  /** 同 ActivityTransition.duringShutdown：退出时队列被清空不算「真正停下」。 */
+  duringShutdown?: boolean;
 }
 
 export type TargetState = 'available' | 'unavailable' | 'unsupported';
@@ -79,6 +86,10 @@ export interface DispatcherNoticeDeps {
   readResult(taskId: string, sinceMs: number): Promise<string | null>;
   /** 最近一条出错行的说明。 */
   readLastError(taskId: string, sinceMs: number): Promise<string | null>;
+  /** 这串请求开始之后，任务有没有产出过任何回复或工具调用。 */
+  hasOutputSince?(taskId: string, sinceMs: number): Promise<boolean>;
+  /** 稍后再做一次（默认 setTimeout）；测试注入以便同步推进。 */
+  later?(ms: number, run: () => void): void;
   /** 这件任务能不能作为派发方通知的对象（伙伴对话、协同成员、复核等宿主内部任务不算）。 */
   isEligibleTask?(taskId: string): Promise<boolean>;
   /** 当前这一轮开始的时刻（灵动岛活动快照）；没有在跑时为 null。 */
@@ -101,6 +112,12 @@ export interface DispatcherNoticeDeps {
   alertOwner(input: { taskId: string; title: string; body: string; eventId: string }): void;
 }
 
+/**
+ * 「完成」却没有任何产出时，先不报，过这么久再核一次。Agent 自己插进来的一小轮（例如 Claude Code 续上会话时
+ * 先报「上次的后台命令没跑完」）结束后，紧接着才处理派发方的消息，中间可能隔十几秒才看到新一轮开始。
+ */
+export const EMPTY_COMPLETION_RECHECK_MS = 90_000;
+
 const OWNER_ALERT = {
   zh: {
     unavailable: (title: string) => `任务「${title}」有状态变化，但派发它的对话已归档、删除或暂停，请直接查看任务。`,
@@ -112,6 +129,9 @@ const OWNER_ALERT = {
 
 export function createDispatcherNoticeService(deps: DispatcherNoticeDeps) {
   const chains = new Map<string, Promise<void>>();
+  /** 等着复核「空完成」的任务（同一件只排一次）。 */
+  const emptyRechecks = new Set<string>();
+  const later = deps.later ?? ((ms: number, run: () => void) => { const timer = setTimeout(run, ms); timer.unref?.(); });
   /** 还挂着请求的任务（内存索引，给高频的投影回调做快速过滤）。 */
   const open = new Set<string>();
   /** 已处理过的投递失败（同一条输入只通知一次；进程内即可，重启后横幅也会重来一次由去重 id 兜住）。 */
@@ -215,15 +235,37 @@ export function createDispatcherNoticeService(deps: DispatcherNoticeDeps) {
     }
   }
 
-  async function checkStopped(taskId: string, phase: 'completed' | 'error'): Promise<void> {
+  async function checkStopped(taskId: string, phase: 'completed' | 'error', options: { confirmEmpty?: boolean } = {}): Promise<void> {
     const record = await deps.store.read(taskId);
     const chain = record.chain;
     if (!chain) return;
     const settled = deps.isSettled(taskId);
+    if (settled && phase === 'completed' && !options.confirmEmpty && deps.hasOutputSince
+      && !(await deps.hasOutputSince(taskId, chain.startedAt))) {
+      // 「完成」了却一个字、一个工具调用都没有：多半不是这串请求做完了，而是 Agent 自己插进来的一小轮
+      // 或上一轮留下的终态。先记下终态不结清，等新一轮开始；一直没动静再按完成报。
+      await update(taskId, (current, env) => onStopped(current, { phase, settled: false }, deps.now(), env));
+      scheduleEmptyRecheck(taskId, chain.startedAt);
+      return;
+    }
     const result = settled && phase === 'completed' ? await deps.readResult(taskId, chain.startedAt) : null;
     const error = phase === 'error' ? await deps.readLastError(taskId, chain.startedAt) : null;
     await update(taskId, (current, env) => onStopped(current, { phase, settled,
       ...(result ? { result } : {}), ...(error ? { error } : {}) }, deps.now(), env));
+  }
+
+  function scheduleEmptyRecheck(taskId: string, chainStartedAt: number): void {
+    if (emptyRechecks.has(taskId)) return;
+    emptyRechecks.add(taskId);
+    later(EMPTY_COMPLETION_RECHECK_MS, () => void serial(taskId, async () => {
+      emptyRechecks.delete(taskId);
+      const record = await deps.store.read(taskId);
+      const chain = record.chain;
+      // 这期间开了新一轮（终态被清掉）或换了一串请求：交给那一轮自己的收尾。
+      if (!chain || chain.startedAt !== chainStartedAt || chain.lastTerminal !== 'completed') return;
+      if (deps.isActive(taskId) || !deps.isSettled(taskId)) return;
+      await checkStopped(taskId, 'completed', { confirmEmpty: true });
+    }));
   }
 
   return {
@@ -231,6 +273,10 @@ export function createDispatcherNoticeService(deps: DispatcherNoticeDeps) {
     onActivity(transition: ActivityTransition): Promise<void> {
       const { sessionId, previous, current } = transition;
       if (!isPhaseEdge(previous, current)) return Promise.resolve();
+      // 退出时宿主关会话：结束或移除都不是任务停下，也不是主人停止。开始与等待照常处理。
+      if (transition.duringShutdown && (!current || current.phase === 'completed' || current.phase === 'error')) {
+        return Promise.resolve();
+      }
       return serial(sessionId, async () => {
         if (!current) {
           // 运行中或等待中被移除：主人停止（或任务被关闭）。先把这一轮的输入归类掉（推进游标，
@@ -265,6 +311,7 @@ export function createDispatcherNoticeService(deps: DispatcherNoticeDeps) {
     /** 输入协调器投影变化：补判「真正停下」，以及派发方消息投递前失败。 */
     onProjection(facts: ProjectionFacts): Promise<void> {
       const { sessionId } = facts;
+      if (facts.duringShutdown) return Promise.resolve();
       return serial(sessionId, async () => {
         if (facts.error && facts.failedHead && !failedInputs.has(`${sessionId}:${facts.failedHead.clientId}`)) {
           failedInputs.add(`${sessionId}:${facts.failedHead.clientId}`);
