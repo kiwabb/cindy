@@ -1114,6 +1114,7 @@ export interface AgentDeps {
       deviceHostedGuestProviderId?: string;
       /** Owning guest session for model authorization on requests without thread headers. */
       deviceHostedGuestSessionId?: string;
+      scheduledShellOnly?: boolean;
       deviceHostedGuestModelIds?: readonly string[];
     },
   ) => Promise<CodexExtraSpawnConfig>;

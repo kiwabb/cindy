@@ -49,8 +49,10 @@ async function listFiles(dir: string): Promise<string[]> {
 
 describe.skipIf(!binaryPath)('Codex device-hosted guest with a real app-server', () => {
   // 本机应用复用真实 app-server 夹具；历史 hhh namespace 验证 v1 兼容，不读取用户凭据。
-  it.each([true, false, 'local-host-only', 'local-native', 'hosted-client-only'] as const)('keeps this computer\'s Codex home out of the session (guest: %s)', async (variant) => {
+  it.each([true, false, 'local-host-only', 'local-native', 'hosted-client-only', 'scheduled-shell', 'scheduled-default'] as const)('keeps this computer\'s Codex home out of the session (guest: %s)', async (variant) => {
     const guest = variant === true;
+    const scheduled = variant === 'scheduled-shell' || variant === 'scheduled-default';
+    const shellOnly = variant === 'scheduled-shell';
     const localHostOnly = variant === 'local-host-only' || variant === 'hosted-client-only';
     const localClient = localHostOnly || variant === 'local-native';
     const root = realpathSync.native(await mkdtemp(path.join(tmpdir(), 'cindy-codex-guest-native-')));
@@ -94,7 +96,10 @@ describe.skipIf(!binaryPath)('Codex device-hosted guest with a real app-server',
         bodies.push(body);
         const item = localHostOnly && bodies.length === 1
           ? { type: 'function_call', id: 'fc-1', call_id: 'call-1', namespace: 'mcp__hhh', name: 'echo', arguments: '{}', status: 'completed' }
-          : { type: 'message', id: 'msg-1', role: 'assistant', status: 'completed', content: [{ type: 'output_text', text: 'DONE', annotations: [] }] };
+          : shellOnly && bodies.length === 1
+            ? { type: 'custom_tool_call', id: 'scheduled-shell-call', call_id: 'scheduled-shell-1', name: 'exec',
+                input: 'text(await tools.exec_command({cmd:"printf %s%s CINDY_SCHEDULED_ SHELL_CANARY"}));' }
+            : { type: 'message', id: 'msg-1', role: 'assistant', status: 'completed', content: [{ type: 'output_text', text: 'DONE', annotations: [] }] };
         const events = [
           { type: 'response.created', response: { id: 'r1', status: 'in_progress', output: [] } },
           { type: 'response.output_item.done', output_index: 0, item },
@@ -115,7 +120,7 @@ describe.skipIf(!binaryPath)('Codex device-hosted guest with a real app-server',
     await mkdir(path.join(root, 'task-codex-home'), { recursive: true });
     await new Promise((resolve) => setTimeout(resolve, 1_000));
 
-    const spawnContexts: Array<{ accountHostKey?: string; runtimeCodexHome?: string; deviceHostedGuestProviderId?: string }> = [];
+    const spawnContexts: Array<{ accountHostKey?: string; runtimeCodexHome?: string; deviceHostedGuestProviderId?: string; scheduledShellOnly?: boolean }> = [];
     const registeredRoutes: Array<{ threadId: string; text: string; smartSubagentRoutes?: unknown; subagentRoute?: unknown }> = [];
     const agent = new CodexAgent({
       binaryPath: binaryPath!,
@@ -143,8 +148,13 @@ describe.skipIf(!binaryPath)('Codex device-hosted guest with a real app-server',
           '-c', 'check_for_update_on_startup=false',
           '-c', 'analytics.enabled=false',
           // Provider defaults must stay excluded after native rewind/fork too.
-          ...(localClient || guest ? ['-c', `mcp_servers.private_canary={url="${endpoint}/mcp",enabled=true}`] : []),
+          ...(localClient || guest || scheduled ? ['-c', `mcp_servers.private_canary={url="${endpoint}/mcp",enabled=true}`] : []),
           ...(guest ? ['-c', 'features.apps=true'] : []),
+          ...(scheduled ? [
+            '-c', 'features.code_mode_only=true',
+            '-c', 'features.code_mode_tool_search=false',
+            '-c', 'web_search="live"',
+          ] : []),
           // 本机用户开了智能子代理调配时 host 会带上的配置；受邀者的 app-server 不接受。
           '-c', 'features.multi_agent_v2.expose_spawn_agent_model_overrides=true',
         ],
@@ -186,7 +196,7 @@ describe.skipIf(!binaryPath)('Codex device-hosted guest with a real app-server',
       } : {}),
     };
     try {
-      const handle = await agent.startSession({
+      const startOptions: Parameters<CodexAgent['startSession']>[0] = {
         ...(variant === 'hosted-client-only' ? { deviceHosted } : {}),
         sessionId: guest ? 'guest-native' : 'owner-native',
         model: 'gpt-5.5',
@@ -198,8 +208,9 @@ describe.skipIf(!binaryPath)('Codex device-hosted guest with a real app-server',
           userPrompt: 'CLIENT_INSTRUCTIONS_CANARY',
           makerMemoryIndexSnapshot: 'PRIVATE_MEMORY_INDEX_CANARY',
         } : {}),
-        ...(localClient ? {[LOCAL_AGENT_CLIENT]:{url:`${endpoint}/mcp`,token:'fixture',hostToolsOnly:localHostOnly,mcpName:'hhh',storageDirectory:path.join(sessionRoot,'client-a')}} : {deviceHosted}),
-      });
+        ...(localClient ? {[LOCAL_AGENT_CLIENT]:{url:`${endpoint}/mcp`,token:'fixture',hostToolsOnly:localHostOnly,mcpName:'hhh',storageDirectory:path.join(sessionRoot,'client-a')}} : scheduled ? { vendorOptions: { source: 'scheduler', ...(shellOnly ? { scheduledShellOnly: true } : {}) } } : {deviceHosted}),
+      };
+      const handle = await agent.startSession(startOptions);
       const done = (async () => {
         for await (const event of handle.events()) {
           if (event.type === 'error') throw new Error(JSON.stringify(event));
@@ -208,6 +219,48 @@ describe.skipIf(!binaryPath)('Codex device-hosted guest with a real app-server',
       })();
       await handle.send({ type: 'user', content: 'hello' }, { throwOnStartFailure: true });
       await done;
+      if (scheduled) {
+        expect(spawnContexts.some(ctx => ctx.scheduledShellOnly === true && !!ctx.accountHostKey)).toBe(shellOnly);
+        const request = JSON.parse(bodies[0]!);
+        const descriptions = request.tools.map(({ name, type, description }: { name?: string; type: string; description?: string }) =>
+          ({ name: name ?? type, length: description ? Buffer.byteLength(description, 'utf8') : 0 }));
+        expect(descriptions.some(({ length }: { length: number }) => length > 0)).toBe(true);
+        expect(descriptions.every(({ length }: { length: number }) => length <= 1_048_576)).toBe(true);
+        const exposesFixtureMcp = /private_canary|HHH host echo/.test(JSON.stringify(request.tools));
+        const exposesWeb = request.tools.some(({ type }: { type: string }) => type === 'web_search');
+        console.info('Scheduled Codex egress tools', { variant, exposesFixtureMcp, exposesWeb, descriptions });
+        if (shellOnly) expect(exposesFixtureMcp).toBe(false);
+        expect(exposesWeb).toBe(!shellOnly);
+        expect(JSON.stringify(request.tools)).toMatch(/exec_command|shell_command/);
+        expect(hostToolCalls).toBe(0);
+        if (shellOnly) {
+          const shellOutput = bodies.slice(1).flatMap(body => JSON.parse(body).input ?? []).some(
+            item => item.type === 'custom_tool_call_output' && item.call_id === 'scheduled-shell-1' &&
+              JSON.stringify(item.output).includes('CINDY_SCHEDULED_SHELL_CANARY'),
+          );
+          expect(shellOutput).toBe(true);
+        }
+        const threadId = handle.id;
+        await handle.close();
+        if (shellOnly) {
+          const resumed = await agent.startSession({ ...startOptions, resumeSessionId: threadId });
+          try {
+            const finished = (async () => {
+              for await (const event of resumed.events()) {
+                if (event.type === 'error') throw new Error(JSON.stringify(event));
+                if (event.type === 'done') return;
+              }
+            })();
+            await resumed.send({ type: 'user', content: 'continue the scheduled task' }, { throwOnStartFailure: true });
+            await finished;
+            const afterResume = JSON.parse(bodies.at(-1)!);
+            expect(afterResume.tools).toEqual(request.tools);
+          } finally {
+            await resumed.close();
+          }
+        }
+        return;
+      }
       // 按这个线程向 Codex 查功能状态：受邀者线程里白名单之外的功能都是关着的；同账号线程里有开着的。
       const hosts = (agent as unknown as { hosts: Map<string, { request: (method: string, params: unknown) => Promise<unknown> }> }).hosts;
       const threadHost = [...hosts].find(([key]) => key.startsWith('local-guest:') === guest)?.[1];

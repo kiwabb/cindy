@@ -941,6 +941,75 @@ describe('Scheduler', () => {
   });
 
 
+  it('keeps explicit scheduled tools across pause, reload and dispatch', async () => {
+    const input = { ...baseInput, agentKind: 'codex', codexToolPolicy: 'shell-only' } as const;
+    await expect(h.scheduler.create({ ...input, persistentSession: true })).rejects.toThrow('independent local Codex');
+    const saved = await h.scheduler.create(input);
+    await expect(h.scheduler.update(saved.id, { agentKind: 'claude-code' })).rejects.toThrow('independent local Codex');
+    expect((await h.scheduler.update(saved.id, { scriptConfig: null })).codexToolPolicy).toBe('shell-only');
+    await h.scheduler.pause(saved.id);
+    const restarted = makeHarness({ storage: h.storage, clock: h.clock });
+    await restarted.scheduler.resume(saved.id);
+    await restarted.scheduler.runNow(saved.id);
+    expect(restarted.fireCalls[0]?.schedule.codexToolPolicy).toBe('shell-only');
+    const cleared = await restarted.scheduler.update(saved.id, { codexToolPolicy: null });
+    expect(cleared.codexToolPolicy).toBeUndefined();
+  });
+
+  it('replaces execution settings on mode changes and does not clear a script when clearing an absent Codex policy', async () => {
+    const job = await h.scheduler.create({ ...baseInput, agentKind: 'codex', codexToolPolicy: 'shell-only' });
+    const scriptConfig = { command: 'node job.mjs', capabilities: [] };
+    await expect(h.scheduler.update(job.id, { executionMode: 'script' })).rejects.toThrow('non-empty command');
+    const script = await h.scheduler.update(job.id, {
+      executionMode: 'script', workspaceKind: 'project', workingDir: '/repo', scriptConfig,
+    });
+    expect(script.codexToolPolicy).toBeUndefined();
+    expect((await h.scheduler.update(job.id, { codexToolPolicy: null })).scriptConfig).toEqual(scriptConfig);
+    const defaultAgent = await h.scheduler.update(job.id, { executionMode: 'agent' });
+    expect(defaultAgent.scriptConfig).toBeUndefined();
+    expect(defaultAgent.codexToolPolicy).toBeUndefined();
+    await h.scheduler.update(job.id, { executionMode: 'script', scriptConfig });
+    const restricted = await h.scheduler.update(job.id, { executionMode: 'agent', codexToolPolicy: 'shell-only' });
+    expect(restricted.scriptConfig).toBeUndefined();
+    expect(restricted.codexToolPolicy).toBe('shell-only');
+  });
+
+  it.each(['automatic', 'manual'])('records an invalid stored policy before %s dispatch', async (trigger) => {
+    const saved = await h.scheduler.create({ ...baseInput, agentKind: 'codex' });
+    await h.storage.update(saved.id, { codexToolPolicy: 'invalid' });
+    if (trigger === 'manual') await h.scheduler.runNow(saved.id);
+    else {
+      h.clock.setTo(saved.nextFireAt!);
+      await h.scheduler.tick();
+    }
+    expect(h.fireCalls).toHaveLength(0);
+    expect((await h.storage.listRuns(saved.id))[0]).toMatchObject({
+      status: 'failed', errorMsg: expect.stringContaining('SCHEDULED_CODEX_TOOL_POLICY_INVALID'),
+    });
+    const repaired = await h.scheduler.update(saved.id, { codexToolPolicy: null });
+    expect(repaired.codexToolPolicy).toBeUndefined();
+  });
+
+  it('dispatches a valid schedule in the same tick as an invalid tool policy', async () => {
+    const input = { ...baseInput, agentKind: 'codex' } as const;
+    const invalid = await h.scheduler.create({ ...input, name: 'invalid policy' });
+    const healthy = await h.scheduler.create({ ...input, name: 'healthy policy', codexToolPolicy: 'shell-only' });
+    await h.storage.update(invalid.id, { codexToolPolicy: 'invalid' });
+    expect(invalid.nextFireAt).toBeDefined();
+    expect(healthy.nextFireAt).toBe(invalid.nextFireAt);
+
+    h.clock.setTo(invalid.nextFireAt!);
+    await h.scheduler.tick();
+
+    expect(h.fireCalls.map(({ schedule }) => schedule.id)).toEqual([healthy.id]);
+    expect(await h.storage.listRuns(invalid.id)).toMatchObject([{
+      status: 'failed', errorMsg: expect.stringContaining('SCHEDULED_CODEX_TOOL_POLICY_INVALID'),
+    }]);
+    expect(await h.storage.listRuns(healthy.id)).toMatchObject([{
+      status: 'success', sessionId: `sess-${healthy.id}`,
+    }]);
+  });
+
   // Plugin engines (docs/plans/acp-plugin-bridge.md, 2026-11-19): unit through Scheduler.create /
   // update. A plugin engine only runs as a new task each run on the automation host; the minimal
   // failing inputs are a bound/persistent/worktree/remote/script plugin schedule being saved, or an

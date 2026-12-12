@@ -127,10 +127,24 @@ function normalizeScriptConfig(
 /** Plugin-engine route id prefix; same value as maker-core ACP_PLUGIN_PROVIDER_PREFIX. */
 const PLUGIN_ENGINE_PROVIDER_PREFIX = 'acp-plugin:';
 
+function assertReadableToolPolicy(schedule: Pick<Schedule, 'codexToolPolicy'>): void {
+  if (schedule.codexToolPolicy === 'invalid') {
+    throw new Error('SCHEDULED_CODEX_TOOL_POLICY_INVALID: change or clear the stored tool policy before running');
+  }
+}
+
 function validateScheduleExecutionShape(
-  schedule: Pick<Schedule, 'agentKind' | 'executionMode' | 'scriptConfig' | 'workspaceKind' | 'workingDir' | 'useWorktree' | 'targetSessionId' | 'persistentSession' | 'prompt' | 'silentWhenIdle' | 'modelAgentKind' | 'modelAgentDeviceId' | 'agentDeviceId' | 'model' | 'providerId' | 'webhookTrigger' | 'prTrigger' | 'recurring' | 'manual'>,
+  schedule: Pick<Schedule, 'agentKind' | 'executionMode' | 'scriptConfig' | 'codexToolPolicy' | 'workspaceKind' | 'workingDir' | 'useWorktree' | 'targetSessionId' | 'persistentSession' | 'prompt' | 'silentWhenIdle' | 'modelAgentKind' | 'modelAgentDeviceId' | 'agentDeviceId' | 'model' | 'providerId' | 'webhookTrigger' | 'prTrigger' | 'recurring' | 'manual'>,
   opts: { checkAgentPrompt: boolean } = { checkAgentPrompt: true },
 ): void {
+  assertReadableToolPolicy(schedule);
+  if (schedule.codexToolPolicy !== undefined &&
+    (schedule.codexToolPolicy !== 'shell-only' || schedule.agentKind !== 'codex' ||
+      (schedule.modelAgentKind && schedule.modelAgentKind !== 'codex') ||
+      schedule.executionMode === 'script' || schedule.scriptConfig || schedule.targetSessionId || schedule.persistentSession ||
+      schedule.modelAgentDeviceId || schedule.agentDeviceId)) {
+    throw new Error('Tool policy requires an independent local Codex schedule');
+  }
   // 一次事件就会把定时的一次性任务用完。手动任务的 recurring 不参与调度，不受此限。
   if (schedule.prTrigger && schedule.webhookTrigger) throw new Error('Choose a PR trigger or a Webhook trigger');
   if ((schedule.webhookTrigger || schedule.prTrigger) && !schedule.recurring && !schedule.manual) {
@@ -1092,6 +1106,7 @@ export class Scheduler extends EventEmitter {
     this.updateInflightAttempt(runId, 'running');
     const assertAgentContext = schedule.executionMode === 'script' ? undefined : assertFireContext;
     try {
+      assertReadableToolPolicy(schedule);
       assertAgentContext?.();
       if (schedule.targetSessionId) {
         await this.validateTargetSession?.(schedule.targetSessionId, 'fire', schedule);
@@ -1502,6 +1517,7 @@ export class Scheduler extends EventEmitter {
     let knownSessionId: string | undefined;
     this.updateInflightAttempt(runId, 'running');
     try {
+      assertReadableToolPolicy(schedule);
       assertAgentContext?.();
       const targetSessionId = recovery?.sessionId ?? schedule.targetSessionId;
       if (targetSessionId) {
@@ -1780,6 +1796,7 @@ export class Scheduler extends EventEmitter {
       agentDeviceId: input.agentDeviceId ?? undefined,
       executionMode: input.executionMode ?? 'agent',
       scriptConfig: normalizeScriptConfig(input.scriptConfig),
+      codexToolPolicy: input.codexToolPolicy ?? undefined,
       manual,
       persistentSession: input.persistentSession ?? false,
       // A missing choice may be a reminder, even when a pre-run hook gates delivery.
@@ -1846,6 +1863,7 @@ export class Scheduler extends EventEmitter {
     const now = this.clock.now();
     const updates = { ...patch, updatedAt: now } as Partial<Schedule>;
     if (patch.prTrigger) updates.prTrigger = normalizePrTrigger(patch.prTrigger);
+    if (patch.codexToolPolicy === null) updates.codexToolPolicy = undefined;
     const expiryChanged = Object.prototype.hasOwnProperty.call(patch, 'expireAt');
     if (expiryChanged) updates.expireAt = normalizeExpireAt(patch.expireAt);
     if (Object.prototype.hasOwnProperty.call(patch, 'scriptConfig')) {
@@ -1858,6 +1876,23 @@ export class Scheduler extends EventEmitter {
     }
     const existing = await this.get(id);
     if (!existing) throw new Error(`Schedule not found: ${id}`);
+    // Both execution types share one storage slot. Only switch its arm after
+    // validating the resulting mode; an unrelated edit leaves the slot alone.
+    const previousExecutionMode = existing.executionMode ?? 'agent';
+    if (patch.executionMode && patch.executionMode !== previousExecutionMode) {
+      if (patch.executionMode === 'script' && !Object.prototype.hasOwnProperty.call(patch, 'codexToolPolicy')) {
+        updates.codexToolPolicy = undefined;
+      }
+      if (patch.executionMode === 'agent') {
+        if (updates.scriptConfig) throw new Error('Agent execution does not accept script configuration');
+        updates.scriptConfig = undefined;
+      }
+    } else if (existing.codexToolPolicy && !Object.prototype.hasOwnProperty.call(patch, 'codexToolPolicy') && Object.prototype.hasOwnProperty.call(patch, 'scriptConfig')) {
+      updates.codexToolPolicy = existing.codexToolPolicy;
+    } else if (!existing.codexToolPolicy && Object.prototype.hasOwnProperty.call(patch, 'codexToolPolicy') && !updates.codexToolPolicy) {
+      // A clear on a schedule without a policy must not overwrite its script.
+      delete updates.codexToolPolicy;
+    }
     if (Object.prototype.hasOwnProperty.call(patch, 'webhookTrigger')) {
       updates.webhookTrigger = normalizeWebhookTrigger(patch.webhookTrigger, existing.webhookTrigger, this.generateId);
     }

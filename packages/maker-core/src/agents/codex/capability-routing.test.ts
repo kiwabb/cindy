@@ -8,6 +8,8 @@ import type { CapabilityRoutingPolicy } from '../../types/capability-routing.js'
 import {
   buildCodexBotSkillConfigOverrides,
   buildCodexBotMcpConfigOverrides,
+  buildCodexScheduledShellConfig,
+
   buildCodexCapabilityConfigOverrides,
   buildCodexCapabilitySkillConfigOverrides,
   buildCodexSessionCapabilityRoutingPolicy,
@@ -660,5 +662,24 @@ describe('buildCodexCapabilitySkillConfigOverrides', () => {
     expect(requiresCodexCapabilitySkillDiscovery(unrelatedPolicy)).toBe(false);
     expect(buildCodexCapabilitySkillConfigOverrides(unrelatedPolicy, []))
       .toEqual({});
+  });
+});
+
+describe('scheduled shell-only tools', () => {
+  it('removes Apps and even Bot-essential servers while retaining native shell configuration', () => {
+    expect(buildCodexScheduledShellConfig(new Set(['cindy', 'cindy_helper', 'cindy_memory', 'custom.tool']))).toEqual({
+      'features.apps': false,
+      web_search: 'disabled',
+      experimental_request_user_input_enabled: false,
+      'features.plugins': false,
+      'features.multi_agent': false,
+      'features.multi_agent_v2': false,
+      'features.view_image': false,
+      'features.image_generation': false,
+      'mcp_servers.cindy.enabled': false,
+      'mcp_servers.cindy_helper.enabled': false,
+      'mcp_servers.cindy_memory.enabled': false,
+      'mcp_servers."custom.tool".enabled': false,
+    });
   });
 });
