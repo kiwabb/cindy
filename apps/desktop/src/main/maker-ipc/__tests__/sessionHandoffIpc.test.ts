@@ -448,3 +448,68 @@ it('releases consumed receipts without allowing replay for quoted owner requests
   }
   expect(await handle('target-device', lastWire)).toMatchObject({ ok: false });
 });
+
+// 2026-12-02 派发方通知第二期：发送端只在接收端声明 dispatcherNoticeVersion 时带新字段；接收端在交给本机投递
+// 之前记下远程派发方（先于这一轮的归类），并用发送端的 idempotencyKey 拼稳定的 clientId，供重试去重。
+// 最小失败输入：新版发送端 → 新/旧接收端各发一条带通知请求的消息。tier：unit（协议两端用真实实现直连）。
+describe('dispatcher notice fields on maker:session:handoff', () => {
+  it.each([true, false])('asks the other computer to notify back only when it says it can (receiver new: %s)', async (receiverNew) => {
+    const notes: unknown[] = [];
+    const order: string[] = [];
+    let queued: import('../sessionHandoffIpc.js').SessionHandoffSendParams | undefined;
+    let wire: Record<string, unknown> | undefined;
+    const handle = createSessionHandoffHandler({
+      send: async (params) => {
+        order.push('send');
+        queued = params;
+        return { ok: true, agentKind: 'codex', wakeKind: 'queued', targetTitle: null, targetLastUserSendAt: null };
+      },
+      validate: async () => true,
+      ...(receiverNew ? { noteDispatch: (note: unknown) => { order.push('note'); notes.push(note); } } : {}),
+    });
+    const send = createRemoteSessionHandoff({
+      captureAccess: () => () => {},
+      invoke: async (_device, _channel, args) => {
+        if ((args[0] as { action?: string }).action === 'task-action-capability') return { ok: true, result: {
+          taskActionVersion: 1, plainRequestBody: 1, ...(receiverNew ? { dispatcherNoticeVersion: 1 } : {}) } };
+        wire = args[0] as Record<string, unknown>;
+        return { ok: true, result: await handle('mac-1', wire) };
+      },
+    });
+    const result = await send({ deviceId: 'win-1', sessionId: 'task' }, {
+      message: 'Build it', sender: async () => ({ sessionId: 'bot-main' }),
+      dispatcherNotice: { botId: 'bot-1' }, idempotencyKey: 'abcdef0123456789',
+    });
+    expect(result).toMatchObject({ ok: true, dispatcherNotice: receiverNew });
+    if (!receiverNew) {
+      // 旧接收端：不带它不认识的字段，消息照旧投递。
+      expect(wire).not.toHaveProperty('dispatcherNotice');
+      expect(wire).not.toHaveProperty('senderBotId');
+      expect(wire).not.toHaveProperty('idempotencyKey');
+      expect(queued!.clientId).toMatch(/^remote-task-action:/);
+      expect(notes).toEqual([]);
+      return;
+    }
+    expect(wire).toMatchObject({ dispatcherNotice: 1, senderBotId: 'bot-1', idempotencyKey: 'abcdef0123456789' });
+    expect(queued!.clientId).toBe('remote-idempotent:mac-1:abcdef0123456789');
+    expect(notes).toEqual([{ taskId: 'task', created: false, clientId: queued!.clientId,
+      dispatcher: { deviceId: 'mac-1', sessionId: 'bot-main', botId: 'bot-1' } }]);
+    expect(order).toEqual(['note', 'send']);
+  });
+
+  it('advertises the capability only when the host records remote dispatchers', async () => {
+    const send = vi.fn(async (): Promise<SessionHandoffSendResult> => ({ ok: true, agentKind: 'pi', wakeKind: 'queued',
+      targetTitle: null, targetLastUserSendAt: null }));
+    const probe = async () => runDeviceLinkInvokeContext({ controllerDeviceId: 'device-A', channel: DL_SESSION_HANDOFF_CHANNEL } as DeviceLinkInvokeContext,
+      () => handlers.get(DL_SESSION_HANDOFF_CHANNEL)!({}, { action: 'task-action-capability' }));
+    setRemoteBotSessionLookup(async () => 'ordinary');
+    try {
+      registerSessionHandoffIpc({ send, validate: async () => true });
+      expect(await probe()).not.toHaveProperty('dispatcherNoticeVersion');
+      registerSessionHandoffIpc({ send, validate: async () => true, noteDispatch: vi.fn() });
+      expect(await probe()).toMatchObject({ dispatcherNoticeVersion: 1 });
+    } finally {
+      setRemoteBotSessionLookup(null);
+    }
+  });
+});

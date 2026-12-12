@@ -27,7 +27,18 @@ export interface RemoteSessionHandoffRequest {
   sender: { sessionId: string; title?: string } | { kind: 'plugin'; pluginId: string; name?: string };
   requestSource?: ForwardedRequestSource;
   taskActionReceipt?: string;
+  /**
+   * 派发方通知（dispatcher-notice 第二期，2026-12-02）：只在接收端回答 `dispatcherNoticeVersion: 1` 时携带。
+   * `1` 表示「这条请求的结果请由任务所在电脑通知回发送方对话」；senderBotId 是发送方对话所属伙伴（有才带）。
+   */
+  dispatcherNotice?: 1;
+  senderBotId?: string;
+  /** 同一条消息重试时不变；接收端据此去重（只用于宿主发出的派发方通知）。 */
+  idempotencyKey?: string;
 }
+
+/** 接收端支持派发方通知（会记下远程派发方，并在任务停下时通知回来）。 */
+export const DISPATCHER_NOTICE_CAPABILITY_VERSION = 1;
 
 export type RemoteSessionHandoffResult =
   | ({
@@ -36,6 +47,8 @@ export type RemoteSessionHandoffResult =
       wakeKind: 'resumed' | 'already-active' | 'queued' | 'created';
       targetTitle: string | null;
       targetLastUserSendAt: string | null;
+      /** 接收端支持派发方通知（对方停下时会自动通知回来）。 */
+      dispatcherNotice: boolean;
     } & Partial<RemoteSessionCreated>)
   | { ok: false; errorCode: RemoteSessionHandoffErrorCode; message: string };
 
@@ -147,6 +160,10 @@ export function createRemoteSessionHandoff(deps: {
       /** 在账号记录之后读取，使来源查询也落在同一道 owner 检查之内。 */
       sender(): Promise<RemoteSessionHandoffRequest['sender']>;
       create?(): Promise<RemoteSessionCreation>;
+      /** 请对方在任务停下时通知回发送方对话（对方支持时才带上）。 */
+      dispatcherNotice?: { botId?: string };
+      /** 重试同一条消息时保持不变（对方支持时才带上）。 */
+      idempotencyKey?: string;
     },
   ): Promise<RemoteSessionHandoffResult> => {
     const notSent = (): RemoteSessionHandoffResult => ({
@@ -171,6 +188,7 @@ export function createRemoteSessionHandoff(deps: {
     let response: InvokeResultPayload;
     let taskActionReceipt: string | undefined;
     let mutationStarted = false;
+    let noticeCapable = false;
     const releaseReceipt = () => {
       if (taskActionReceipt) releaseRemoteTaskActionReceipt(taskActionReceipt);
     };
@@ -194,7 +212,7 @@ export function createRemoteSessionHandoff(deps: {
       if (!support.ok) return capabilityProbeFailure(support.error.code, support.error.message);
       const capability = support.result as {
         taskActionVersion?: unknown; plainRequestBody?: unknown; ordinaryCreateVersion?: unknown;
-        ordinaryCreateAutoTitle?: unknown; pluginCaller?: unknown;
+        ordinaryCreateAutoTitle?: unknown; pluginCaller?: unknown; dispatcherNoticeVersion?: unknown;
       } | null;
       if (capability?.taskActionVersion !== 1)
         return { ok: false, errorCode: 'REMOTE_UNSUPPORTED', message: 'The other computer must support task-action authorization before a message can be sent.' };
@@ -202,6 +220,8 @@ export function createRemoteSessionHandoff(deps: {
         return { ok: false, errorCode: 'REMOTE_UNSUPPORTED', message: 'Update the destination computer to support ordinary task creation. No task was created.' };
       if ('pluginId' in sender && capability.pluginCaller !== 1)
         return { ok: false, errorCode: 'REMOTE_UNSUPPORTED', message: 'The other computer does not support Plugin callers; no message was sent.' };
+      // 旧接收端没有这个能力位：不带新字段，行为与之前相同。
+      noticeCapable = capability.dispatcherNoticeVersion === DISPATCHER_NOTICE_CAPABILITY_VERSION;
       assertCurrent();
       // Older hosts verify the quoted 用户原话 / Agent补充 envelope; keep it for them unchanged.
       const delivered = capability.plainRequestBody === 1 || !captured?.legacy ? captured : { ...captured, ...captured.legacy };
@@ -223,6 +243,9 @@ export function createRemoteSessionHandoff(deps: {
           ? { requestSource: source } : {}),
         sender,
         taskActionReceipt,
+        ...(noticeCapable && request.dispatcherNotice && 'sessionId' in sender ? { dispatcherNotice: 1 as const,
+          ...(request.dispatcherNotice.botId ? { senderBotId: request.dispatcherNotice.botId } : {}) } : {}),
+        ...(noticeCapable && request.idempotencyKey ? { idempotencyKey: request.idempotencyKey } : {}),
       };
       mutationStarted = true;
       response = await deps.invoke(target.deviceId, DL_SESSION_HANDOFF_CHANNEL, [wire], {
@@ -294,6 +317,7 @@ export function createRemoteSessionHandoff(deps: {
         fastMode: remoteSessionCreationSchema.shape.fast.safeParse(result.fastMode).data ?? false,
       } : {}),
       ok: true,
+      dispatcherNotice: noticeCapable,
       agentKind: result.agentKind as 'claude-code' | 'codex' | 'pi',
       wakeKind: result.wakeKind as 'resumed' | 'already-active' | 'queued' | 'created',
       targetTitle: typeof result.targetTitle === 'string' ? result.targetTitle : null,

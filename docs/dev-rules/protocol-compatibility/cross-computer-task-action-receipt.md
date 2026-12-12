@@ -65,3 +65,22 @@
 - `action: list-projects` 只读目标账号已有项目，使用已有分页与隐藏项目标记。只对同账号远控开放，
   不经 preload 暴露、不给共享访客开放。无新 channel、relay 载荷类型、服务端或数据库 migration；
   自建中转仍透传原有加密 invoke，对新旧两端都不增加中转要求。
+
+## 派发方通知：任务停下时通知回另一台电脑（2026-12-02）
+
+同一 `maker:session:handoff` 通道的 `task-action-capability` 回答增加 `dispatcherNoticeVersion: 1`
+（接收端装了派发方通知时才返回）。全部是可选字段，只增不改：
+
+- 发送端只在看到这个能力位时，在普通投递或 `action: create` 上增加 `dispatcherNotice: 1`（请任务所在电脑在任务停下、出错、提问时
+  通知回发送方对话）、可选 `senderBotId`（发送方对话所属伙伴，用于把提问转交给伙伴），以及可选 `idempotencyKey`
+  （`[A-Za-z0-9_-]{8,64}`，宿主发出的通知重试时不变）。缺能力位时这些字段一律不发，消息照旧投递，回执带 `dispatcherNotice: false`。
+- 接收端：`dispatcherNotice === 1` 且发送方是任务（不是插件）时，在交给本机投递之前记下远程派发方
+  `{设备 id（服务端认证的 controllerDeviceId）, 发送方任务 id, senderBotId?}`；`idempotencyKey` 合法时队列 clientId 改为
+  `remote-idempotent:<controllerDeviceId>:<key>`，与 `schedule-delivery:` 同样按已落库或已排队的同 id 返回已送达，不落第二条。
+  字段格式不对只当没带，不拒绝消息；它们不是权限依据。
+- 通知本身是任务所在电脑发出的普通投递（发送方是那件任务），走既有一次性回执与回查；不带 `requestSource`。
+  旧接收端忽略未知字段，行为与之前相同。
+- 自建中转：没有新 channel、relay kind、顶层帧字段或握手变化，只是既有加密 invoke 载荷里多了可选字段，中转原样透传，
+  无需同步修改，也不改变连接与重连行为；因此未跑 `device-link-relay` interop。没有服务端变更、数据库 migration 或 Mobile 原生指纹变化。
+- 待发区（离线补送）只在任务所在电脑的本机通知记录里（账号隔离的用户数据目录，可选字段 `outbox`／`remoteInputs`，旧记录照常读），
+  不引入新的跨设备重试协议。产品规则见 [派发方通知](../../product-rules/dispatcher-notice.md)。

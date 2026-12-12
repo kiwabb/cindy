@@ -140,7 +140,7 @@ describe('cross-device send_to_session sender', () => {
       { clientId: 'owner-input', authoredText: '修好就合进去' }, async () => [], true, true, target?.sessionId);
     const send = createRemoteSessionHandoff({ invoke, captureAccess: () => () => {}, captureRequest });
     expect(await send({ deviceId: 'mbp', sessionId: 's9' },
-      { message: 'Fix #12 and merge it.', sender: async () => ({ sessionId: 'me', title: 'T' }) })).toEqual(accepted);
+      { message: 'Fix #12 and merge it.', sender: async () => ({ sessionId: 'me', title: 'T' }) })).toEqual({ ...accepted, dispatcherNotice: false });
     const wire = invoke.mock.calls.at(-1)![2][0] as { message: string; requestSource: Parameters<typeof matchesForwardedRequest>[0] };
     expect(matchesForwardedRequest(wire.requestSource, wire.message)).toBe(true);
     if (expected === 'plain') {
@@ -188,7 +188,7 @@ describe('cross-device send_to_session sender', () => {
     // 慢恢复的任务不能被默认 30s 误报成结果未知。
     expect(resolveRemoteInvokeTimeoutMs(DL_SESSION_HANDOFF_CHANNEL)).toBe(65_000);
     const s = setup();
-    expect(await s.send()).toEqual(accepted);
+    expect(await s.send()).toEqual({ ...accepted, dispatcherNotice: false });
     expect(s.invoke).toHaveBeenCalledTimes(2);
     expect(s.invoke).toHaveBeenCalledWith(
       'mbp',

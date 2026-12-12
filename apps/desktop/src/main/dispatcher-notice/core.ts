@@ -18,7 +18,10 @@
  * 所有函数都是 (record, input) -> { record, actions } 的纯函数；宿主适配层负责读状态、投递与持久化。
  */
 
-/** 派发方：哪台电脑上的哪个对话。第一期只投递 deviceId === 'local'，其它返回暂不支持。 */
+/**
+ * 派发方：哪台电脑上的哪个对话。deviceId === 'local' 是本机；其它是另一台电脑的设备 id
+ * （第二期：由任务所在电脑经远程控制通道投递，送不出去进待发区）。
+ */
 export interface DispatcherRef {
   deviceId: string;
   sessionId: string;
@@ -107,6 +110,36 @@ export interface Chain {
   interruptedNotified?: true;
 }
 
+/** 另一台电脑发来、请求「停下时通知回来」的一条输入（按落库的 clientId 认出它）。 */
+export interface RemoteInput {
+  clientId: string;
+  sender: DispatcherRef;
+  at: number;
+}
+
+/** 发给另一台电脑但还没送到的通知（对方离线、没开远程控制、结果不确定）。 */
+export interface OutboxEntry {
+  /** 通知 id（也是去重的依据：重试时不变）。 */
+  id: string;
+  kind: NoticeKind;
+  target: DispatcherRef;
+  text: string;
+  title: string;
+  createdAt: number;
+  /** 已经真正发出去试过的次数（对方离线时跳过的不算）。 */
+  attempts: number;
+  nextAt: number;
+}
+
+/** 待发区：同一条最多留 24 小时、最多发 8 次，之后提醒主人并丢弃（主人 2026-12-02 选定）。 */
+export const OUTBOX_MAX_AGE_MS = 24 * 60 * 60_000;
+export const OUTBOX_MAX_ATTEMPTS = 8;
+/** 对方在线但没送到（连接不稳、结果不确定）：1、2、4…分钟后再试，最长 1 小时。 */
+export function outboxRetryDelayMs(attempts: number): number {
+  return Math.min(60_000 * 2 ** Math.max(0, attempts - 1), 60 * 60_000);
+}
+const REMOTE_INPUT_LIMIT = 20;
+
 export interface TaskRecord {
   taskId: string;
   /** send_to_session 新建任务时记下的派发关系；常驻到任务归档或删除。 */
@@ -116,6 +149,16 @@ export interface TaskRecord {
   sent: SentNotice[];
   /** 已归类过的最后一条用户行（数据库 rowid）；之后的行属于新的输入。 */
   inputCursor?: number;
+  /** 另一台电脑发来的、请求通知回去的输入（最多 20 条、24 小时）。 */
+  remoteInputs?: RemoteInput[];
+  /** 还没送到另一台电脑的通知。 */
+  outbox?: OutboxEntry[];
+}
+
+/** 记下一条请求通知回去的远程输入。 */
+export function noteRemoteInput(record: TaskRecord, input: RemoteInput): TaskRecord {
+  const kept = (record.remoteInputs ?? []).filter(entry => input.at - entry.at < DAY_MS && entry.clientId !== input.clientId);
+  return { ...record, remoteInputs: [...kept, input].slice(-REMOTE_INPUT_LIMIT) };
 }
 
 export function emptyRecord(taskId: string): TaskRecord {
