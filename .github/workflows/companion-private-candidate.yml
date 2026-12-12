@@ -1,0 +1,228 @@
+name: Build companion candidate artifacts
+
+on:
+  workflow_dispatch:
+    inputs:
+      candidate_sha:
+        description: Full approved candidate commit SHA
+        required: true
+        type: string
+      allow_public_artifact:
+        description: Approve repository-readable artifacts for this exact run
+        type: boolean
+        default: false
+  pull_request:
+    types: [labeled]
+    branches: [main]
+    paths: [.github/workflows/companion-private-candidate.yml]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: companion-private-candidate-arm64
+  cancel-in-progress: false
+
+jobs:
+  build:
+    # Both labels are deliberate owner actions. Opening or updating a PR cannot start the build.
+    if: >-
+      github.repository == 'kiwabb/cindy' &&
+      github.actor == github.repository_owner &&
+      github.triggering_actor == github.repository_owner &&
+      github.run_attempt == 1 &&
+      ((github.event_name == 'workflow_dispatch' &&
+        github.ref == 'refs/heads/codex/ci-h20-cd48-linux-assets' &&
+        (toJSON(github.event.repository.private) == 'true' ||
+         (toJSON(github.event.repository.private) == 'false' && inputs.allow_public_artifact == true))) ||
+       (github.event_name == 'pull_request' &&
+        github.event.pull_request.head.repo.full_name == github.repository &&
+        github.event.pull_request.head.ref == 'codex/ci-h20-cd48-linux-assets' &&
+        ((toJSON(github.event.repository.private) == 'true' &&
+          github.event.label.name == 'build-private-companion-candidate') ||
+         (toJSON(github.event.repository.private) == 'false' &&
+          github.event.label.name == 'build-public-companion-h20-cd48-linux-assets'))))
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    env:
+      CANDIDATE_REF: codex/validate-companion-h20-cd48fa8f
+      APPROVED_SHA: cd48fa8f336b3f72e814cf1e00565d054edf4379
+      XDT_SKIP_AGENT_BIN_INSTALL: '1'
+
+    steps:
+      - name: Check the approved commit and repository
+        id: candidate
+        env:
+          GH_TOKEN: ${{ github.token }}
+          DISPATCH_SHA: ${{ inputs.candidate_sha }}
+          EVENT_REPO_PRIVATE: ${{ toJSON(github.event.repository.private) }}
+          ALLOW_PUBLIC: >-
+            ${{ (github.event_name == 'workflow_dispatch' && inputs.allow_public_artifact == true) ||
+                (github.event_name == 'pull_request' && github.event.label.name == 'build-public-companion-h20-cd48-linux-assets') }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          visibility=$(gh api "repos/$GITHUB_REPOSITORY" --jq .visibility)
+          case "$visibility:$EVENT_REPO_PRIVATE:$ALLOW_PUBLIC" in
+            private:true:true|private:true:false|public:false:true) ;;
+            *) echo "::error::The repository visibility was not approved for this run"; exit 1 ;;
+          esac
+          sha=$APPROVED_SHA
+          if [[ "$GITHUB_EVENT_NAME" == workflow_dispatch ]]; then
+            sha=$DISPATCH_SHA
+          fi
+          [[ "$sha" =~ ^[0-9a-f]{40}$ && "$sha" == "$APPROVED_SHA" ]]
+          head=$(gh api "repos/$GITHUB_REPOSITORY/git/ref/heads/$CANDIDATE_REF" --jq .object.sha)
+          if [[ "$head" != "$sha" ]]; then
+            echo "::error::The approved commit is no longer the head of the allowed candidate branch"
+            exit 1
+          fi
+          printf 'sha=%s\nvisibility=%s\n' "$sha" "$visibility" >> "$GITHUB_OUTPUT"
+
+      - name: Checkout only the approved source
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: kiwabb/cindy
+          ref: ${{ steps.candidate.outputs.sha }}
+          persist-credentials: false
+          lfs: true
+
+      - name: Set up pnpm
+        uses: pnpm/action-setup@0977fd99725f1db4007ccb2928dbb4e90d06cc86 # v6
+        with:
+          run_install: false
+
+      - name: Set up Node.js
+        uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
+        with:
+          node-version: 24
+          package-manager-cache: false
+
+      - name: Check source and runner, then install frozen dependencies
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$APPROVED_SHA"
+          test -z "$(git status --porcelain --untracked-files=no)"
+          test "$(uname -m)" = x86_64
+          node -e 'if (process.platform !== "linux" || process.arch !== "x64") process.exit(1)'
+          pnpm install --frozen-lockfile
+
+      - name: Build Desktop assets
+        working-directory: apps/desktop
+        env:
+          NODE_OPTIONS: --max-old-space-size=8192
+          ELECTRON_FORGE_PLATFORM: darwin
+          ELECTRON_FORGE_ARCH: arm64
+        run: node scripts/dev-remote-env.mjs node scripts/build-personal-assets.mjs --region=global
+
+      - name: Stage only Desktop assets and provenance
+        working-directory: apps/desktop
+        env:
+          ARTIFACT_DIR: ${{ runner.temp }}/companion-candidate-out
+          ARTIFACT_VISIBILITY: ${{ steps.candidate.outputs.visibility }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$APPROVED_SHA"
+          test -z "$(git status --porcelain --untracked-files=no)"
+          test ! -e "$ARTIFACT_DIR"
+          mkdir -m 700 "$ARTIFACT_DIR"
+          export EXPECTED_ELECTRON_VERSION
+          EXPECTED_ELECTRON_VERSION=$(node -p 'require("electron/package.json").version')
+          python3 - <<'PY_ASSETS'
+          from pathlib import Path
+          import hashlib, json, os, platform, stat, subprocess, tarfile
+
+          stage = Path(os.environ['ARTIFACT_DIR'])
+          assert platform.system() == 'Linux' and platform.machine() == 'x86_64'
+          roots = (Path('.vite/build'), Path('.vite/renderer'))
+          expected = {Path('.vite') / name for name in (
+              'build/index.js', 'build/preload.js', 'build/dbWorker.js',
+              'renderer/main_window/index.html', 'renderer/desktop_capture/index.html',
+          )}
+          assert not Path('.vite').is_symlink()
+          native_extensions = {'.node', '.so', '.dylib', '.dll', '.exe', '.a', '.lib', '.o'}
+          native_magic = {
+              b'\x7fELF', b'\xfe\xed\xfa\xce', b'\xce\xfa\xed\xfe',
+              b'\xfe\xed\xfa\xcf', b'\xcf\xfa\xed\xfe',
+              b'\xca\xfe\xba\xbe', b'\xbe\xba\xfe\xca',
+              b'\xca\xfe\xba\xbf', b'\xbf\xba\xfe\xca',
+          }
+          validated = set()
+          def fail_walk(error):
+              raise error
+          for tree in roots:
+              assert tree.is_dir() and not tree.is_symlink(), tree
+              for current, folders, files in os.walk(tree, onerror=fail_walk, followlinks=False):
+                  for name in folders + files:
+                      path = Path(current) / name
+                      kind = path.lstat().st_mode
+                      assert name.lower() != 'node_modules' and not stat.S_ISLNK(kind), path
+                      if not stat.S_ISDIR(kind):
+                          assert stat.S_ISREG(kind) and path.suffix.lower() not in native_extensions, path
+                          with path.open('rb') as f:
+                              prefix = f.read(4)
+                          assert prefix not in native_magic and not prefix.startswith(b'MZ'), path
+                          validated.add(path)
+          assert expected <= validated and all(p.stat().st_size for p in expected), expected - validated
+          checkout = Path(subprocess.check_output(['git', 'rev-parse', '--show-toplevel'], text=True).strip())
+          with (checkout / 'pnpm-lock.yaml').open('rb') as lock:
+              lock_sha = hashlib.file_digest(lock, 'sha256').hexdigest()
+          manifest = {
+              'schemaVersion': 2,
+              'kind': 'desktop-assets',
+              'sourceRepository': os.environ['GITHUB_REPOSITORY'],
+              'sourceRef': os.environ['CANDIDATE_REF'],
+              'sourceCommit': os.environ['APPROVED_SHA'],
+              'lockfileSha256': lock_sha,
+              'buildHostPlatform': 'linux',
+              'buildHostArch': 'x64',
+              'assetTargetPlatform': 'darwin',
+              'assetTargetArch': 'arm64',
+              'expectedElectronVersion': os.environ['EXPECTED_ELECTRON_VERSION'],
+              'artifactRepositoryVisibility': os.environ['ARTIFACT_VISIBILITY'],
+              'runId': os.environ['GITHUB_RUN_ID'],
+              'runAttempt': os.environ['GITHUB_RUN_ATTEMPT'],
+          }
+          (stage / 'manifest.json').write_text(json.dumps(manifest, indent=2) + '\n')
+          with tarfile.open(stage / 'desktop-assets.tar', 'w') as archive:
+              for path in sorted(validated):
+                  with os.fdopen(os.open(path, os.O_RDONLY | os.O_NOFOLLOW), 'rb') as f:
+                      info = os.fstat(f.fileno())
+                      assert stat.S_ISREG(info.st_mode), path
+                      prefix = f.read(4)
+                      assert prefix not in native_magic and not prefix.startswith(b'MZ'), path
+                      f.seek(0)
+                      member = tarfile.TarInfo(path.as_posix())
+                      member.mode = 0o644
+                      member.size = info.st_size
+                      archive.addfile(member, f)
+          with (stage / 'SHA256SUMS').open('w') as checksums:
+              for name in ['desktop-assets.tar', 'manifest.json']:
+                  with (stage / name).open('rb') as f:
+                      checksums.write(f"{hashlib.file_digest(f, 'sha256').hexdigest()}  {name}\n")
+          PY_ASSETS
+
+      - name: Recheck artifact access
+        env:
+          GH_TOKEN: ${{ github.token }}
+          ARTIFACT_VISIBILITY: ${{ steps.candidate.outputs.visibility }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          case "$ARTIFACT_VISIBILITY" in public|private) ;; *) exit 1 ;; esac
+          visibility=$(gh api "repos/$GITHUB_REPOSITORY" --jq .visibility)
+          test "$visibility" = "$ARTIFACT_VISIBILITY"
+
+      - name: Upload approved candidate artifact
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: companion-desktop-assets-linux-x64-${{ steps.candidate.outputs.visibility }}-${{ steps.candidate.outputs.sha }}
+          path: |
+            ${{ runner.temp }}/companion-candidate-out/desktop-assets.tar
+            ${{ runner.temp }}/companion-candidate-out/manifest.json
+            ${{ runner.temp }}/companion-candidate-out/SHA256SUMS
+          if-no-files-found: error
+          retention-days: 2
+          compression-level: 0
